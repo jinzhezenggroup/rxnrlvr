@@ -20,8 +20,9 @@ def bond_change_set(b_r: np.ndarray, b_p: np.ndarray) -> frozenset[tuple[int, in
 
 def be_to_rdkit_mol(z: np.ndarray, b_int: np.ndarray, *, sanitize: bool = True):
     """Convert an integer symmetric BE matrix to an RDKit Mol with explicit formal charges."""
-    from rdkit import Chem
+    from rdkit import Chem, RDLogger
 
+    RDLogger.DisableLog("rdApp.*")
     order_map = {1: Chem.BondType.SINGLE, 2: Chem.BondType.DOUBLE, 3: Chem.BondType.TRIPLE}
     mol = Chem.RWMol()
     n = len(z)
