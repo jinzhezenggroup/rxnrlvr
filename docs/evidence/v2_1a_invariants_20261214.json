@@ -1,0 +1,29 @@
+{
+  "schema": "rxnrlvr-evidence/v1",
+  "issue": "#213 (V2-1A core engine & 5 invariants)",
+  "host": "node2",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+  "python": "3.10.19",
+  "torch": "2.10.0+cu128",
+  "repo_commit": "6e9bff42f5f565051456cd48cf938c1c9c9f9daf",
+  "pytest_summary": "15 passed (6 V2-0 + 9 V2-1A invariants, closed-loop & real tblite smoke)",
+  "gpu_tblite_spawn_smoke": {
+    "eval_oracle_calls": 25,
+    "eval_status_counts": {
+      "clash": 7,
+      "scf_fail": 0,
+      "non_index1": 1,
+      "index1_both_R": 0,
+      "index1_no_R": 0,
+      "verified_one_R": 0
+    },
+    "rl_iter_calls": 4,
+    "rl_stop_reason": "completed",
+    "rl_ppo_loss_finite": true,
+    "rl_kl_finite": true
+  },
+  "wall_sec": 14.18,
+  "claim_limits": [
+    "V2-1A verifies mathematical/physical invariants, synthetic PES closed-loop, and GPU + spawn-worker tblite executability only; no chemical accuracy or RLVR gain is claimed before V2-1B/V2-2."
+  ]
+}
