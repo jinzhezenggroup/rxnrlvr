@@ -14,17 +14,29 @@ from rxnrlvr.rlvr.metrics import (
     reactant_automorphisms,
     wilson_ci,
 )
-from rxnrlvr.rlvr.trainer import (
-    EMAState,
-    SingleEndedRLVRTrainer,
-    TrainConfig,
-    analytic_per_dof_kl,
-    evaluate_double_ended_oracle,
-    evaluate_single_ended_oracle,
-    load_checkpoint,
-    save_checkpoint,
-    symmetrize_record_rp,
-)
+
+try:
+    from rxnrlvr.rlvr.trainer import (
+        EMAState,
+        SingleEndedRLVRTrainer,
+        TrainConfig,
+        analytic_per_dof_kl,
+        evaluate_double_ended_oracle,
+        evaluate_single_ended_oracle,
+        load_checkpoint,
+        save_checkpoint,
+        symmetrize_record_rp,
+    )
+except ImportError:  # Pure-QC environments (e.g., PySCF/GPU4PySCF) do not require PyTorch.
+    EMAState = None  # type: ignore[assignment,misc]
+    SingleEndedRLVRTrainer = None  # type: ignore[assignment,misc]
+    TrainConfig = None  # type: ignore[assignment,misc]
+    analytic_per_dof_kl = None  # type: ignore[assignment]
+    evaluate_double_ended_oracle = None  # type: ignore[assignment]
+    evaluate_single_ended_oracle = None  # type: ignore[assignment]
+    load_checkpoint = None  # type: ignore[assignment]
+    save_checkpoint = None  # type: ignore[assignment]
+    symmetrize_record_rp = None  # type: ignore[assignment]
 
 __all__ = [
     "CATALOG_DELTAS",
