@@ -1,0 +1,961 @@
+"""BE-seeded matrix-free Morse index-1 verifier, GAD search, and conformation-invariant single-ended IRC."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from rxnrlvr.geometry import (
+    ANGSTROM_PER_BOHR,
+    BOHR_PER_ANGSTROM,
+    HARTREE_TO_KCAL_MOL,
+    approximate_be_from_graph,
+    atomic_masses_au,
+    be_change_reaction_seed,
+    bond_graph_f1,
+    canonical_channel_key,
+    covalent_adjacency,
+    distance_matrix_mae,
+    graph_is_same_topology,
+    internal_mw_basis,
+    min_interatomic_distance,
+    signed_eigenvalues_to_cm1,
+)
+from rxnrlvr.oracles import MoleculeInput, QuantumOracle
+
+
+@dataclass(frozen=True)
+class RewardConfig:
+    """Hyperparameters for smooth, anti-mode-collapse single-ended & double-ended RLVR rewards."""
+
+    grad_scale_eh_bohr: float = 0.025
+    imag_min_cm1: float = 50.0
+    imag_scale_cm1: float = 40.0
+    second_mode_tol_cm1: float = 35.0
+    second_mode_scale_cm1: float = 30.0
+    min_dist_cutoff_ang: float = 0.65
+    max_barrier_kcal: float = 150.0
+    min_barrier_kcal: float = -2.0
+    w_grad: float = 0.25
+    w_spec: float = 0.35
+    w_irc: float = 0.25
+    w_barrier: float = 0.15
+    w_extra_imag_penalty: float = 0.12
+    w_spin_penalty: float = 0.25
+    both_r_penalty: float = 0.20
+    index1_bonus: float = 0.25
+    irc_bonus: float = 0.30
+    novelty_bonus: float = 0.15
+
+
+@dataclass
+class VerificationResult:
+    """Complete physical audit, topology classification, and RLVR reward for one candidate TS."""
+
+    status: str                           # clash | scf_fail | non_index1 | index1_both_R | index1_no_R | verified_one_R | verified_double
+    converged: bool
+    energy_eh: float
+    barrier_fwd_kcal: float
+    barrier_rev_kcal: float
+    grad_rms_eh_bohr: float
+    grad_max_eh_bohr: float
+    min_dist_ang: float
+    nu1_cm1: float
+    nu2_cm1: float
+    n_imag: int
+    is_index1_saddle: bool
+    v1_cart_unit: np.ndarray | None
+    irc_label: str                        # one_R | both_R | no_R | double_ok | double_fail | not_run
+    irc_connected: bool
+    irc_score: float
+    channel_key: str | None
+    channel_display: str | None
+    x_p_irc_ang: np.ndarray | None
+    b_p_irc: np.ndarray | None
+    spin_contamination: float
+    reward: float
+    reward_components: dict[str, float] = field(default_factory=dict)
+    n_oracle_evals: int = 0
+
+
+def _sigmoid(x: float) -> float:
+    if x >= 0.0:
+        z = np.exp(-min(x, 60.0))
+        return float(1.0 / (1.0 + z))
+    z = np.exp(max(x, -60.0))
+    return float(z / (1.0 + z))
+
+
+def _fd_hvp_mw(
+    oracle: QuantumOracle,
+    mol: MoleculeInput,
+    q_int: np.ndarray,
+    vec_int: np.ndarray,
+    inv_sqrt_m_3: np.ndarray,
+    *,
+    delta_bohr: float = 2.0e-3,
+) -> tuple[np.ndarray, bool, int]:
+    """Central-difference mass-weighted HVP ``Q^T H_mw Q vec_int`` via one 2-mol batch."""
+    v_mw = q_int @ vec_int
+    step_bohr = (v_mw * inv_sqrt_m_3).reshape(mol.n_atoms, 3)
+    cart_norm = float(np.linalg.norm(step_bohr))
+    if cart_norm < 1.0e-14:
+        return np.zeros_like(vec_int), False, 0
+    scale = delta_bohr / cart_norm
+    step_ang = (step_bohr * scale) * ANGSTROM_PER_BOHR
+
+    mol_p = MoleculeInput(mol.atomic_numbers, mol.coords_ang + step_ang, mol.charge, mol.uhf)
+    mol_m = MoleculeInput(mol.atomic_numbers, mol.coords_ang - step_ang, mol.charge, mol.uhf)
+    res = oracle.evaluate_batch([mol_p, mol_m], want_forces=True)
+    if (not bool(res.converged[0])) or (not bool(res.converged[1])) or res.forces_eh_bohr is None:
+        return np.zeros_like(vec_int), False, 2
+    h_step_cart = -(res.forces_eh_bohr[0].ravel() - res.forces_eh_bohr[1].ravel()) / (2.0 * scale)
+    hv_mw = h_step_cart * inv_sqrt_m_3
+    return q_int.T @ hv_mw, True, 2
+
+
+def matrix_free_lowest_modes(
+    oracle: QuantumOracle,
+    mol: MoleculeInput,
+    *,
+    seed_cart_dir: np.ndarray | None = None,
+    n_lanczos: int = 6,
+    delta_bohr: float = 2.0e-3,
+) -> tuple[np.ndarray, np.ndarray | None, bool, int]:
+    """Full-reorthogonalized matrix-free Lanczos in the ``(3N-6)`` internal MW subspace."""
+    masses = atomic_masses_au(mol.atomic_numbers)
+    sqrt_m_3 = np.repeat(np.sqrt(masses), 3)
+    inv_sqrt_m_3 = 1.0 / sqrt_m_3
+    coords_bohr = np.asarray(mol.coords_ang, dtype=np.float64) * BOHR_PER_ANGSTROM
+    q_int = internal_mw_basis(coords_bohr, masses)
+    d_int = q_int.shape[1]
+    if d_int == 0:
+        return np.zeros(0, dtype=np.float64), None, True, 0
+
+    m_steps = min(int(n_lanczos), d_int)
+    if seed_cart_dir is not None:
+        seed_mw = np.asarray(seed_cart_dir, dtype=np.float64).ravel() * sqrt_m_3
+        v0 = q_int.T @ seed_mw
+    else:
+        rng = np.random.default_rng(42 + mol.n_atoms)
+        v0 = rng.standard_normal(d_int)
+    v0_norm = float(np.linalg.norm(v0))
+    if v0_norm < 1.0e-12:
+        v0 = np.zeros(d_int, dtype=np.float64)
+        v0[0] = 1.0
+    else:
+        v0 = v0 / v0_norm
+
+    basis: list[np.ndarray] = [v0]
+    h_vecs: list[np.ndarray] = []
+    n_evals = 0
+
+    for k in range(m_steps):
+        w, ok, n_ev = _fd_hvp_mw(oracle, mol, q_int, basis[k], inv_sqrt_m_3, delta_bohr=delta_bohr)
+        n_evals += n_ev
+        if not ok:
+            if not h_vecs:
+                return np.zeros(0, dtype=np.float64), None, False, n_evals
+            break
+        h_vecs.append(w)
+
+        if k + 1 < m_steps:
+            r = w.copy()
+            for _ in range(2):
+                for bj in basis:
+                    r = r - float(np.dot(bj, r)) * bj
+            r_norm = float(np.linalg.norm(r))
+            if r_norm < 1.0e-10:
+                found = False
+                for probe_i in range(d_int):
+                    cand = np.zeros(d_int, dtype=np.float64)
+                    cand[probe_i] = 1.0
+                    for bj in basis:
+                        cand = cand - float(np.dot(bj, cand)) * bj
+                    cn = float(np.linalg.norm(cand))
+                    if cn > 1.0e-6:
+                        basis.append(cand / cn)
+                        found = True
+                        break
+                if not found:
+                    break
+            else:
+                basis.append(r / r_norm)
+
+    k_eff = len(h_vecs)
+    q_mat = np.column_stack(basis[:k_eff])
+    hq_mat = np.column_stack(h_vecs)
+    t_mat = q_mat.T @ hq_mat
+    t_mat = 0.5 * (t_mat + t_mat.T)
+    evals, evecs = np.linalg.eigh(t_mat)
+    freqs_cm1 = signed_eigenvalues_to_cm1(evals)
+
+    v1_int = q_mat @ evecs[:, 0]
+    v1_mw = q_int @ v1_int
+    v1_cart = (v1_mw * inv_sqrt_m_3).reshape(mol.n_atoms, 3)
+    v1_norm = float(np.linalg.norm(v1_cart))
+    v1_unit = v1_cart / v1_norm if v1_norm > 1.0e-14 else None
+    return freqs_cm1, v1_unit, True, n_evals
+
+
+def exact_numerical_hessian_modes(
+    oracle: QuantumOracle,
+    mol: MoleculeInput,
+    *,
+    delta_bohr: float = 2.0e-3,
+) -> tuple[np.ndarray, np.ndarray | None, bool, int]:
+    """Exact full central-difference internal Hessian modes in one batched oracle call."""
+    n_at = mol.n_atoms
+    n_dof = 3 * n_at
+    masses = atomic_masses_au(mol.atomic_numbers)
+    inv_sqrt_m_3 = 1.0 / np.repeat(np.sqrt(masses), 3)
+    coords_bohr = np.asarray(mol.coords_ang, dtype=np.float64) * BOHR_PER_ANGSTROM
+    q_int = internal_mw_basis(coords_bohr, masses)
+    if q_int.shape[1] == 0:
+        return np.zeros(0, dtype=np.float64), None, True, 0
+
+    delta_ang = delta_bohr * ANGSTROM_PER_BOHR
+    displaced: list[MoleculeInput] = []
+    for ia in range(n_at):
+        for ic in range(3):
+            rp = mol.coords_ang.copy()
+            rm = mol.coords_ang.copy()
+            rp[ia, ic] += delta_ang
+            rm[ia, ic] -= delta_ang
+            displaced.append(MoleculeInput(mol.atomic_numbers, rp, mol.charge, mol.uhf))
+            displaced.append(MoleculeInput(mol.atomic_numbers, rm, mol.charge, mol.uhf))
+
+    res = oracle.evaluate_batch(displaced, want_forces=True)
+    if (not bool(np.all(res.converged))) or res.forces_eh_bohr is None:
+        return np.zeros(0, dtype=np.float64), None, False, len(displaced)
+
+    h_cart = np.zeros((n_dof, n_dof), dtype=np.float64)
+    for col in range(n_dof):
+        fp = res.forces_eh_bohr[2 * col].ravel()
+        fm = res.forces_eh_bohr[2 * col + 1].ravel()
+        h_cart[:, col] = -(fp - fm) / (2.0 * delta_bohr)
+    h_cart = 0.5 * (h_cart + h_cart.T)
+    h_mw = h_cart * np.outer(inv_sqrt_m_3, inv_sqrt_m_3)
+    h_int = q_int.T @ h_mw @ q_int
+    h_int = 0.5 * (h_int + h_int.T)
+
+    evals, evecs = np.linalg.eigh(h_int)
+    freqs_cm1 = signed_eigenvalues_to_cm1(evals)
+    v1_mw = q_int @ evecs[:, 0]
+    v1_cart = (v1_mw * inv_sqrt_m_3).reshape(n_at, 3)
+    v1_norm = float(np.linalg.norm(v1_cart))
+    v1_unit = v1_cart / v1_norm if v1_norm > 1.0e-14 else None
+    return freqs_cm1, v1_unit, True, len(displaced)
+
+
+def gentlest_ascent_search(
+    oracle: QuantumOracle,
+    mol_init: MoleculeInput,
+    *,
+    seed_cart_dir: np.ndarray | None = None,
+    n_steps: int = 16,
+    step_scale_bohr: float = 0.35,
+    max_step_ang: float = 0.06,
+    mode_step: float = 0.45,
+    delta_bohr: float = 2.0e-3,
+    grad_tol_eh_bohr: float = 1.0e-3,
+) -> tuple[MoleculeInput, np.ndarray | None, int]:
+    """Short Cartesian Gentlest-Ascent Dynamics (GAD) local saddle search (3-mol batch/step).
+
+    Operates in the unweighted ``(3N-6)`` internal Cartesian subspace (exact Sylvester inertia
+    parity with mass-weighted Hessian) with scale-invariant Rayleigh mode tracking and adaptive
+    step damping so stiff harmonic modes never overshoot.
+    """
+    n_at = mol_init.n_atoms
+    unit_masses = np.ones(n_at, dtype=np.float64)
+    coords_ang = np.asarray(mol_init.coords_ang, dtype=np.float64).copy()
+
+    q_int = internal_mw_basis(coords_ang * BOHR_PER_ANGSTROM, unit_masses)
+    if q_int.shape[1] == 0:
+        return mol_init, None, 0
+    if seed_cart_dir is not None:
+        v = q_int @ (q_int.T @ np.asarray(seed_cart_dir, dtype=np.float64).ravel())
+    else:
+        v = q_int[:, 0].copy()
+    v_norm = float(np.linalg.norm(v))
+    v = v / v_norm if v_norm > 1.0e-12 else q_int[:, 0].copy()
+
+    n_evals = 0
+    best_coords = coords_ang.copy()
+    best_grad = float("inf")
+    prev_grad = float("inf")
+    cur_step_scale = float(step_scale_bohr)
+
+    for _ in range(int(n_steps)):
+        q_int = internal_mw_basis(coords_ang * BOHR_PER_ANGSTROM, unit_masses)
+        v = q_int @ (q_int.T @ v)
+        vn = float(np.linalg.norm(v))
+        if vn < 1.0e-12:
+            break
+        v /= vn
+
+        dv_ang = (v.reshape(n_at, 3) * delta_bohr) * ANGSTROM_PER_BOHR
+        m0 = MoleculeInput(mol_init.atomic_numbers, coords_ang, mol_init.charge, mol_init.uhf)
+        mp = MoleculeInput(mol_init.atomic_numbers, coords_ang + dv_ang, mol_init.charge, mol_init.uhf)
+        mm = MoleculeInput(mol_init.atomic_numbers, coords_ang - dv_ang, mol_init.charge, mol_init.uhf)
+        res = oracle.evaluate_batch([m0, mp, mm], want_forces=True)
+        n_evals += 3
+        if (not bool(np.all(res.converged))) or res.forces_eh_bohr is None:
+            break
+
+        f0 = res.forces_eh_bohr[0]
+        g_rms = float(np.sqrt(np.mean(f0 * f0)))
+        if g_rms < best_grad:
+            best_grad = g_rms
+            best_coords = coords_ang.copy()
+        if g_rms < grad_tol_eh_bohr:
+            break
+        if np.isfinite(prev_grad):
+            if g_rms > prev_grad * 1.02:
+                cur_step_scale = max(cur_step_scale * 0.5, 0.04)
+            elif g_rms < prev_grad * 0.98:
+                cur_step_scale = min(cur_step_scale * 1.15, 0.90)
+        prev_grad = g_rms
+
+        # Scale-invariant projected Rayleigh quotient gradient descent for lowest Cartesian mode
+        hv_raw = -(res.forces_eh_bohr[1].ravel() - res.forces_eh_bohr[2].ravel()) / (2.0 * delta_bohr)
+        hv = q_int @ (q_int.T @ hv_raw)
+        rayleigh = float(np.dot(v, hv))
+        mode_grad = hv - rayleigh * v
+        mg_norm = float(np.linalg.norm(mode_grad))
+        if mg_norm > 1.0e-12:
+            angle = min(float(mode_step), 0.5 * mg_norm / (abs(rayleigh) + mg_norm + 1.0e-12))
+            v = v - angle * (mode_grad / mg_norm)
+            v = q_int @ (q_int.T @ v)
+            v /= max(float(np.linalg.norm(v)), 1.0e-12)
+
+        u_cart = v.reshape(n_at, 3)
+        f_int = (q_int @ (q_int.T @ f0.ravel())).reshape(n_at, 3)
+        f_gad = f_int - 2.0 * float(np.sum(f_int * u_cart)) * u_cart
+        f_gad = f_gad - np.mean(f_gad, axis=0, keepdims=True)
+        dx_ang = f_gad * (cur_step_scale * ANGSTROM_PER_BOHR)
+        max_atom_step = float(np.max(np.linalg.norm(dx_ang, axis=-1)))
+        if max_atom_step > max_step_ang:
+            dx_ang = dx_ang * (max_step_ang / max_atom_step)
+
+        cand = coords_ang + dx_ang
+        if min_interatomic_distance(cand) < 0.55:
+            cur_step_scale *= 0.5
+            continue
+        coords_ang = cand
+
+    v1_cart = v.reshape(n_at, 3)
+    v1_norm = float(np.linalg.norm(v1_cart))
+    v1_unit = v1_cart / v1_norm if v1_norm > 1.0e-14 else None
+    return MoleculeInput(mol_init.atomic_numbers, best_coords, mol_init.charge, mol_init.uhf), v1_unit, n_evals
+
+
+def _run_bidirectional_descent(
+    oracle: QuantumOracle,
+    mol_ts: MoleculeInput,
+    v1_cart_unit: np.ndarray,
+    *,
+    init_disp_ang: float = 0.14,
+    n_steps: int = 20,
+    step_size_ang: float = 0.06,
+    grad_tol_eh_bohr: float = 5.0e-3,
+) -> tuple[np.ndarray, np.ndarray, float, float, int]:
+    d_unit = np.asarray(v1_cart_unit, dtype=np.float64).reshape(mol_ts.n_atoms, 3)
+    d_norm = float(np.linalg.norm(d_unit))
+    if d_norm < 1.0e-12:
+        return mol_ts.coords_ang.copy(), mol_ts.coords_ang.copy(), float("nan"), float("nan"), 0
+    d_unit = d_unit / d_norm
+
+    r_plus = mol_ts.coords_ang + init_disp_ang * d_unit
+    r_minus = mol_ts.coords_ang - init_disp_ang * d_unit
+    e_plus = float("nan")
+    e_minus = float("nan")
+    active = [True, True]
+    n_evals = 0
+
+    for _ in range(int(n_steps)):
+        if not any(active):
+            break
+        m_plus = MoleculeInput(mol_ts.atomic_numbers, r_plus, mol_ts.charge, mol_ts.uhf)
+        m_minus = MoleculeInput(mol_ts.atomic_numbers, r_minus, mol_ts.charge, mol_ts.uhf)
+        res = oracle.evaluate_batch([m_plus, m_minus], want_forces=True)
+        n_evals += 2
+        if res.forces_eh_bohr is None:
+            break
+        for b_idx, coords_ref in enumerate([r_plus, r_minus]):
+            if not active[b_idx]:
+                continue
+            if not bool(res.converged[b_idx]):
+                active[b_idx] = False
+                continue
+            if b_idx == 0:
+                e_plus = float(res.energies_eh[0])
+            else:
+                e_minus = float(res.energies_eh[1])
+            f = res.forces_eh_bohr[b_idx]
+            f_rms = float(np.sqrt(np.mean(f * f)))
+            if f_rms < grad_tol_eh_bohr:
+                active[b_idx] = False
+                continue
+            f_max = float(np.max(np.linalg.norm(f, axis=-1)))
+            scale = min(step_size_ang / max(f_max, 1.0e-12), 1.2)
+            step = f * scale
+            max_a = float(np.max(np.linalg.norm(step, axis=-1)))
+            if max_a > step_size_ang:
+                step *= step_size_ang / max_a
+            nxt = coords_ref + step
+            if min_interatomic_distance(nxt) < 0.50:
+                active[b_idx] = False
+                continue
+            if b_idx == 0:
+                r_plus = nxt
+            else:
+                r_minus = nxt
+
+    return r_plus, r_minus, e_plus, e_minus, n_evals
+
+
+def damped_irc_single_ended(
+    oracle: QuantumOracle,
+    mol_ts: MoleculeInput,
+    v1_cart_unit: np.ndarray,
+    mol_r: MoleculeInput,
+    *,
+    init_disp_ang: float = 0.14,
+    n_steps: int = 20,
+    step_size_ang: float = 0.06,
+) -> dict[str, object]:
+    """Conformation-invariant single-ended bidirectional damped IRC (``one_R`` / ``both_R`` / ``no_R``)."""
+    r_plus, r_minus, e_plus, e_minus, n_evals = _run_bidirectional_descent(
+        oracle, mol_ts, v1_cart_unit, init_disp_ang=init_disp_ang, n_steps=n_steps, step_size_ang=step_size_ang
+    )
+    z = mol_r.atomic_numbers
+    adj_r = covalent_adjacency(z, mol_r.coords_ang)
+    adj_plus = covalent_adjacency(z, r_plus)
+    adj_minus = covalent_adjacency(z, r_minus)
+
+    match_plus_r = graph_is_same_topology(z, adj_plus, adj_r, charge=mol_r.charge, uhf=mol_r.uhf)
+    match_minus_r = graph_is_same_topology(z, adj_minus, adj_r, charge=mol_r.charge, uhf=mol_r.uhf)
+    f1_plus_r = bond_graph_f1(adj_plus, adj_r)
+    f1_minus_r = bond_graph_f1(adj_minus, adj_r)
+    f1_branches = bond_graph_f1(adj_plus, adj_minus)
+
+    if match_plus_r and match_minus_r:
+        return {
+            "irc_label": "both_R",
+            "irc_connected": False,
+            "irc_score": 0.0,
+            "x_p_irc": None,
+            "b_p_irc": None,
+            "e_p_eh": float("nan"),
+            "channel_key": None,
+            "channel_display": None,
+            "n_evals": n_evals,
+        }
+
+    if match_plus_r != match_minus_r:
+        if match_plus_r:
+            x_p, adj_p, e_p = r_minus, adj_minus, e_minus
+        else:
+            x_p, adj_p, e_p = r_plus, adj_plus, e_plus
+        if min_interatomic_distance(x_p) < 0.60 or float(np.ptp(x_p, axis=0).max()) > 45.0:
+            return {
+                "irc_label": "no_R",
+                "irc_connected": False,
+                "irc_score": 0.15,
+                "x_p_irc": None,
+                "b_p_irc": None,
+                "e_p_eh": float("nan"),
+                "channel_key": None,
+                "channel_display": None,
+                "n_evals": n_evals,
+            }
+        chan_key, chan_disp = canonical_channel_key(
+            z, adj_r, adj_p, charge=mol_r.charge, uhf=mol_r.uhf
+        )
+        b_p_irc = approximate_be_from_graph(
+            z, adj_p, charge=mol_r.charge, uhf=mol_r.uhf
+        ).astype(np.float32)
+        return {
+            "irc_label": "one_R",
+            "irc_connected": True,
+            "irc_score": 1.0,
+            "x_p_irc": x_p,
+            "b_p_irc": b_p_irc,
+            "e_p_eh": e_p,
+            "channel_key": chan_key,
+            "channel_display": chan_disp,
+            "n_evals": n_evals,
+        }
+
+    smooth = float(0.30 * max(f1_plus_r, f1_minus_r) * (1.0 - 0.5 * f1_branches))
+    return {
+        "irc_label": "no_R",
+        "irc_connected": False,
+        "irc_score": smooth,
+        "x_p_irc": None,
+        "b_p_irc": None,
+        "e_p_eh": float("nan"),
+        "channel_key": None,
+        "channel_display": None,
+        "n_evals": n_evals,
+    }
+
+
+def damped_irc_double_ended(
+    oracle: QuantumOracle,
+    mol_ts: MoleculeInput,
+    v1_cart_unit: np.ndarray,
+    mol_r: MoleculeInput,
+    mol_p: MoleculeInput,
+    *,
+    init_disp_ang: float = 0.14,
+    n_steps: int = 20,
+    step_size_ang: float = 0.06,
+) -> tuple[bool, float, int]:
+    """Conformation-invariant double-ended damped IRC."""
+    r_plus, r_minus, _ep, _em, n_evals = _run_bidirectional_descent(
+        oracle, mol_ts, v1_cart_unit, init_disp_ang=init_disp_ang, n_steps=n_steps, step_size_ang=step_size_ang
+    )
+    z = mol_r.atomic_numbers
+    adj_r = covalent_adjacency(z, mol_r.coords_ang)
+    adj_p = covalent_adjacency(z, mol_p.coords_ang)
+    adj_plus = covalent_adjacency(z, r_plus)
+    adj_minus = covalent_adjacency(z, r_minus)
+
+    f1_pr_1 = 0.5 * (bond_graph_f1(adj_plus, adj_r) + bond_graph_f1(adj_minus, adj_p))
+    f1_pr_2 = 0.5 * (bond_graph_f1(adj_plus, adj_p) + bond_graph_f1(adj_minus, adj_r))
+    irc_score = float(max(f1_pr_1, f1_pr_2))
+
+    exact_rp = (
+        graph_is_same_topology(z, adj_plus, adj_r, charge=mol_r.charge, uhf=mol_r.uhf)
+        and graph_is_same_topology(z, adj_minus, adj_p, charge=mol_p.charge, uhf=mol_p.uhf)
+    )
+    exact_pr = (
+        graph_is_same_topology(z, adj_plus, adj_p, charge=mol_p.charge, uhf=mol_p.uhf)
+        and graph_is_same_topology(z, adj_minus, adj_r, charge=mol_r.charge, uhf=mol_r.uhf)
+    )
+    high_f1 = (
+        (bond_graph_f1(adj_plus, adj_r) >= 0.90 and bond_graph_f1(adj_minus, adj_p) >= 0.90)
+        or (bond_graph_f1(adj_plus, adj_p) >= 0.90 and bond_graph_f1(adj_minus, adj_r) >= 0.90)
+    )
+    dist_rp = distance_matrix_mae(mol_r.coords_ang, mol_p.coords_ang)
+    dist_br = distance_matrix_mae(r_plus, r_minus)
+    distinct_ok = (dist_rp < 0.10) or (dist_br > 0.08)
+    connected = bool((exact_rp or exact_pr or high_f1) and distinct_ok)
+    return connected, irc_score, n_evals
+
+
+def shape_single_ended_group_rewards(
+    results: list[VerificationResult],
+    *,
+    known_channel_keys: set[str] | None = None,
+    reward_cfg: RewardConfig | None = None,
+    enable_diversity: bool = True,
+) -> np.ndarray:
+    """Apply submodular group channel-diversity & novelty shaping to prevent mode collapse."""
+    cfg = reward_cfg or RewardConfig()
+    shaped = np.array([r.reward for r in results], dtype=np.float64)
+    if not enable_diversity:
+        return shaped
+
+    known = known_channel_keys or set()
+    by_chan: dict[str, list[int]] = {}
+    for idx, res in enumerate(results):
+        if res.is_index1_saddle and res.irc_label == "one_R" and res.channel_key is not None:
+            by_chan.setdefault(res.channel_key, []).append(idx)
+
+    for c_key, idxs in by_chan.items():
+        idxs_sorted = sorted(idxs, key=lambda i: -results[i].reward)
+        for rank_0, idx in enumerate(idxs_sorted):
+            mult = 1.0 / np.sqrt(float(rank_0 + 1))
+            delta = (mult - 1.0) * cfg.irc_bonus
+            if rank_0 == 0 and c_key not in known:
+                delta += cfg.novelty_bonus
+            shaped[idx] += delta
+    return shaped
+
+
+class MatrixFreeSaddleVerifier:
+    """Unified single-ended (product-free BE-seeded) and double-ended matrix-free saddle verifier."""
+
+    def __init__(
+        self,
+        oracle: QuantumOracle,
+        *,
+        reward_cfg: RewardConfig | None = None,
+        n_lanczos: int = 6,
+        use_exact_hessian: bool = False,
+        check_irc: bool = True,
+        irc_steps: int = 20,
+        delta_bohr: float = 2.0e-3,
+    ) -> None:
+        self.oracle = oracle
+        self.cfg = reward_cfg or RewardConfig()
+        self.n_lanczos = int(n_lanczos)
+        self.use_exact_hessian = bool(use_exact_hessian)
+        self.check_irc = bool(check_irc)
+        self.irc_steps = int(irc_steps)
+        self.delta_bohr = float(delta_bohr)
+
+    def _clash_result(self, min_d: float) -> VerificationResult:
+        cfg = self.cfg
+        safe_d = 0.0 if not np.isfinite(min_d) else max(0.0, min_d)
+        clash_rew = float(-1.0 + 0.5 * (safe_d / max(cfg.min_dist_cutoff_ang, 1.0e-6)))
+        return VerificationResult(
+            status="clash",
+            converged=False,
+            energy_eh=float("nan"),
+            barrier_fwd_kcal=float("nan"),
+            barrier_rev_kcal=float("nan"),
+            grad_rms_eh_bohr=float("inf"),
+            grad_max_eh_bohr=float("inf"),
+            min_dist_ang=min_d,
+            nu1_cm1=0.0,
+            nu2_cm1=0.0,
+            n_imag=0,
+            is_index1_saddle=False,
+            v1_cart_unit=None,
+            irc_label="not_run",
+            irc_connected=False,
+            irc_score=0.0,
+            channel_key=None,
+            channel_display=None,
+            x_p_irc_ang=None,
+            b_p_irc=None,
+            spin_contamination=0.0,
+            reward=clash_rew,
+            reward_components={"clash_penalty": clash_rew},
+            n_oracle_evals=0,
+        )
+
+    def verify_single_ended(
+        self,
+        mol_ts: MoleculeInput,
+        mol_r: MoleculeInput,
+        *,
+        b_r: np.ndarray | None = None,
+        b_pred: np.ndarray | None = None,
+        e_r_eh: float | None = None,
+    ) -> VerificationResult:
+        """Verify a single-ended candidate TS with zero product knowledge."""
+        cfg = self.cfg
+        min_d = min_interatomic_distance(mol_ts.coords_ang)
+        if (not np.all(np.isfinite(mol_ts.coords_ang))) or min_d < cfg.min_dist_cutoff_ang:
+            return self._clash_result(min_d)
+
+        eval_mols = [mol_ts]
+        need_r = e_r_eh is None
+        if need_r:
+            eval_mols.append(mol_r)
+        sp_res = self.oracle.evaluate_batch(eval_mols, want_forces=True)
+        n_evals = len(eval_mols)
+
+        if (not bool(sp_res.converged[0])) or sp_res.forces_eh_bohr is None:
+            return VerificationResult(
+                status="scf_fail",
+                converged=False,
+                energy_eh=float("nan"),
+                barrier_fwd_kcal=float("nan"),
+                barrier_rev_kcal=float("nan"),
+                grad_rms_eh_bohr=float("inf"),
+                grad_max_eh_bohr=float("inf"),
+                min_dist_ang=min_d,
+                nu1_cm1=0.0,
+                nu2_cm1=0.0,
+                n_imag=0,
+                is_index1_saddle=False,
+                v1_cart_unit=None,
+                irc_label="not_run",
+                irc_connected=False,
+                irc_score=0.0,
+                channel_key=None,
+                channel_display=None,
+                x_p_irc_ang=None,
+                b_p_irc=None,
+                spin_contamination=0.0,
+                reward=-0.8,
+                reward_components={"scf_fail": -0.8},
+                n_oracle_evals=n_evals,
+            )
+
+        e_ts = float(sp_res.energies_eh[0])
+        f_ts = sp_res.forces_eh_bohr[0]
+        g_rms = float(np.sqrt(np.mean(f_ts * f_ts)))
+        g_max = float(np.max(np.abs(f_ts)))
+        s2_contam = abs(float(sp_res.s2_expectation[0]) - mol_ts.exact_s2)
+        if need_r:
+            e_r_eh = float(sp_res.energies_eh[1]) if bool(sp_res.converged[1]) else e_ts
+        assert e_r_eh is not None
+        bar_fwd = (e_ts - e_r_eh) * HARTREE_TO_KCAL_MOL
+
+        seed_dir: np.ndarray | None = None
+        if b_r is not None and b_pred is not None:
+            seed_dir = be_change_reaction_seed(
+                mol_ts.coords_ang,
+                b_pred - b_r,
+                fallback_disp=mol_ts.coords_ang - mol_r.coords_ang,
+            )
+        else:
+            disp = mol_ts.coords_ang - mol_r.coords_ang
+            if float(np.linalg.norm(disp)) > 1.0e-8:
+                seed_dir = disp / float(np.linalg.norm(disp))
+
+        if self.use_exact_hessian:
+            freqs, v1_unit, spec_ok, n_h = exact_numerical_hessian_modes(
+                self.oracle, mol_ts, delta_bohr=self.delta_bohr
+            )
+        else:
+            freqs, v1_unit, spec_ok, n_h = matrix_free_lowest_modes(
+                self.oracle,
+                mol_ts,
+                seed_cart_dir=seed_dir,
+                n_lanczos=self.n_lanczos,
+                delta_bohr=self.delta_bohr,
+            )
+        n_evals += n_h
+
+        nu1 = float(freqs[0]) if (spec_ok and len(freqs) >= 1) else 0.0
+        nu2 = float(freqs[1]) if (spec_ok and len(freqs) >= 2) else 100.0
+        n_imag = int(np.sum(freqs < -cfg.second_mode_tol_cm1)) if spec_ok else 0
+        is_index1 = bool(
+            spec_ok and (nu1 < -cfg.imag_min_cm1) and (nu2 > -cfg.second_mode_tol_cm1)
+        )
+
+        irc_label = "not_run"
+        irc_connected = False
+        irc_score = 0.0
+        chan_key = None
+        chan_disp = None
+        x_p_irc = None
+        b_p_irc = None
+        bar_rev = float("nan")
+        if self.check_irc and v1_unit is not None and nu1 < -20.0:
+            irc_out = damped_irc_single_ended(
+                self.oracle, mol_ts, v1_unit, mol_r, n_steps=self.irc_steps
+            )
+            n_evals += int(irc_out["n_evals"])  # type: ignore[arg-type]
+            irc_label = str(irc_out["irc_label"])
+            irc_connected = bool(irc_out["irc_connected"])
+            irc_score = float(irc_out["irc_score"])  # type: ignore[arg-type]
+            chan_key = irc_out["channel_key"]  # type: ignore[assignment]
+            chan_disp = irc_out["channel_display"]  # type: ignore[assignment]
+            x_p_irc = irc_out["x_p_irc"]  # type: ignore[assignment]
+            b_p_irc = irc_out["b_p_irc"]  # type: ignore[assignment]
+            e_p_eh = float(irc_out["e_p_eh"])  # type: ignore[arg-type]
+            if np.isfinite(e_p_eh):
+                bar_rev = (e_ts - e_p_eh) * HARTREE_TO_KCAL_MOL
+
+        r_grad = float(np.exp(-g_rms / cfg.grad_scale_eh_bohr))
+        r_spec = _sigmoid((-nu1 - cfg.imag_min_cm1) / cfg.imag_scale_cm1) * _sigmoid(
+            (nu2 + cfg.second_mode_tol_cm1) / cfg.second_mode_scale_cm1
+        )
+        bar_lo = min(bar_fwd, bar_rev) if np.isfinite(bar_rev) else bar_fwd
+        bar_hi = max(bar_fwd, bar_rev) if np.isfinite(bar_rev) else bar_fwd
+        r_barrier = float(
+            _sigmoid((bar_lo - cfg.min_barrier_kcal) / 5.0)
+            * _sigmoid((cfg.max_barrier_kcal - bar_hi) / 25.0)
+        )
+        p_spin = float(cfg.w_spin_penalty * max(0.0, s2_contam - 0.10))
+        p_extra_imag = float(cfg.w_extra_imag_penalty * max(0, n_imag - 1))
+        p_both_r = float(cfg.both_r_penalty if irc_label == "both_R" else 0.0)
+        irc_gated = float(irc_score * (0.35 + 0.65 * r_spec)) if irc_label != "both_R" else 0.0
+
+        reward = (
+            cfg.w_grad * r_grad
+            + cfg.w_spec * r_spec
+            + cfg.w_irc * irc_gated
+            + cfg.w_barrier * r_barrier
+            + (cfg.index1_bonus if is_index1 else 0.0)
+            + (cfg.irc_bonus if (is_index1 and irc_connected and irc_label == "one_R") else 0.0)
+            - p_spin
+            - p_extra_imag
+            - p_both_r
+        )
+
+        if not is_index1:
+            status = "non_index1"
+        elif irc_label == "one_R":
+            status = "verified_one_R"
+        elif irc_label == "both_R":
+            status = "index1_both_R"
+        else:
+            status = "index1_no_R"
+
+        return VerificationResult(
+            status=status,
+            converged=True,
+            energy_eh=e_ts,
+            barrier_fwd_kcal=bar_fwd,
+            barrier_rev_kcal=bar_rev,
+            grad_rms_eh_bohr=g_rms,
+            grad_max_eh_bohr=g_max,
+            min_dist_ang=min_d,
+            nu1_cm1=nu1,
+            nu2_cm1=nu2,
+            n_imag=n_imag,
+            is_index1_saddle=is_index1,
+            v1_cart_unit=v1_unit,
+            irc_label=irc_label,
+            irc_connected=irc_connected,
+            irc_score=irc_score,
+            channel_key=chan_key,
+            channel_display=chan_disp,
+            x_p_irc_ang=x_p_irc,
+            b_p_irc=b_p_irc,
+            spin_contamination=s2_contam,
+            reward=float(reward),
+            reward_components={
+                "r_grad": r_grad,
+                "r_spec": r_spec,
+                "r_irc": irc_score,
+                "r_barrier": r_barrier,
+                "p_spin": -p_spin,
+                "p_extra_imag": -p_extra_imag,
+                "p_both_r": -p_both_r,
+            },
+            n_oracle_evals=n_evals,
+        )
+
+    def search_and_verify_single_ended(
+        self,
+        mol_ts: MoleculeInput,
+        mol_r: MoleculeInput,
+        *,
+        b_r: np.ndarray | None = None,
+        b_pred: np.ndarray | None = None,
+        gad_steps: int = 16,
+        e_r_eh: float | None = None,
+    ) -> tuple[MoleculeInput, VerificationResult]:
+        """Run BE-seeded GAD search then single-ended Morse index-1 + IRC verification."""
+        if gad_steps > 0 and min_interatomic_distance(mol_ts.coords_ang) >= self.cfg.min_dist_cutoff_ang:
+            seed_dir = (
+                be_change_reaction_seed(
+                    mol_ts.coords_ang,
+                    b_pred - b_r,
+                    fallback_disp=mol_ts.coords_ang - mol_r.coords_ang,
+                )
+                if (b_r is not None and b_pred is not None)
+                else (mol_ts.coords_ang - mol_r.coords_ang)
+            )
+            refined, _v1, n_gad = gentlest_ascent_search(
+                self.oracle,
+                mol_ts,
+                seed_cart_dir=seed_dir,
+                n_steps=gad_steps,
+                delta_bohr=self.delta_bohr,
+            )
+        else:
+            refined, n_gad = mol_ts, 0
+        ver = self.verify_single_ended(refined, mol_r, b_r=b_r, b_pred=b_pred, e_r_eh=e_r_eh)
+        ver.n_oracle_evals += n_gad
+        return refined, ver
+
+    def verify_double_ended(
+        self,
+        mol_ts: MoleculeInput,
+        mol_r: MoleculeInput,
+        mol_p: MoleculeInput,
+        *,
+        e_r_eh: float | None = None,
+        e_p_eh: float | None = None,
+    ) -> VerificationResult:
+        """Verify a double-ended candidate TS for scale-consistency parity ablations."""
+        cfg = self.cfg
+        min_d = min_interatomic_distance(mol_ts.coords_ang)
+        if (not np.all(np.isfinite(mol_ts.coords_ang))) or min_d < cfg.min_dist_cutoff_ang:
+            return self._clash_result(min_d)
+
+        eval_mols = [mol_ts]
+        need_r = e_r_eh is None
+        need_p = e_p_eh is None
+        if need_r:
+            eval_mols.append(mol_r)
+        if need_p:
+            eval_mols.append(mol_p)
+        sp_res = self.oracle.evaluate_batch(eval_mols, want_forces=True)
+        n_evals = len(eval_mols)
+        if (not bool(sp_res.converged[0])) or sp_res.forces_eh_bohr is None:
+            return VerificationResult(
+                status="scf_fail", converged=False, energy_eh=float("nan"),
+                barrier_fwd_kcal=float("nan"), barrier_rev_kcal=float("nan"),
+                grad_rms_eh_bohr=float("inf"), grad_max_eh_bohr=float("inf"),
+                min_dist_ang=min_d, nu1_cm1=0.0, nu2_cm1=0.0, n_imag=0,
+                is_index1_saddle=False, v1_cart_unit=None, irc_label="not_run",
+                irc_connected=False, irc_score=0.0, channel_key=None, channel_display=None,
+                x_p_irc_ang=None, b_p_irc=None, spin_contamination=0.0, reward=-0.8,
+                reward_components={"scf_fail": -0.8}, n_oracle_evals=n_evals,
+            )
+
+        e_ts = float(sp_res.energies_eh[0])
+        f_ts = sp_res.forces_eh_bohr[0]
+        g_rms = float(np.sqrt(np.mean(f_ts * f_ts)))
+        g_max = float(np.max(np.abs(f_ts)))
+        s2_contam = abs(float(sp_res.s2_expectation[0]) - mol_ts.exact_s2)
+        ptr = 1
+        if need_r:
+            e_r_eh = float(sp_res.energies_eh[ptr]) if bool(sp_res.converged[ptr]) else e_ts
+            ptr += 1
+        if need_p:
+            e_p_eh = float(sp_res.energies_eh[ptr]) if bool(sp_res.converged[ptr]) else e_ts
+        assert e_r_eh is not None and e_p_eh is not None
+        bar_fwd = (e_ts - e_r_eh) * HARTREE_TO_KCAL_MOL
+        bar_rev = (e_ts - e_p_eh) * HARTREE_TO_KCAL_MOL
+
+        seed_dir = mol_p.coords_ang - mol_r.coords_ang
+        if self.use_exact_hessian:
+            freqs, v1_unit, spec_ok, n_h = exact_numerical_hessian_modes(
+                self.oracle, mol_ts, delta_bohr=self.delta_bohr
+            )
+        else:
+            freqs, v1_unit, spec_ok, n_h = matrix_free_lowest_modes(
+                self.oracle, mol_ts, seed_cart_dir=seed_dir, n_lanczos=self.n_lanczos, delta_bohr=self.delta_bohr
+            )
+        n_evals += n_h
+        nu1 = float(freqs[0]) if (spec_ok and len(freqs) >= 1) else 0.0
+        nu2 = float(freqs[1]) if (spec_ok and len(freqs) >= 2) else 100.0
+        n_imag = int(np.sum(freqs < -cfg.second_mode_tol_cm1)) if spec_ok else 0
+        is_index1 = bool(spec_ok and (nu1 < -cfg.imag_min_cm1) and (nu2 > -cfg.second_mode_tol_cm1))
+
+        irc_connected = False
+        irc_score = 0.0
+        irc_label = "not_run"
+        if self.check_irc and v1_unit is not None and nu1 < -20.0:
+            irc_connected, irc_score, n_irc = damped_irc_double_ended(
+                self.oracle, mol_ts, v1_unit, mol_r, mol_p, n_steps=self.irc_steps
+            )
+            n_evals += n_irc
+            irc_label = "double_ok" if irc_connected else "double_fail"
+
+        r_grad = float(np.exp(-g_rms / cfg.grad_scale_eh_bohr))
+        r_spec = _sigmoid((-nu1 - cfg.imag_min_cm1) / cfg.imag_scale_cm1) * _sigmoid(
+            (nu2 + cfg.second_mode_tol_cm1) / cfg.second_mode_scale_cm1
+        )
+        r_barrier = float(
+            _sigmoid((min(bar_fwd, bar_rev) - cfg.min_barrier_kcal) / 5.0)
+            * _sigmoid((cfg.max_barrier_kcal - max(bar_fwd, bar_rev)) / 25.0)
+        )
+        p_spin = float(cfg.w_spin_penalty * max(0.0, s2_contam - 0.10))
+        p_extra_imag = float(cfg.w_extra_imag_penalty * max(0, n_imag - 1))
+        reward = (
+            cfg.w_grad * r_grad
+            + cfg.w_spec * r_spec
+            + cfg.w_irc * irc_score * (0.35 + 0.65 * r_spec)
+            + cfg.w_barrier * r_barrier
+            + (cfg.index1_bonus if is_index1 else 0.0)
+            + (cfg.irc_bonus if (is_index1 and irc_connected) else 0.0)
+            - p_spin
+            - p_extra_imag
+        )
+        status = "verified_double" if (is_index1 and irc_connected) else ("non_index1" if not is_index1 else "index1_no_R")
+        return VerificationResult(
+            status=status, converged=True, energy_eh=e_ts,
+            barrier_fwd_kcal=bar_fwd, barrier_rev_kcal=bar_rev,
+            grad_rms_eh_bohr=g_rms, grad_max_eh_bohr=g_max,
+            min_dist_ang=min_d, nu1_cm1=nu1, nu2_cm1=nu2, n_imag=n_imag,
+            is_index1_saddle=is_index1, v1_cart_unit=v1_unit, irc_label=irc_label,
+            irc_connected=irc_connected, irc_score=irc_score, channel_key=None, channel_display=None,
+            x_p_irc_ang=None, b_p_irc=None, spin_contamination=s2_contam, reward=float(reward),
+            reward_components={"r_grad": r_grad, "r_spec": r_spec, "r_irc": irc_score, "r_barrier": r_barrier},
+            n_oracle_evals=n_evals,
+        )
