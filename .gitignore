@@ -1,0 +1,26 @@
+# Python / Packaging
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+
+# Scientific artifacts, datasets, checkpoints, and local scratch (store heavy data on /data)
+runs/
+checkpoints/
+scratch/
+*.pt
+*.pth
+*.ckpt
+*.npz
+*.npy
+*.h5
+*.hdf5
+*.xyz
+*.traj
+*.log
+*.out
+*.err

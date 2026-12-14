@@ -1,0 +1,453 @@
+{
+  "schema": "xtbflow-v2-evidence/v1",
+  "issue": "#212 (V2-0)",
+  "host": "node2",
+  "python": "3.10.19",
+  "repo_commit": "unknown",
+  "manifest_path": "/data/lhshen/xtbflow-v2/exec-v2-0/data/manifests/v2_ood_splits.json",
+  "manifest_sha256": "a548e4d9e1a06b5ff74314154b6fd2c949f1fa751f4d48d636aa90d735f8069d",
+  "oracle_qualifications": {
+    "tblite_gfn2_xtb": {
+      "oracle": "tblite_gfn2_xtb",
+      "capabilities": {
+        "name": "tblite_gfn2_xtb",
+        "supported_elements": "Z=1..86",
+        "supports_open_shell": true,
+        "supports_charged": true,
+        "supports_electronic_features": true,
+        "variational_forces": true,
+        "fd_verified_max_err_eh_bohr": 1e-06,
+        "is_non_circular_auditor": false
+      },
+      "total_calls": 180,
+      "max_fd_err_eh_bohr": 9.983273617942406e-08,
+      "qualified": true,
+      "probes": [
+        {
+          "label": "H2O_singlet",
+          "charge": 0.0,
+          "uhf": 0,
+          "converged": true,
+          "fd_max_abs_err_eh_bohr": 5.170457588379168e-08,
+          "charge_sum_err": 1.1102230246251565e-15,
+          "spin_pop_sum_err": 0.0,
+          "wiberg_total": 3.68226981737051
+        },
+        {
+          "label": "OH_radical_doublet",
+          "charge": 0.0,
+          "uhf": 1,
+          "converged": true,
+          "fd_max_abs_err_eh_bohr": 9.983273617942406e-08,
+          "charge_sum_err": 1.4654943925052066e-14,
+          "spin_pop_sum_err": 1.509903313490213e-14,
+          "wiberg_total": 1.7741150689196288
+        },
+        {
+          "label": "CH3_radical_doublet",
+          "charge": 0.0,
+          "uhf": 1,
+          "converged": true,
+          "fd_max_abs_err_eh_bohr": 2.3510500392863454e-08,
+          "charge_sum_err": 2.220446049250313e-16,
+          "spin_pop_sum_err": 7.771561172376096e-16,
+          "wiberg_total": 5.9412947679633215
+        },
+        {
+          "label": "O2_triplet",
+          "charge": 0.0,
+          "uhf": 2,
+          "converged": true,
+          "fd_max_abs_err_eh_bohr": 1.6371537658855205e-08,
+          "charge_sum_err": 0.0,
+          "spin_pop_sum_err": 1.7763568394002505e-15,
+          "wiberg_total": 4.0
+        },
+        {
+          "label": "OH_anion",
+          "charge": -1.0,
+          "uhf": 0,
+          "converged": true,
+          "fd_max_abs_err_eh_bohr": 9.511524604131211e-08,
+          "charge_sum_err": 6.661338147750939e-16,
+          "spin_pop_sum_err": 0.0,
+          "wiberg_total": 1.9982270992431408
+        },
+        {
+          "label": "H3O_cation",
+          "charge": 1.0,
+          "uhf": 0,
+          "converged": true,
+          "fd_max_abs_err_eh_bohr": 2.7547141560023414e-08,
+          "charge_sum_err": 1.2212453270876722e-15,
+          "spin_pop_sum_err": 0.0,
+          "wiberg_total": 4.789290577460222
+        },
+        {
+          "label": "CH3Cl_heavy",
+          "charge": 0.0,
+          "uhf": 0,
+          "converged": true,
+          "fd_max_abs_err_eh_bohr": 3.5961648904396515e-08,
+          "charge_sum_err": 8.548717289613705e-15,
+          "spin_pop_sum_err": 0.0,
+          "wiberg_total": 7.914379332870054
+        },
+        {
+          "label": "H2S_heavy",
+          "charge": 0.0,
+          "uhf": 0,
+          "converged": true,
+          "fd_max_abs_err_eh_bohr": 9.383256322978428e-09,
+          "charge_sum_err": 2.275957200481571e-15,
+          "spin_pop_sum_err": 0.0,
+          "wiberg_total": 3.8782799314585157
+        },
+        {
+          "label": "HBr_heavy",
+          "charge": 0.0,
+          "uhf": 0,
+          "converged": true,
+          "fd_max_abs_err_eh_bohr": 6.14237496499373e-09,
+          "charge_sum_err": 3.164135620181696e-15,
+          "spin_pop_sum_err": 0.0,
+          "wiberg_total": 1.8582680179423985
+        }
+      ]
+    },
+    "aimnet2": {
+      "aimnet2_wb97m_d3": {
+        "model_sha256": "f0f7c054539ad3261bd36f9b11c56d12f87cb723e25bea7521755bbd3ec24e28",
+        "supports_open_shell": false,
+        "supports_charged": true,
+        "supported_elements": [
+          1,
+          5,
+          6,
+          7,
+          8,
+          9,
+          14,
+          15,
+          16,
+          17,
+          33,
+          34,
+          35,
+          53
+        ],
+        "rejects_open_shell_explicitly": true,
+        "h2o_fd": {
+          "oracle": "aimnet2_wb97m_d3",
+          "converged": true,
+          "energy_eh": -76.47703396560236,
+          "s2_expectation": 0.0,
+          "delta_bohr": 0.0001,
+          "n_components": 9,
+          "n_calls": 19,
+          "max_abs_err_eh_bohr": 0.00042850505888352005,
+          "rms_err_eh_bohr": 0.00019771083555514659
+        },
+        "oh_anion_fd": {
+          "oracle": "aimnet2_wb97m_d3",
+          "converged": true,
+          "energy_eh": -75.82629225722548,
+          "s2_expectation": 0.0,
+          "delta_bohr": 0.0001,
+          "n_components": 6,
+          "n_calls": 13,
+          "max_abs_err_eh_bohr": 0.00014609103064063987,
+          "rms_err_eh_bohr": 6.565499293765882e-05
+        },
+        "total_calls": 32,
+        "qualified_closed_shell": true
+      },
+      "aimnet2_rxn": {
+        "model_sha256": "ce8bc2a4cc6fcb5ebaa1bc8897fcd75104e5a00fe86e9d5fc6a020d572174894",
+        "supports_open_shell": false,
+        "supports_charged": false,
+        "supported_elements": [
+          1,
+          6,
+          7,
+          8
+        ],
+        "rejects_open_shell_explicitly": true,
+        "h2o_fd": {
+          "oracle": "aimnet2_rxn",
+          "converged": true,
+          "energy_eh": -0.021640691781984203,
+          "s2_expectation": 0.0,
+          "delta_bohr": 0.0001,
+          "n_components": 9,
+          "n_calls": 19,
+          "max_abs_err_eh_bohr": 0.0005286652992597769,
+          "rms_err_eh_bohr": 0.00028358189607742757
+        },
+        "oh_anion_fd": null,
+        "total_calls": 19,
+        "qualified_closed_shell": false
+      }
+    },
+    "gpu4pyscf_hybrid_dft": {
+      "oracle": "pyscf_gpu_wb97x_def2-svp",
+      "is_non_circular_auditor": true,
+      "use_gpu": true,
+      "total_dft_calls": 21,
+      "total_wall_sec": 96.54,
+      "qualified": true,
+      "probes": [
+        {
+          "label": "H2O_singlet",
+          "charge": 0.0,
+          "uhf": 0,
+          "converged": true,
+          "s2_expectation": 0.0,
+          "fd_max_abs_err_eh_bohr": 1.6806479089304105e-05,
+          "n_calls": 7,
+          "wall_sec": 30.38
+        },
+        {
+          "label": "OH_radical_doublet",
+          "charge": 0.0,
+          "uhf": 1,
+          "converged": true,
+          "s2_expectation": 0.7521925266562608,
+          "fd_max_abs_err_eh_bohr": 0.0004115533897097734,
+          "n_calls": 7,
+          "wall_sec": 33.24
+        },
+        {
+          "label": "OH_anion",
+          "charge": -1.0,
+          "uhf": 0,
+          "converged": true,
+          "s2_expectation": 0.0,
+          "fd_max_abs_err_eh_bohr": 4.891075617674545e-05,
+          "n_calls": 7,
+          "wall_sec": 32.92
+        }
+      ]
+    },
+    "external_engines_status": {
+      "sc_rxn_xtb_cc": "not_installed_on_n2_pluggable_via_env",
+      "xtbloom": "not_installed_on_n2_pluggable_via_env",
+      "gqc_rxn_3c": "not_installed_on_n2_pluggable_via_env",
+      "generativeqc_cuda_semilocal": "quarantined_failed_fd"
+    }
+  },
+  "electronic_feature_precompute": {
+    "bh9_pool": {
+      "n_records": 58,
+      "r_converged": 58,
+      "p_converged": 58
+    },
+    "bh9_blind": {
+      "n_records": 62,
+      "r_converged": 62,
+      "p_converged": 62
+    },
+    "cyclo70_pool": {
+      "n_records": 24,
+      "r_converged": 24,
+      "p_converged": 24
+    },
+    "cyclo70_blind": {
+      "n_records": 31,
+      "r_converged": 31,
+      "p_converged": 31
+    },
+    "tblite_calls": 350
+  },
+  "zero_overlap_audits": {
+    "bh9_pool_vs_blind": {
+      "n_pool": 58,
+      "n_blind": 62,
+      "reaction_id_overlap": 0,
+      "reactant_graph_overlap": 0,
+      "formula_overlap": 0,
+      "zero_leakage_pass": true,
+      "overlapping_formulas_sample": []
+    },
+    "cyclo70_pool_vs_blind": {
+      "n_pool": 24,
+      "n_blind": 31,
+      "reaction_id_overlap": 0,
+      "reactant_graph_overlap": 0,
+      "formula_overlap": 0,
+      "zero_leakage_pass": true,
+      "overlapping_formulas_sample": []
+    },
+    "t1x_train_vs_test": {
+      "n_pool": 8046,
+      "n_blind": 254,
+      "reaction_id_overlap": 0,
+      "reactant_graph_overlap": 0,
+      "formula_overlap": 0,
+      "zero_leakage_pass": true,
+      "overlapping_formulas_sample": []
+    },
+    "t1x_trainval_vs_bh9_blind": {
+      "n_pool": 8266,
+      "n_blind": 62,
+      "reaction_id_overlap": 0,
+      "reactant_graph_overlap": 0,
+      "formula_overlap": 1,
+      "zero_leakage_pass": false,
+      "overlapping_formulas_sample": [
+        "C5H8O"
+      ]
+    },
+    "t1x_trainval_vs_cyclo70_blind": {
+      "n_pool": 8266,
+      "n_blind": 31,
+      "reaction_id_overlap": 0,
+      "reactant_graph_overlap": 0,
+      "formula_overlap": 0,
+      "zero_leakage_pass": true,
+      "overlapping_formulas_sample": []
+    }
+  },
+  "splits_summary": {
+    "bh9_rl_pool_single_ended": {
+      "n_records": 58,
+      "n_open_shell": 25,
+      "n_charged": 9,
+      "n_atoms_range": [
+        14,
+        40
+      ],
+      "elements": [
+        1,
+        5,
+        6,
+        7,
+        8,
+        9,
+        14,
+        15,
+        16,
+        17
+      ],
+      "sha256": "1ed2bf1dd7d62758deb53f7afc4d78cb0ea08155f53e21f4b9d3873ae02d0742",
+      "bytes": 42895
+    },
+    "bh9_rl_pool_full_audit": {
+      "n_records": 58,
+      "n_open_shell": 25,
+      "n_charged": 9,
+      "n_atoms_range": [
+        14,
+        40
+      ],
+      "elements": [
+        1,
+        5,
+        6,
+        7,
+        8,
+        9,
+        14,
+        15,
+        16,
+        17
+      ],
+      "sha256": "85c08a5bf48444edb1806dcbbeda0329b4cdfd14049463dddd9bb96ffd760837",
+      "bytes": 95588
+    },
+    "bh9_blind_test": {
+      "n_records": 62,
+      "n_open_shell": 30,
+      "n_charged": 14,
+      "n_atoms_range": [
+        11,
+        40
+      ],
+      "elements": [
+        1,
+        5,
+        6,
+        7,
+        8,
+        9,
+        14,
+        15,
+        16,
+        17
+      ],
+      "sha256": "cb43c9b3ef1e7ee85ebcf920c943cb5c23acb9e19f198fb92a6720c2e7a1eb35",
+      "bytes": 101103
+    },
+    "cyclo70_rl_pool_single_ended": {
+      "n_records": 24,
+      "n_open_shell": 0,
+      "n_charged": 2,
+      "n_atoms_range": [
+        20,
+        54
+      ],
+      "elements": [
+        1,
+        6,
+        7,
+        8,
+        9,
+        16
+      ],
+      "sha256": "f8fc41cec71394dc46e88cb2a991ca7086441bd39367d818d7c011523edc9042",
+      "bytes": 28945
+    },
+    "cyclo70_rl_pool_full_audit": {
+      "n_records": 24,
+      "n_open_shell": 0,
+      "n_charged": 2,
+      "n_atoms_range": [
+        20,
+        54
+      ],
+      "elements": [
+        1,
+        6,
+        7,
+        8,
+        9,
+        16
+      ],
+      "sha256": "ed130f886e9c96ab20f43bb58ce55023fd556476a8228f1295a9d0c04198b0b6",
+      "bytes": 62457
+    },
+    "cyclo70_blind_test": {
+      "n_records": 31,
+      "n_open_shell": 0,
+      "n_charged": 2,
+      "n_atoms_range": [
+        24,
+        57
+      ],
+      "elements": [
+        1,
+        6,
+        7,
+        8,
+        9,
+        16
+      ],
+      "sha256": "c5dc1c5c6b0bd119f84436cdb3acb890358b84d073c2cae733f36d1cffef95e6",
+      "bytes": 74702
+    }
+  },
+  "resource_accounting": {
+    "wall_sec": 223.41,
+    "semiempirical_mlip_calls": 581,
+    "semiempirical_mlip_cap": 5000,
+    "dft_calls": 21,
+    "dft_cap": 100,
+    "within_caps": true
+  },
+  "gate_g0_pass": true,
+  "claim_limits": [
+    "Qualification checks establish backend numerical force parity and capability boundaries only; no RLVR training or chemical accuracy gain is claimed in V2-0.",
+    "aimnet2_wb97m_d3 and aimnet2_rxn are verified spin-insensitive and strictly restricted to closed-shell (uhf=0) systems.",
+    "SC-Rxn-xTB-CC and GQC-Rxn-3c are not yet installed on n2; V2-0..V2-2 run on qualified tblite GFN2-xTB + GPU4PySCF hybrid DFT black-box audit."
+  ]
+}
