@@ -53,12 +53,23 @@ def _git_sha(root: Path) -> str:
 
 
 def _select_bh9_ood_subset(records: list[Any], n_target: int, max_atoms: int = 40) -> list[Any]:
-    """Deterministically prioritize open-shell radicals & charged/heavy unimolecular reactants."""
+    """Deterministically select a balanced OOD mix of open-shell radicals and charged/heavy reactants."""
     elig = [r for r in records if r.n_atoms <= max_atoms]
     open_shell = [r for r in elig if r.uhf > 0]
     charged_closed = [r for r in elig if r.uhf == 0 and abs(r.charge) > 0.5]
     heavy_closed = [r for r in elig if r.uhf == 0 and abs(r.charge) <= 0.5]
-    return (open_shell + charged_closed + heavy_closed)[:n_target]
+    # Reserve up to ~1/4 of target slots for closed-shell charged ions, majority for open-shell radicals
+    n_chg = min(len(charged_closed), max(1, n_target // 4)) if charged_closed else 0
+    picked = charged_closed[:n_chg] + open_shell[: max(0, n_target - n_chg)]
+    if len(picked) < n_target:
+        seen = {r.reaction_id for r in picked}
+        for r in open_shell + charged_closed + heavy_closed:
+            if r.reaction_id not in seen:
+                picked.append(r)
+                seen.add(r.reaction_id)
+                if len(picked) >= n_target:
+                    break
+    return picked[:n_target]
 
 
 @torch.no_grad()
