@@ -50,8 +50,10 @@ class ConservedSaddleConfig:
     r_cut: float = 6.5
     max_z: int = 100
     elec_dim: int = 4                            # 4D reactant-only; double_ended uses 2*elec_dim = 8D
-    sigma_x: float = 0.35                        # 0.35 Å single-ended exploration; 0.12 Å double-ended
+    sigma_x: float = 0.35                        # 0.35-0.45 Å single-ended; 0.12 Å double-ended
     sigma_b: float = 0.50
+    smoothing_sigma_x: float = 0.0               # Optional SFT-only x_t denoising regularization
+    smoothing_sigma_b: float = 0.0
     use_time_weight: bool = True
     time_weight_clip: float = 0.90
     geometry_loss_weight: float = 1.5
@@ -124,6 +126,34 @@ class FlowBatch:
             p_elec=_rep(self.p_elec),
             ts_pos=_rep(self.ts_pos),
             b_p=_rep(self.b_p),
+        )
+
+    def index_select(self, indices: Tensor) -> FlowBatch:
+        """Fast GPU/CPU zero-copy minibatch slicing with dynamic max-atom trimming."""
+        sub_mask = self.mask.index_select(0, indices)
+        m_max = max(int(sub_mask.sum(dim=1).max().item()), 1)
+
+        def _sel_atom(t: Tensor | None) -> Tensor | None:
+            return t.index_select(0, indices)[:, :m_max] if t is not None else None
+
+        def _sel_pair(t: Tensor | None) -> Tensor | None:
+            return t.index_select(0, indices)[:, :m_max, :m_max] if t is not None else None
+
+        return FlowBatch(
+            atomic_numbers=self.atomic_numbers.index_select(0, indices)[:, :m_max],
+            mask=sub_mask[:, :m_max],
+            r_pos=self.r_pos.index_select(0, indices)[:, :m_max],
+            b_r=self.b_r.index_select(0, indices)[:, :m_max, :m_max],
+            spd=self.spd.index_select(0, indices)[:, :m_max, :m_max],
+            harm_factor=self.harm_factor.index_select(0, indices)[:, :m_max, :m_max],
+            r_elec=self.r_elec.index_select(0, indices)[:, :m_max],
+            charge=self.charge.index_select(0, indices),
+            uhf=self.uhf.index_select(0, indices),
+            p_pos=_sel_atom(self.p_pos),
+            mid_pos=_sel_atom(self.mid_pos),
+            p_elec=_sel_atom(self.p_elec),
+            ts_pos=_sel_atom(self.ts_pos),
+            b_p=_sel_pair(self.b_p),
         )
 
 
@@ -725,6 +755,15 @@ class ConservedSaddleFlow(nn.Module):
         tt = t.view(b_sz, 1, 1)
         x_t = center_masked((1.0 - tt) * x0 + tt * x1, mask)
         b_t = ((1.0 - tt) * b0 + tt * b1) * active_pairs(mask).to(dtype)
+        if cfg.smoothing_sigma_x > 0.0:
+            x_t = center_masked(
+                x_t + cfg.smoothing_sigma_x * sample_zero_com_noise(mask, dtype, generator=generator),
+                mask,
+            )
+        if cfg.predict_event and cfg.smoothing_sigma_b > 0.0:
+            b_t = (
+                b_t + cfg.smoothing_sigma_b * sample_conserved_be_noise(mask, dtype, generator=generator)
+            ) * active_pairs(mask).to(dtype)
 
         x1_pred, b1_pred = self.forward(x_t, b_t, t, batch)
         w = self._time_weight(t)

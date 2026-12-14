@@ -280,7 +280,7 @@ class SingleEndedRLVRTrainer:
         *,
         checkpoint_path: str | Path | None = None,
     ) -> dict[str, Any]:
-        """Supervised clean-target OT-CFM pretraining with EMA and optional R<->P symmetrization."""
+        """Supervised clean-target OT-CFM pretraining with EMA, prepacked GPU batching, and R<->P symmetrization."""
         cfg = self.cfg
         if not train_records:
             raise ValueError("train_records must be non-empty")
@@ -290,15 +290,30 @@ class SingleEndedRLVRTrainer:
             for rec in val_records:
                 rec.ensure_reactant_metadata()
 
-        # Pre-build reversed copies once if symmetrize_endpoints=True for high throughput
-        rev_records: list[ReactionRecord] | None = None
+        if self.device.type == "cuda":
+            torch.set_float32_matmul_precision("high")
+
+        mode = self.model.config.mode
+        all_train: list[ReactionRecord] = list(train_records)
         if cfg.symmetrize_endpoints:
-            rev_records = [symmetrize_record_rp(r) for r in train_records]
-            for rr in rev_records:
-                rr.ensure_reactant_metadata()
+            for rec in train_records:
+                if rec.p_coords_ang is not None and rec.ts_coords_ang is not None:
+                    rr = symmetrize_record_rp(rec)
+                    rr.ensure_reactant_metadata()
+                    all_train.append(rr)
+
+        # Pre-collate entire SFT dataset onto target device once for zero-overhead GPU slicing
+        packed_train = collate_records(
+            all_train, device=self.device, mode=mode, include_targets=True
+        )
+        packed_val = (
+            collate_records(val_records, device=self.device, mode=mode, include_targets=True)
+            if val_records
+            else None
+        )
+        n_train = packed_train.batch_size
 
         torch.manual_seed(cfg.seed)
-        rng = np.random.default_rng(cfg.seed)
         gen = torch.Generator(device=self.device)
         gen.manual_seed(cfg.seed)
 
@@ -309,13 +324,11 @@ class SingleEndedRLVRTrainer:
             weight_decay=cfg.sft_weight_decay,
         )
         ema = EMAState(self.model, decay=cfg.sft_ema_decay)
+        ema_start = min(500, cfg.sft_steps // 10)
         t_start = time.monotonic()
         history: list[dict[str, float]] = []
         best_val = float("inf")
         best_ema_shadow: dict[str, Tensor] | None = None
-
-        n_train = len(train_records)
-        mode = self.model.config.mode
 
         for step in range(1, cfg.sft_steps + 1):
             if (time.monotonic() - t_start) > cfg.max_wall_sec:
@@ -325,27 +338,23 @@ class SingleEndedRLVRTrainer:
             else:
                 denom = max(cfg.sft_steps - cfg.sft_warmup_steps, 1)
                 prog = min(1.0, float(step - cfg.sft_warmup_steps) / float(denom))
-                lr_scale = 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
+                lr_scale = 0.02 + 0.98 * 0.5 * (1.0 + math.cos(math.pi * prog))
             for pg in optimizer.param_groups:
                 pg["lr"] = cfg.sft_lr * lr_scale
 
-            idxs = rng.integers(0, n_train, size=cfg.sft_batch_size)
-            batch_recs: list[ReactionRecord] = []
-            for idx in idxs:
-                i = int(idx)
-                if rev_records is not None and rng.random() < 0.5:
-                    batch_recs.append(rev_records[i])
-                else:
-                    batch_recs.append(train_records[i])
+            idxs = torch.randint(0, n_train, (cfg.sft_batch_size,), device=self.device, generator=gen)
+            batch = packed_train.index_select(idxs)
 
-            batch = collate_records(batch_recs, device=self.device, mode=mode, include_targets=True)
             self.model.train()
             optimizer.zero_grad(set_to_none=True)
             losses = self.model.cfm_loss(batch, generator=gen)
             losses["total"].backward()
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), cfg.sft_grad_clip)
             optimizer.step()
-            ema.update(self.model)
+            if step <= ema_start:
+                ema = EMAState(self.model, decay=cfg.sft_ema_decay)
+            else:
+                ema.update(self.model)
 
             if step % max(cfg.sft_eval_every, 1) == 0 or step == cfg.sft_steps:
                 entry: dict[str, float] = {
@@ -356,15 +365,23 @@ class SingleEndedRLVRTrainer:
                     "train_event": float(losses["event"].item()),
                     "wall_sec": float(time.monotonic() - t_start),
                 }
-                if val_records:
+                if packed_val is not None:
                     backup = ema.apply_to(self.model)
-                    val_loss = self._eval_cfm_loss(val_records, batch_size=cfg.sft_batch_size)
+                    val_loss = self._eval_packed_cfm_loss(packed_val, batch_size=cfg.sft_batch_size)
                     self.model.load_state_dict(backup, strict=True)
                     entry["val_total"] = val_loss
                     if val_loss < best_val:
                         best_val = val_loss
                         best_ema_shadow = {k: v.detach().clone() for k, v in ema.shadow.items()}
                 history.append(entry)
+                print(
+                    f"[SFT step {step:6d}/{cfg.sft_steps}] "
+                    f"train={entry['train_total']:.4f} "
+                    f"(g={entry['train_geom']:.4f} d={entry['train_dist']:.4f} e={entry['train_event']:.4f}) "
+                    + (f"val={entry['val_total']:.4f} " if "val_total" in entry else "")
+                    + f"wall={entry['wall_sec']:.1f}s",
+                    flush=True,
+                )
 
         if best_ema_shadow is not None:
             ema.shadow = best_ema_shadow
@@ -391,18 +408,19 @@ class SingleEndedRLVRTrainer:
         }
 
     @torch.no_grad()
-    def _eval_cfm_loss(self, records: list[ReactionRecord], *, batch_size: int = 64) -> float:
+    def _eval_packed_cfm_loss(self, packed: Any, *, batch_size: int = 64) -> float:
         self.model.eval()
-        mode = self.model.config.mode
         gen = torch.Generator(device=self.device)
         gen.manual_seed(12345)
+        n = packed.batch_size
         totals: list[float] = []
-        for start in range(0, len(records), batch_size):
-            chunk = records[start : start + batch_size]
-            batch = collate_records(chunk, device=self.device, mode=mode, include_targets=True)
+        for start in range(0, n, batch_size):
+            end = min(start + batch_size, n)
+            idxs = torch.arange(start, end, device=self.device)
+            batch = packed.index_select(idxs)
             losses = self.model.cfm_loss(batch, generator=gen)
-            totals.append(float(losses["total"].item()) * len(chunk))
-        return float(sum(totals) / max(len(records), 1))
+            totals.append(float(losses["total"].item()) * (end - start))
+        return float(sum(totals) / max(n, 1))
 
     def _register_elite(
         self,
