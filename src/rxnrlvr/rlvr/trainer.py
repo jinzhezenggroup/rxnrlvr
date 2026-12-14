@@ -123,6 +123,7 @@ class TrainConfig:
     kl_beta: float = 0.04
     grad_clip: float = 1.0
     enable_diversity: bool = True
+    multi_channel_elites: bool = True
     enable_gad_self_play: bool = True
     gad_top_k_per_rxn: int = 2
     gad_steps: int = 16
@@ -431,7 +432,8 @@ class SingleEndedRLVRTrainer:
         """Insert a verified ``one_R`` saddle into the multi-channel elite archive."""
         if (not ver.is_index1_saddle) or ver.irc_label != "one_R" or ver.channel_key is None:
             return False
-        key = (rec.reaction_id, ver.channel_key)
+        slot = ver.channel_key if self.cfg.multi_channel_elites else "__single__"
+        key = (rec.reaction_id, slot)
         self.known_channels_by_rxn.setdefault(rec.reaction_id, set()).add(ver.channel_key)
         quality = -ver.grad_rms_eh_bohr + 0.05 * ver.reward
         prev = self.elite_archive.get(key)
@@ -501,15 +503,13 @@ class SingleEndedRLVRTrainer:
         for rec in pool:
             rec.ensure_reactant_metadata()
 
-        # Pre-cache reactant single-point energies if absent (product-free)
-        missing_e = [rec for rec in pool if rec.r_energy_eh is None]
-        if missing_e:
-            e_mols = [MoleculeInput(r.atomic_numbers, r.r_coords_ang, r.charge, r.uhf) for r in missing_e]
-            e_res = verifier.oracle.evaluate_batch(e_mols, want_forces=False)
-            self.total_oracle_calls += len(e_mols)
-            for rec, ok, e_eh in zip(missing_e, e_res.converged, e_res.energies_eh, strict=True):
-                if bool(ok) and np.isfinite(e_eh):
-                    rec.r_energy_eh = float(e_eh)
+        # Always recompute reactant single-point energies with the active verifier.oracle
+        # (never reuse a pre-cached energy from a different PES, e.g. tblite vs AIMNet2!)
+        e_mols = [MoleculeInput(r.atomic_numbers, r.r_coords_ang, r.charge, r.uhf) for r in pool]
+        e_res = verifier.oracle.evaluate_batch(e_mols, want_forces=False)
+        self.total_oracle_calls += len(e_mols)
+        for rec, ok, e_eh in zip(pool, e_res.converged, e_res.energies_eh, strict=True):
+            rec.r_energy_eh = float(e_eh) if (bool(ok) and np.isfinite(e_eh)) else None
 
         buckets: dict[str, list[int]] = {}
         for i, rec in enumerate(pool):

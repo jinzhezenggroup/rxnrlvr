@@ -28,6 +28,7 @@ from rxnrlvr.geometry import (
 )
 from rxnrlvr.oracles import (
     AIMNet2Oracle,
+    CapabilityRoutedOracle,
     HarmonicSaddleMockOracle,
     MoleculeInput,
     build_oracle,
@@ -74,6 +75,34 @@ def test_aimnet2_strict_open_shell_and_element_capability_gating(tmp_path: Path)
 
     with pytest.raises(RuntimeError, match="not installed"):
         build_oracle("sc_rxn_xtb_cc")
+
+
+def test_capability_routed_oracle_dispatch(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    rec = make_synthetic_dataset(1, seed=4)[0]
+    assert rec.ts_coords_ang is not None and rec.p_coords_ang is not None
+
+    class _ClosedOnlyMock(HarmonicSaddleMockOracle):
+        @property
+        def capabilities(self):  # type: ignore[override]
+            return replace(
+                super().capabilities,
+                name="mock_closed_only",
+                supports_open_shell=False,
+                supported_elements=frozenset({1, 6, 8}),
+            )
+
+    primary = _ClosedOnlyMock(rec.r_coords_ang, rec.ts_coords_ang, rec.p_coords_ang)
+    fallback = HarmonicSaddleMockOracle(rec.r_coords_ang, rec.ts_coords_ang, rec.p_coords_ang)
+    routed = CapabilityRoutedOracle(primary, fallback)
+    m_closed = MoleculeInput(rec.atomic_numbers, rec.ts_coords_ang, charge=0.0, uhf=0)
+    m_open = MoleculeInput(rec.atomic_numbers, rec.ts_coords_ang, charge=0.0, uhf=1)
+    res = routed.evaluate_batch([m_closed, m_open], want_forces=True)
+    assert res.converged.tolist() == [True, True]
+    assert routed.primary_calls == 1
+    assert routed.fallback_calls == 1
+    assert routed.total_calls == 2
 
 
 def test_single_ended_firewall_and_npz_roundtrip(tmp_path: Path) -> None:

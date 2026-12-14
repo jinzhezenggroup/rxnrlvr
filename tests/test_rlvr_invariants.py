@@ -356,6 +356,43 @@ def test_invariant_5_lanczos_parity_gad_irc_and_closed_loop(tmp_path: Path) -> N
     assert ver_ts.status == "verified_one_R"
     assert ver_ts.is_index1_saddle is True
 
+    # Verify both_R suppression (no index1_bonus on both_R; verified_one_R strictly beats both_R)
+    rcfg_chk = RewardConfig()
+    assert rcfg_chk.both_r_penalty >= 0.30
+    # Construct a conformational saddle whose two minima share R's covalent graph -> both_R
+    p_conf = rec0.r_coords_ang.copy()
+    p_conf[0, 2] += 0.30
+    ts_conf = 0.5 * (rec0.r_coords_ang + p_conf)
+    mol_both = MoleculeInput(rec0.atomic_numbers, ts_conf, charge=0.0, uhf=0)
+    sym_oracle = HarmonicSaddleMockOracle(rec0.r_coords_ang, ts_conf, p_conf)
+    ver_sym = MatrixFreeSaddleVerifier(sym_oracle, reward_cfg=rcfg_chk, n_lanczos=6, check_irc=True, irc_steps=20)
+    v_both = ver_sym.verify_single_ended(mol_both, mol_r, b_r=rec0.b_r, b_pred=rec0.b_p)
+    assert v_both.status == "index1_both_R"
+    assert ver_ts.reward > v_both.reward + 0.50
+
+    # Verify multi_channel_elites=False enforces single-slot archive per reactant
+    def _mk_v(chan: str, rew: float) -> VerificationResult:
+        return VerificationResult(
+            status="verified_one_R", converged=True, energy_eh=0.0,
+            barrier_fwd_kcal=25.0, barrier_rev_kcal=25.0,
+            grad_rms_eh_bohr=1e-3, grad_max_eh_bohr=2e-3, min_dist_ang=1.0,
+            nu1_cm1=-600.0, nu2_cm1=200.0, n_imag=1, is_index1_saddle=True,
+            v1_cart_unit=None, irc_label="one_R", irc_connected=True,
+            irc_score=1.0, channel_key=chan, channel_display=chan,
+            x_p_irc_ang=None, b_p_irc=None, spin_contamination=0.0,
+            reward=rew, n_oracle_evals=10,
+        )
+
+    small_cfg = ConservedSaddleConfig(mode="single_ended", hidden_dim=16, vec_dim=4, edge_dim=8, n_layers=1)
+    tr_single = SingleEndedRLVRTrainer(ConservedSaddleFlow(small_cfg), TrainConfig(multi_channel_elites=False), device="cpu")
+    tr_single._register_elite(rec0, rec0.ts_coords_ang, _mk_v("chan_A", 1.2))
+    tr_single._register_elite(rec0, rec0.ts_coords_ang, _mk_v("chan_B", 1.5))
+    assert len(tr_single.elite_archive) == 1
+    tr_multi = SingleEndedRLVRTrainer(ConservedSaddleFlow(small_cfg), TrainConfig(multi_channel_elites=True), device="cpu")
+    tr_multi._register_elite(rec0, rec0.ts_coords_ang, _mk_v("chan_A", 1.2))
+    tr_multi._register_elite(rec0, rec0.ts_coords_ang, _mk_v("chan_B", 1.5))
+    assert len(tr_multi.elite_archive) == 2
+
     # 5d. End-to-end 3-iteration SFT -> Single-Ended Flow-GRPO + BE-GAD closed loop
     torch.manual_seed(99)
     cfg = ConservedSaddleConfig(

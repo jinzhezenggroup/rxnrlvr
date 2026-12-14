@@ -42,7 +42,7 @@ class RewardConfig:
     w_barrier: float = 0.15
     w_extra_imag_penalty: float = 0.12
     w_spin_penalty: float = 0.25
-    both_r_penalty: float = 0.20
+    both_r_penalty: float = 0.35
     index1_bonus: float = 0.25
     irc_bonus: float = 0.30
     novelty_bonus: float = 0.15
@@ -766,7 +766,7 @@ class MatrixFreeSaddleVerifier:
             + cfg.w_spec * r_spec
             + cfg.w_irc * irc_gated
             + cfg.w_barrier * r_barrier
-            + (cfg.index1_bonus if is_index1 else 0.0)
+            + (cfg.index1_bonus if (is_index1 and irc_label != "both_R") else 0.0)
             + (cfg.irc_bonus if (is_index1 and irc_connected and irc_label == "one_R") else 0.0)
             - p_spin
             - p_extra_imag

@@ -416,7 +416,21 @@ class AIMNet2Oracle(QuantumOracle):
                 f"Unsupported AIMNet2 variant {variant!r}; expected 'aimnet2_wb97m_d3' or 'aimnet2_rxn'."
             )
         self._calc: Any = None
+        self._proc: subprocess.Popen[str] | None = None
         self.total_calls = 0
+
+    def close(self) -> None:
+        if self._proc is not None:
+            try:
+                if self._proc.stdin is not None:
+                    self._proc.stdin.close()
+                self._proc.wait(timeout=5)
+            except Exception:
+                self._proc.kill()
+            self._proc = None
+
+    def __del__(self) -> None:
+        self.close()
 
     def _can_run_in_process(self) -> bool:
         try:
@@ -503,12 +517,73 @@ class AIMNet2Oracle(QuantumOracle):
             calls_consumed=len(molecules),
         )
 
+    def _ensure_worker_proc(self) -> subprocess.Popen[str]:
+        assert self.aimnet_python is not None
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        worker = "\n".join(
+            [
+                "import contextlib, json, sys, numpy as np, torch",
+                "torch.set_num_threads(1)",
+                "model_path = sys.argv[1]",
+                "with contextlib.redirect_stdout(sys.stderr):",
+                "    from aimnet.calculators import AIMNet2Calculator",
+                "    calc = AIMNet2Calculator(model_path)",
+                "for line in sys.stdin:",
+                "    line = line.strip()",
+                "    if not line:",
+                "        continue",
+                "    req = json.loads(line)",
+                "    out = []",
+                "    with contextlib.redirect_stdout(sys.stderr):",
+                "        for m in req['molecules']:",
+                "            try:",
+                "                r = calc(",
+                "                    {",
+                "                        'coord': np.asarray(m['coords_ang'], dtype=np.float64),",
+                "                        'numbers': np.asarray(m['z'], dtype=np.int64),",
+                "                        'charge': float(m['charge']),",
+                "                        'mult': float(m['mult']),",
+                "                    },",
+                "                    forces=req['want_forces'],",
+                "                )",
+                "                e_val = r['energy']",
+                "                e_ev = float(e_val.detach().item()) if hasattr(e_val, 'detach') else float(e_val)",
+                "                q_raw = r['charges']",
+                "                q_np = q_raw.detach().cpu().numpy() if hasattr(q_raw, 'detach') else np.asarray(q_raw)",
+                "                f_list = None",
+                "                if req['want_forces']:",
+                "                    f_raw = r['forces']",
+                "                    f_np = f_raw.detach().cpu().numpy() if hasattr(f_raw, 'detach') else np.asarray(f_raw)",
+                "                    f_list = np.asarray(f_np, dtype=np.float64).tolist()",
+                "                out.append({'ok': True, 'energy_ev': e_ev, 'charges': np.asarray(q_np, dtype=np.float64).tolist(), 'forces_ev_ang': f_list})",
+                "            except Exception:",
+                "                out.append({'ok': False, 'energy_ev': None, 'charges': None, 'forces_ev_ang': None})",
+                "    sys.stdout.write(json.dumps(out) + '\\n')",
+                "    sys.stdout.flush()",
+            ]
+        )
+        sub_env = {
+            **os.environ,
+            "CUDA_VISIBLE_DEVICES": "",
+            "OMP_NUM_THREADS": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+        }
+        self._proc = subprocess.Popen(
+            [str(self.aimnet_python), "-u", "-c", worker, str(self.model_path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            env=sub_env,
+        )
+        return self._proc
+
     def _eval_subprocess(
         self, molecules: list[MoleculeInput], *, want_forces: bool
     ) -> OracleBatchResult:
-        assert self.aimnet_python is not None
         payload = {
-            "model_path": str(self.model_path),
             "want_forces": want_forces,
             "molecules": [
                 {
@@ -520,50 +595,15 @@ class AIMNet2Oracle(QuantumOracle):
                 for m in molecules
             ],
         }
-        worker = "\n".join(
-            [
-                "import contextlib, json, sys, numpy as np",
-                "req = json.load(sys.stdin)",
-                "out = []",
-                "with contextlib.redirect_stdout(sys.stderr):",
-                "    from aimnet.calculators import AIMNet2Calculator",
-                "    calc = AIMNet2Calculator(req['model_path'])",
-                "    for m in req['molecules']:",
-                "        try:",
-                "            r = calc(",
-                "                {",
-                "                    'coord': np.asarray(m['coords_ang'], dtype=np.float64),",
-                "                    'numbers': np.asarray(m['z'], dtype=np.int64),",
-                "                    'charge': float(m['charge']),",
-                "                    'mult': float(m['mult']),",
-                "                },",
-                "                forces=req['want_forces'],",
-                "            )",
-                "            e_val = r['energy']",
-                "            e_ev = float(e_val.detach().item()) if hasattr(e_val, 'detach') else float(e_val)",
-                "            q_raw = r['charges']",
-                "            q_np = q_raw.detach().cpu().numpy() if hasattr(q_raw, 'detach') else np.asarray(q_raw)",
-                "            f_list = None",
-                "            if req['want_forces']:",
-                "                f_raw = r['forces']",
-                "                f_np = f_raw.detach().cpu().numpy() if hasattr(f_raw, 'detach') else np.asarray(f_raw)",
-                "                f_list = np.asarray(f_np, dtype=np.float64).tolist()",
-                "            out.append({'ok': True, 'energy_ev': e_ev, 'charges': np.asarray(q_np, dtype=np.float64).tolist(), 'forces_ev_ang': f_list})",
-                "        except Exception:",
-                "            out.append({'ok': False, 'energy_ev': None, 'charges': None, 'forces_ev_ang': None})",
-                "json.dump(out, sys.stdout)",
-            ]
-        )
-        sub_env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
-        proc = subprocess.run(
-            [str(self.aimnet_python), "-c", worker],
-            input=json.dumps(payload),
-            text=True,
-            capture_output=True,
-            env=sub_env,
-            check=True,
-        )
-        rows = json.loads(proc.stdout)
+        proc = self._ensure_worker_proc()
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(json.dumps(payload) + "\n")
+        proc.stdin.flush()
+        resp_line = proc.stdout.readline()
+        if not resp_line:
+            self.close()
+            raise RuntimeError("Persistent AIMNet2 worker exited unexpectedly.")
+        rows = json.loads(resp_line)
         energies = np.full(len(molecules), np.nan, dtype=np.float64)
         conv = np.zeros(len(molecules), dtype=bool)
         forces_out: list[np.ndarray] | None = [] if want_forces else None
@@ -931,6 +971,89 @@ class HarmonicSaddleMockOracle(QuantumOracle):
         )
 
 
+class CapabilityRoutedOracle(QuantumOracle):
+    """Routes each molecule strictly by verified capability: primary high-fidelity MLIP (e.g.
+    closed-shell AIMNet2 wB97M-D3) when inside its certified domain, else spin-polarized fallback
+    (tblite GFN2-xTB). Guarantees all queries for one molecule use one consistent PES!
+    """
+
+    def __init__(self, primary: QuantumOracle, fallback: QuantumOracle) -> None:
+        self.primary = primary
+        self.fallback = fallback
+        self.name = f"routed_{primary.name}_or_{fallback.name}"
+        self.capabilities = OracleCapabilities(
+            name=self.name,
+            supported_elements=primary.capabilities.supported_elements | fallback.capabilities.supported_elements,
+            supports_open_shell=primary.capabilities.supports_open_shell or fallback.capabilities.supports_open_shell,
+            supports_charged=primary.capabilities.supports_charged or fallback.capabilities.supports_charged,
+            supports_electronic_features=fallback.capabilities.supports_electronic_features,
+            variational_forces=primary.capabilities.variational_forces and fallback.capabilities.variational_forces,
+            is_non_circular_auditor=False,
+        )
+        self.primary_calls = 0
+        self.fallback_calls = 0
+        self.total_calls = 0
+
+    def _can_use_primary(self, mol: MoleculeInput) -> bool:
+        try:
+            self.primary.validate_molecule(mol)
+            return True
+        except ValueError:
+            return False
+
+    def evaluate_batch(
+        self,
+        molecules: list[MoleculeInput],
+        *,
+        want_forces: bool = True,
+    ) -> OracleBatchResult:
+        n = len(molecules)
+        if n == 0:
+            return OracleBatchResult(
+                energies_eh=np.zeros(0, dtype=np.float64),
+                forces_eh_bohr=[] if want_forces else None,
+                converged=np.zeros(0, dtype=bool),
+                s2_expectation=np.zeros(0, dtype=np.float64),
+                calls_consumed=0,
+            )
+        p_idxs = [i for i, m in enumerate(molecules) if self._can_use_primary(m)]
+        f_idxs = [i for i in range(n) if i not in set(p_idxs)]
+
+        energies = np.full(n, np.nan, dtype=np.float64)
+        conv = np.zeros(n, dtype=bool)
+        s2 = np.array([m.exact_s2 for m in molecules], dtype=np.float64)
+        forces_out: list[np.ndarray] | None = [np.zeros((m.n_atoms, 3), dtype=np.float64) for m in molecules] if want_forces else None
+
+        if p_idxs:
+            res_p = self.primary.evaluate_batch([molecules[i] for i in p_idxs], want_forces=want_forces)
+            self.primary_calls += len(p_idxs)
+            for k, orig_i in enumerate(p_idxs):
+                energies[orig_i] = res_p.energies_eh[k]
+                conv[orig_i] = res_p.converged[k]
+                s2[orig_i] = res_p.s2_expectation[k]
+                if want_forces and forces_out is not None and res_p.forces_eh_bohr is not None:
+                    forces_out[orig_i] = res_p.forces_eh_bohr[k]
+
+        if f_idxs:
+            res_f = self.fallback.evaluate_batch([molecules[i] for i in f_idxs], want_forces=want_forces)
+            self.fallback_calls += len(f_idxs)
+            for k, orig_i in enumerate(f_idxs):
+                energies[orig_i] = res_f.energies_eh[k]
+                conv[orig_i] = res_f.converged[k]
+                s2[orig_i] = res_f.s2_expectation[k]
+                if want_forces and forces_out is not None and res_f.forces_eh_bohr is not None:
+                    forces_out[orig_i] = res_f.forces_eh_bohr[k]
+
+        self.total_calls += n
+        return OracleBatchResult(
+            energies_eh=energies,
+            forces_eh_bohr=forces_out,
+            converged=conv,
+            s2_expectation=s2,
+            calls_consumed=n,
+        )
+
+
 def build_oracle(name: str, **kwargs: Any) -> QuantumOracle:
     """Construct a capability-checked QuantumOracle by canonical backend name."""
     key = name.lower().strip()
@@ -940,6 +1063,14 @@ def build_oracle(name: str, **kwargs: Any) -> QuantumOracle:
         return AIMNet2Oracle(variant="aimnet2_wb97m_d3", **kwargs)
     if key in ("aimnet2_rxn",):
         return AIMNet2Oracle(variant="aimnet2_rxn", **kwargs)
+    if key in ("hybrid_aimnet2_tblite", "routed_aimnet2_tblite"):
+        primary = AIMNet2Oracle(
+            variant="aimnet2_wb97m_d3",
+            model_path=kwargs["model_path"],
+            aimnet_python=kwargs.get("aimnet_python"),
+        )
+        fallback = TbliteGFN2Oracle()
+        return CapabilityRoutedOracle(primary, fallback)
     if key in ("pyscf", "gpu4pyscf", "pyscf_dft", "hybrid_dft"):
         return PySCFDftOracle(**kwargs)
     if key in ("sc_rxn_xtb", "sc_rxn_xtb_cc", "gqc_rxn_3c"):
