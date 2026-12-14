@@ -52,6 +52,8 @@ def run_bh9_cold_start(
 
     t0 = time.monotonic()
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    if dev.type == "cpu":
+        torch.set_num_threads(min(max(n_workers, 1), 32))
     model, _meta = load_checkpoint(ckpt_path, device=dev, use_ema=True)
     model.eval()
 
@@ -171,12 +173,29 @@ def main() -> None:
     ap.add_argument("--bh9-pool", type=Path, default=Path("/data/lhshen/xtbflow-v2/frozen/bh9_rl_pool_single_ended.npz"))
     ap.add_argument("--n-bh9", type=int, default=24)
     ap.add_argument("--workers", type=int, default=32)
+    ap.add_argument("--cold-start-json", type=Path, default=None)
+    ap.add_argument("--cold-start-only-ckpt", type=Path, default=None)
     ap.add_argument(
         "--out-json",
         type=Path,
         default=Path(__file__).resolve().parents[1] / "docs" / "evidence" / "v2_1b_gate_g1_20261214.json",
     )
     args = ap.parse_args()
+
+    if args.cold_start_only_ckpt is not None:
+        cs = run_bh9_cold_start(
+            args.cold_start_only_ckpt,
+            args.bh9_pool,
+            n_reactants=args.n_bh9,
+            k_max=32,
+            nfe=30,
+            n_workers=args.workers,
+        )
+        out_p = args.cold_start_json or (args.run_dir / "bh9_cold_start.json")
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(cs, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps({k: v for k, v in cs.items() if k != "selected_reaction_ids"}, indent=2), flush=True)
+        return
 
     se3d_seeds = []
     for s in (0, 1, 2):
@@ -194,15 +213,19 @@ def main() -> None:
         se3d_seeds,
         key=lambda d: d["t1x_test_catalog"]["parent_grouped_hit_0.1"]["mean"],
     )
-    print(f"Running zero-shot BH9 cold-start baseline using {best_se3d['tag']}...", flush=True)
-    cold_start = run_bh9_cold_start(
-        Path(best_se3d["checkpoint_path"]),
-        args.bh9_pool,
-        n_reactants=args.n_bh9,
-        k_max=32,
-        nfe=30,
-        n_workers=args.workers,
-    )
+    if args.cold_start_json is not None and args.cold_start_json.exists():
+        print(f"Reusing precomputed BH9 cold-start JSON from {args.cold_start_json}", flush=True)
+        cold_start = json.loads(args.cold_start_json.read_text(encoding="utf-8"))
+    else:
+        print(f"Running zero-shot BH9 cold-start baseline using {best_se3d['tag']}...", flush=True)
+        cold_start = run_bh9_cold_start(
+            Path(best_se3d["checkpoint_path"]),
+            args.bh9_pool,
+            n_reactants=args.n_bh9,
+            k_max=32,
+            nfe=30,
+            n_workers=args.workers,
+        )
 
     hit01_mean = float(np.mean([d["t1x_test_catalog"]["parent_grouped_hit_0.1"]["mean"] for d in se3d_seeds]))
     med_ev_vals = [d["t1x_test_catalog"]["median_event_hit_rmsd_ang"] for d in se3d_seeds]

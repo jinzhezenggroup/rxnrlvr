@@ -787,29 +787,40 @@ class SingleEndedRLVRTrainer:
                     kl_val = ep_kl
 
                 n_cand = max(len(raw_results), 1)
-                history.append(
-                    {
-                        "iter": it,
-                        "mean_raw_reward": float(np.mean([r.reward for r in raw_results])),
-                        "mean_shaped_reward": float(np.mean(shaped_rewards)),
-                        "raw_index1_rate": float(
-                            sum(1 for r in raw_results if r.is_index1_saddle) / n_cand
-                        ),
-                        "raw_one_R_rate": float(iter_status["verified_one_R"] / n_cand),
-                        "raw_both_R_rate": float(iter_status["index1_both_R"] / n_cand),
-                        "raw_clash_rate": float(iter_status["clash"] / n_cand),
-                        "raw_scf_fail_rate": float(iter_status["scf_fail"] / n_cand),
-                        "mean_unique_channels_per_rxn": float(np.mean(raw_unique_chans)),
-                        "gad_verified_one_R": gad_hits,
-                        "elite_archive_size": len(self.elite_archive),
-                        "elite_unique_rxns": len({k[0] for k in self.elite_archive}),
-                        "ppo_loss": ppo_loss_val,
-                        "kl_per_dof": kl_val,
-                        "elite_cfm_loss": elite_loss_val,
-                        "anchor_cfm_loss": anchor_loss_val,
-                        "total_oracle_calls": self.total_oracle_calls,
-                        "wall_sec": float(time.monotonic() - t_start),
-                    }
+                row_log = {
+                    "iter": it,
+                    "mean_raw_reward": float(np.mean([r.reward for r in raw_results])),
+                    "mean_shaped_reward": float(np.mean(shaped_rewards)),
+                    "raw_index1_rate": float(
+                        sum(1 for r in raw_results if r.is_index1_saddle) / n_cand
+                    ),
+                    "raw_one_R_rate": float(iter_status["verified_one_R"] / n_cand),
+                    "raw_both_R_rate": float(iter_status["index1_both_R"] / n_cand),
+                    "raw_clash_rate": float(iter_status["clash"] / n_cand),
+                    "raw_scf_fail_rate": float(iter_status["scf_fail"] / n_cand),
+                    "mean_unique_channels_per_rxn": float(np.mean(raw_unique_chans)),
+                    "gad_verified_one_R": gad_hits,
+                    "elite_archive_size": len(self.elite_archive),
+                    "elite_unique_rxns": len({k[0] for k in self.elite_archive}),
+                    "ppo_loss": ppo_loss_val,
+                    "kl_per_dof": kl_val,
+                    "elite_cfm_loss": elite_loss_val,
+                    "anchor_cfm_loss": anchor_loss_val,
+                    "total_oracle_calls": self.total_oracle_calls,
+                    "wall_sec": float(time.monotonic() - t_start),
+                }
+                history.append(row_log)
+                print(
+                    f"[RLVR iter {it:3d}/{cfg.rl_iterations}] "
+                    f"rew={row_log['mean_raw_reward']:.3f} "
+                    f"idx1={row_log['raw_index1_rate']*100:.1f}% "
+                    f"one_R={row_log['raw_one_R_rate']*100:.1f}% "
+                    f"both_R={row_log['raw_both_R_rate']*100:.1f}% "
+                    f"chans={row_log['mean_unique_channels_per_rxn']:.2f} "
+                    f"gad={gad_hits} elites={len(self.elite_archive)} "
+                    f"kl={kl_val:.4f} calls={self.total_oracle_calls} "
+                    f"wall={row_log['wall_sec']:.1f}s",
+                    flush=True,
                 )
         finally:
             if executor is not None:

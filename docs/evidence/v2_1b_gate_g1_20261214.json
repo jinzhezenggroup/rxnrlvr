@@ -1,0 +1,300 @@
+{
+  "schema": "rxnrlvr-evidence/v1",
+  "issue": "#214 (V2-1B SFT & Gate G1)",
+  "host": "node2",
+  "gpu": "cpu",
+  "python": "3.10.19",
+  "torch": "2.10.0+cu128",
+  "repo_commit": "2476edde7b11c00486565c5a551494983fe36738",
+  "se3d_3seed_summary": {
+    "n_seeds": 3,
+    "mean_parent_hit_0.1": 0.2684671545385831,
+    "mean_median_event_rmsd_ang": 0.1414966604008817,
+    "mean_be_validity": 0.9203360368137155,
+    "per_seed": [
+      {
+        "tag": "se3d_seed0",
+        "checkpoint_sha256": "088ab414dda6fb81e3a7a8ea248f0a3c2d075d1cf6f04a37584df1a01595d521",
+        "hit_0.1": {
+          "mean": 0.2866444032158318,
+          "ci95": [
+            0.19975070603999176,
+            0.3823094413522983
+          ],
+          "n_parents": 35
+        },
+        "hit_0.5": {
+          "mean": 0.5027772624201194,
+          "ci95": [
+            0.4221412724180581,
+            0.5875723562152134
+          ],
+          "n_parents": 35
+        },
+        "event_recall": {
+          "mean": 0.601133065347351,
+          "ci95": [
+            0.5338878220985364,
+            0.6731593331271902
+          ],
+          "n_parents": 35
+        },
+        "be_validity": {
+          "mean": 0.9327837108328181,
+          "ci95": [
+            0.9192869970431353,
+            0.9453832861458977
+          ],
+          "n_parents": 35
+        },
+        "medEv": 0.12757221624526904,
+        "geom_only_hit_0.1": {
+          "mean": 0.30881900639043497,
+          "ci95": [
+            0.21530246856318286,
+            0.4122981292517006
+          ],
+          "n_parents": 35
+        },
+        "wall_sec": 1602.0636433699983
+      },
+      {
+        "tag": "se3d_seed1",
+        "checkpoint_sha256": "49de894faca23ffd070aba2f4dfe46fc77cbdc1fb288242faa0e6eed9fd2d05b",
+        "hit_0.1": {
+          "mean": 0.2585332921047207,
+          "ci95": [
+            0.17807032055246338,
+            0.3483203463203463
+          ],
+          "n_parents": 35
+        },
+        "hit_0.5": {
+          "mean": 0.49338177695320545,
+          "ci95": [
+            0.41084706761492473,
+            0.581940360235003
+          ],
+          "n_parents": 35
+        },
+        "event_recall": {
+          "mean": 0.617461863533292,
+          "ci95": [
+            0.5367265769944342,
+            0.7010396310039165
+          ],
+          "n_parents": 35
+        },
+        "be_validity": {
+          "mean": 0.9065238127447949,
+          "ci95": [
+            0.8858156115523861,
+            0.925177664399093
+          ],
+          "n_parents": 35
+        },
+        "medEv": 0.16358433760662372,
+        "geom_only_hit_0.1": {
+          "mean": 0.2870354566068852,
+          "ci95": [
+            0.20620433415790557,
+            0.37747016079158935
+          ],
+          "n_parents": 35
+        },
+        "wall_sec": 1626.3172101160162
+      },
+      {
+        "tag": "se3d_seed2",
+        "checkpoint_sha256": "e2bb9db8549bbc5ddc349ba72b0eec8d79e280946ab364998a110fb09e0d96a7",
+        "hit_0.1": {
+          "mean": 0.26022376829519683,
+          "ci95": [
+            0.18247723665223664,
+            0.34366852453102453
+          ],
+          "n_parents": 35
+        },
+        "hit_0.5": {
+          "mean": 0.49128324056895495,
+          "ci95": [
+            0.40876236858379716,
+            0.5769611935683363
+          ],
+          "n_parents": 35
+        },
+        "event_recall": {
+          "mean": 0.6060279323850754,
+          "ci95": [
+            0.5184778061224491,
+            0.6921287028447742
+          ],
+          "n_parents": 35
+        },
+        "be_validity": {
+          "mean": 0.9217005868635332,
+          "ci95": [
+            0.9038215171485261,
+            0.9383327856047722
+          ],
+          "n_parents": 35
+        },
+        "medEv": 0.1333334273507524,
+        "geom_only_hit_0.1": {
+          "mean": 0.2735354566068852,
+          "ci95": [
+            0.19298589208410638,
+            0.35891049268192127
+          ],
+          "n_parents": 35
+        },
+        "wall_sec": 1719.4950014770147
+      }
+    ]
+  },
+  "frozen_pi_ref": {
+    "tag": "se3d_seed0",
+    "checkpoint_path": "/data/lhshen/rxnrlvr/runs/v2_1b/se3d_seed0.pt",
+    "checkpoint_sha256": "088ab414dda6fb81e3a7a8ea248f0a3c2d075d1cf6f04a37584df1a01595d521"
+  },
+  "se2d_control": null,
+  "double_ended_cyclo70_parity": {
+    "tag": "double_ended_seed0",
+    "checkpoint_sha256": "a7f68042d0cb686450c8c6bafa5cb4617e92bd92ea89a8942ea64b8d9a4f959a",
+    "cyclo70_blind_double_ended": {
+      "n_reactions": 31,
+      "k_samples": 4,
+      "total_oracle_calls": 3555,
+      "sample_index1_rate": 0.46774193548387094,
+      "sample_verified_double_rate": 0.016129032258064516,
+      "best_of_k_index1_rate": 0.8064516129032258,
+      "best_of_k_verified_double_rate": 0.06451612903225806,
+      "status_counts": {
+        "clash": 23,
+        "non_index1": 43,
+        "index1_no_R": 56,
+        "verified_double": 2
+      }
+    },
+    "wall_sec": 1498.2850709719933
+  },
+  "bh9_zero_shot_cold_start": {
+    "checkpoint": "/data/lhshen/rxnrlvr/runs/v2_1b/se3d_seed0.pt",
+    "n_reactants": 24,
+    "n_open_shell": 15,
+    "n_charged": 9,
+    "selected_reaction_ids": [
+      "BH9_09_10TS",
+      "BH9_02_96TS",
+      "BH9_05_1TS",
+      "BH9_09_20TS",
+      "BH9_05_4TS",
+      "BH9_07_6TS",
+      "BH9_02_74TS",
+      "BH9_02_139TS",
+      "BH9_02_63TS",
+      "BH9_04_1TS",
+      "BH9_04_4TS",
+      "BH9_01_19TS",
+      "BH9_04_56TS",
+      "BH9_04_31TS",
+      "BH9_01_14TS",
+      "BH9_01_16TS",
+      "BH9_01_11TS",
+      "BH9_04_76TS",
+      "BH9_01_7TS",
+      "BH9_01_18TS",
+      "BH9_01_21TS",
+      "BH9_04_42TS",
+      "BH9_04_43TS",
+      "BH9_04_37TS"
+    ],
+    "total_oracle_calls": 22638,
+    "wall_sec": 170.62,
+    "metrics_by_k": {
+      "K=8": {
+        "n_reactants": 24,
+        "n_candidates": 192,
+        "sample_index1_rate": 0.609375,
+        "sample_verified_one_R_rate": 0.16666666666666666,
+        "sample_both_R_rate": 0.28125,
+        "reactant_any_index1_rate": 1.0,
+        "reactant_any_one_R_rate": 0.7083333333333334,
+        "reactant_any_one_R_wilson95": [
+          0.5083230633550337,
+          0.8508535180303913
+        ],
+        "mean_unique_one_R_channels_per_reactant": 1.1666666666666667,
+        "status_counts": {
+          "clash": 0,
+          "scf_fail": 2,
+          "non_index1": 73,
+          "index1_both_R": 54,
+          "index1_no_R": 31,
+          "verified_one_R": 32
+        }
+      },
+      "K=16": {
+        "n_reactants": 24,
+        "n_candidates": 384,
+        "sample_index1_rate": 0.6197916666666666,
+        "sample_verified_one_R_rate": 0.2109375,
+        "sample_both_R_rate": 0.2552083333333333,
+        "reactant_any_index1_rate": 1.0,
+        "reactant_any_one_R_rate": 0.9166666666666666,
+        "reactant_any_one_R_wilson95": [
+          0.741511978067893,
+          0.9768411847029567
+        ],
+        "mean_unique_one_R_channels_per_reactant": 2.5833333333333335,
+        "status_counts": {
+          "clash": 3,
+          "scf_fail": 3,
+          "non_index1": 140,
+          "index1_both_R": 98,
+          "index1_no_R": 59,
+          "verified_one_R": 81
+        }
+      },
+      "K=32": {
+        "n_reactants": 24,
+        "n_candidates": 768,
+        "sample_index1_rate": 0.6276041666666666,
+        "sample_verified_one_R_rate": 0.22526041666666666,
+        "sample_both_R_rate": 0.23177083333333334,
+        "reactant_any_index1_rate": 1.0,
+        "reactant_any_one_R_rate": 0.9583333333333334,
+        "reactant_any_one_R_wilson95": [
+          0.7975819352134406,
+          0.9926065438344942
+        ],
+        "mean_unique_one_R_channels_per_reactant": 4.458333333333333,
+        "status_counts": {
+          "clash": 6,
+          "scf_fail": 7,
+          "non_index1": 273,
+          "index1_both_R": 178,
+          "index1_no_R": 131,
+          "verified_one_R": 173
+        }
+      }
+    }
+  },
+  "trigger_be_kick_cold_start_in_v2_2": false,
+  "resource_accounting": {
+    "ef_verification_calls": 26193,
+    "ef_verification_cap": 25000,
+    "dft_calls": 0,
+    "within_ef_cap": false
+  },
+  "gate_g1_checks": {
+    "t1x_3seed_hit01_ge_0.25": true,
+    "t1x_3seed_medEv_le_0.155": true,
+    "t1x_3seed_be_valid_ge_0.85": true,
+    "cyclo70_double_ended_idx1_ge_0.70": true
+  },
+  "gate_g1_pass": true,
+  "claim_limits": [
+    "Gate G1 evaluates closed-shell Transition1x supervised accuracy, double-ended CYCLO70 scale parity, and zero-shot BH9 GFN2-xTB cold-start baseline only; no RLVR gain or hybrid DFT claim is made before V2-2."
+  ]
+}
