@@ -1,1 +1,38 @@
-"""Standalone variational P-RFO and conservative NVE QCT dynamics (V2-4 Flagship B)."""
+"""Clean-room variational P-RFO saddle refinement and conservative NVE QCT dynamics."""
+from rxnrlvr.qct.dynamics import (
+    AMU_TO_ELECTRON_MASS,
+    FS_TO_AUTIME,
+    K_B_EH_PER_K,
+    PRFOResult,
+    QCTEnsembleResult,
+    QCTTrajectoryResult,
+    bofill_hessian_update,
+    compute_exact_hessian_mw,
+    exact_binomial_pvalue,
+    prfo_optimize_saddle,
+    project_tr_rot_basis,
+    relax_minimum_lbfgs,
+    run_nve_qct_ensemble,
+    run_single_nve_trajectory,
+    sample_zpe_thermal_phase_space,
+    zero_com_and_angular_momentum,
+)
+
+__all__ = [
+    "AMU_TO_ELECTRON_MASS",
+    "FS_TO_AUTIME",
+    "K_B_EH_PER_K",
+    "PRFOResult",
+    "QCTEnsembleResult",
+    "QCTTrajectoryResult",
+    "bofill_hessian_update",
+    "compute_exact_hessian_mw",
+    "exact_binomial_pvalue",
+    "prfo_optimize_saddle",
+    "project_tr_rot_basis",
+    "relax_minimum_lbfgs",
+    "run_nve_qct_ensemble",
+    "run_single_nve_trajectory",
+    "sample_zpe_thermal_phase_space",
+    "zero_com_and_angular_momentum",
+]
