@@ -422,10 +422,12 @@ def _run_shard(args: argparse.Namespace) -> None:
             "refinement": refine_out,
         }
         shard_path.write_text(json.dumps(shard_payload, indent=2) + "\n", encoding="utf-8")
+        idx1_summary = ", ".join(
+            f"{a[:8]}:{int(arm_audits[a][0]['is_index1'])}" for a in arms_present
+        )
         print(
             f"  [Shard {args.shard_idx} {ti+1}/{len(shard_targets)}] {rid} ({tgt['quadrant']}) "
-            f"calls={total_dft_calls} wall={shard_payload['wall_sec']:.0f}s "
-            f"idx1={{{', '.join(f'{a[:8]}:{int(arm_audits[a][0][\"is_index1\"])}' for a in arms_present)}}}",
+            f"calls={total_dft_calls} wall={shard_payload['wall_sec']:.0f}s idx1={{{idx1_summary}}}",
             flush=True,
         )
 
