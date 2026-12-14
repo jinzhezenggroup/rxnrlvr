@@ -5,7 +5,7 @@
   "gpu": "cpu",
   "python": "3.10.19",
   "torch": "2.10.0+cu128",
-  "repo_commit": "2476edde7b11c00486565c5a551494983fe36738",
+  "repo_commit": "53f0dcbacf884bef5dc0abba7820e069c18b5388",
   "se3d_3seed_summary": {
     "n_seeds": 3,
     "mean_parent_hit_0.1": 0.2684671545385831,
@@ -157,7 +157,38 @@
     "checkpoint_path": "/data/lhshen/rxnrlvr/runs/v2_1b/se3d_seed0.pt",
     "checkpoint_sha256": "088ab414dda6fb81e3a7a8ea248f0a3c2d075d1cf6f04a37584df1a01595d521"
   },
-  "se2d_control": null,
+  "se2d_control": {
+    "tag": "se2d_seed0",
+    "checkpoint_sha256": "e477e91df2e1b0f3ef2e9994fade0c0f2959fbf3a504a3f0ef38325ee435c857",
+    "t1x_test_catalog": {
+      "hit_0.1": {
+        "mean": 0.1972864357864358,
+        "ci95": [
+          0.1287142857142857,
+          0.2775332972582972
+        ],
+        "n_parents": 35
+      },
+      "be_validity": {
+        "mean": 0.8950136022211914,
+        "ci95": [
+          0.8776682555787467,
+          0.9104624684343434
+        ],
+        "n_parents": 35
+      },
+      "medEv": 0.3346963426037477,
+      "geom_only_hit_0.1": {
+        "mean": 0.21371500721500722,
+        "ci95": [
+          0.14497938311688313,
+          0.29324758297258297
+        ],
+        "n_parents": 35
+      }
+    },
+    "wall_sec": 1980.978720937972
+  },
   "double_ended_cyclo70_parity": {
     "tag": "double_ended_seed0",
     "checkpoint_sha256": "a7f68042d0cb686450c8c6bafa5cb4617e92bd92ea89a8942ea64b8d9a4f959a",
