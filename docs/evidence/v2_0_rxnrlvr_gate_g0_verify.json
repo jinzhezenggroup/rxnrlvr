@@ -1,0 +1,109 @@
+{
+  "schema": "rxnrlvr-evidence/v1",
+  "issue": "#212 (V2-0 clean-room verification)",
+  "host": "node2",
+  "python": "3.10.19",
+  "repo_commit": "aeea3775963ecc068e691bef5139bf9cb8a9f90f",
+  "manifest_sha256": "ead9e0afd281f0fae832eb502747c1fa2bea6b7a99704769854d9a75ba2af96a",
+  "frozen_sha_checks": {
+    "bh9_rl_pool_single_ended": {
+      "exists": true,
+      "sha256_match": true,
+      "n_records": 58,
+      "stripped_ok": true
+    },
+    "bh9_rl_pool_full_audit": {
+      "exists": true,
+      "sha256_match": true,
+      "n_records": 58,
+      "stripped_ok": true
+    },
+    "bh9_blind_test": {
+      "exists": true,
+      "sha256_match": true,
+      "n_records": 62,
+      "stripped_ok": true
+    },
+    "cyclo70_rl_pool_single_ended": {
+      "exists": true,
+      "sha256_match": true,
+      "n_records": 24,
+      "stripped_ok": true
+    },
+    "cyclo70_rl_pool_full_audit": {
+      "exists": true,
+      "sha256_match": true,
+      "n_records": 24,
+      "stripped_ok": true
+    },
+    "cyclo70_blind_test": {
+      "exists": true,
+      "sha256_match": true,
+      "n_records": 31,
+      "stripped_ok": true
+    }
+  },
+  "zero_overlap_audits": {
+    "bh9_pool_vs_blind": {
+      "n_pool": 58,
+      "n_blind": 62,
+      "reaction_id_overlap": 0,
+      "reactant_graph_overlap": 0,
+      "formula_overlap": 0,
+      "zero_leakage_pass": true,
+      "overlapping_formulas_sample": []
+    },
+    "cyclo70_pool_vs_blind": {
+      "n_pool": 24,
+      "n_blind": 31,
+      "reaction_id_overlap": 0,
+      "reactant_graph_overlap": 0,
+      "formula_overlap": 0,
+      "zero_leakage_pass": true,
+      "overlapping_formulas_sample": []
+    }
+  },
+  "tblite_live_probes": [
+    {
+      "label": "H2O_singlet",
+      "oracle": "tblite_gfn2_xtb",
+      "converged": true,
+      "energy_eh": -5.070369821863052,
+      "s2_expectation": 0.0,
+      "delta_bohr": 0.0001,
+      "n_components": 9,
+      "n_calls": 19,
+      "max_abs_err_eh_bohr": 5.8310902127222536e-08,
+      "rms_err_eh_bohr": 2.4499731695041532e-08
+    },
+    {
+      "label": "OH_doublet",
+      "oracle": "tblite_gfn2_xtb",
+      "converged": true,
+      "energy_eh": -4.443205808108092,
+      "s2_expectation": 0.75,
+      "delta_bohr": 0.0001,
+      "n_components": 6,
+      "n_calls": 13,
+      "max_abs_err_eh_bohr": 9.988158604801872e-08,
+      "rms_err_eh_bohr": 5.764871573397294e-08
+    },
+    {
+      "label": "OH_anion",
+      "oracle": "tblite_gfn2_xtb",
+      "converged": true,
+      "energy_eh": -4.681502033137978,
+      "s2_expectation": 0.0,
+      "delta_bohr": 0.0001,
+      "n_components": 6,
+      "n_calls": 13,
+      "max_abs_err_eh_bohr": 8.525545808907298e-08,
+      "rms_err_eh_bohr": 4.922226167360497e-08
+    }
+  ],
+  "tblite_max_fd_err_eh_bohr": 9.988158604801872e-08,
+  "tblite_calls": 45,
+  "dft_calls_additional": 0,
+  "wall_sec": 0.596,
+  "gate_g0_pass": true
+}
