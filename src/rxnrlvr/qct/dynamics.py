@@ -709,6 +709,185 @@ def _run_qct_worker_task(payload: tuple[Any, ...]) -> QCTTrajectoryResult:
     )
 
 
+def _run_qct_graph_worker_task(payload: tuple[Any, ...]) -> QCTTrajectoryResult:
+    """Integrate one NVE trajectory and classify outcome strictly by exact canonical covalent graph."""
+    from rxnrlvr.geometry import canonical_graph_key, covalent_adjacency
+
+    assert _QCT_ORACLE is not None
+    traj_id, z, q, uhf, pos0_b, vel0_au, r_key, dt_fs, max_steps, hold_steps = payload
+    masses_au = atomic_masses_au(z)
+    dt_au = dt_fs * FS_TO_AUTIME
+    pos = pos0_b.astype(np.float64).copy()
+    vel = vel0_au.astype(np.float64).copy()
+
+    e_pot, f, ok, _ = _QCT_ORACLE.evaluate_one(
+        MoleculeInput(z, pos / BOHR_PER_ANGSTROM, q, uhf), want_forces=True
+    )
+    calls = 1
+    if (not ok) or f is None or (not np.isfinite(e_pot)):
+        return QCTTrajectoryResult(
+            traj_id=traj_id, outcome="scf_fail", steps_taken=0, time_fs=0.0,
+            rms_nve_drift_kcal=float("nan"), max_nve_drift_kcal=float("nan"),
+            scf_failed=True, oracle_calls=calls,
+        )
+
+    e_init = float(e_pot) + 0.5 * float(np.sum(masses_au[:, None] * (vel * vel)))
+    e_trace: list[float] = [e_init]
+    outcome = "timeout"
+    steps_done = 0
+    scf_failed = False
+
+    # Track consecutive steps spent in the same covalent graph (after initial 30-step/15-fs ballistic phase)
+    prev_key = ""
+    streak = 0
+    ts_key, _ = canonical_graph_key(z, covalent_adjacency(z, pos / BOHR_PER_ANGSTROM), charge=q, uhf=uhf)
+    for st in range(1, max_steps + 1):
+        v_half = vel + 0.5 * dt_au * (f / masses_au[:, None])
+        pos = pos + dt_au * v_half
+        e_pot, f, ok, _ = _QCT_ORACLE.evaluate_one(
+            MoleculeInput(z, pos / BOHR_PER_ANGSTROM, q, uhf), want_forces=True
+        )
+        calls += 1
+        if (not ok) or f is None or (not np.isfinite(e_pot)):
+            outcome = "scf_fail"
+            scf_failed = True
+            steps_done = st
+            break
+        vel = v_half + 0.5 * dt_au * (f / masses_au[:, None])
+        e_trace.append(float(e_pot) + 0.5 * float(np.sum(masses_au[:, None] * (vel * vel))))
+        steps_done = st
+
+        if st >= 40 and (st % 4 == 0 or st == max_steps):
+            x_ang = pos / BOHR_PER_ANGSTROM
+            k_now, disp_now = canonical_graph_key(z, covalent_adjacency(z, x_ang), charge=q, uhf=uhf)
+            if k_now == prev_key:
+                streak += 4
+            else:
+                prev_key = k_now
+                streak = 4
+            if streak >= hold_steps:
+                if k_now == r_key:
+                    outcome = "reactant"
+                    break
+                if k_now != ts_key or st >= 120:
+                    outcome = f"{k_now[:12]}|{disp_now}"
+                    break
+
+    if outcome == "timeout" and (not scf_failed):
+        # Relax final geometry briefly? No, keep pure NVE endpoint classification transparent:
+        x_fin = pos / BOHR_PER_ANGSTROM
+        k_fin, disp_fin = canonical_graph_key(z, covalent_adjacency(z, x_fin), charge=q, uhf=uhf)
+        if k_fin == r_key:
+            outcome = "reactant"
+        elif k_fin != ts_key:
+            outcome = f"{k_fin[:12]}|{disp_fin}"
+
+    d_kcal = (np.asarray(e_trace, dtype=np.float64) - e_init) * HARTREE_TO_KCAL_MOL
+    return QCTTrajectoryResult(
+        traj_id=traj_id,
+        outcome=outcome,
+        steps_taken=steps_done,
+        time_fs=steps_done * dt_fs,
+        rms_nve_drift_kcal=float(np.sqrt(np.mean(d_kcal * d_kcal))),
+        max_nve_drift_kcal=float(np.max(np.abs(d_kcal))),
+        scf_failed=scf_failed,
+        oracle_calls=calls,
+    )
+
+
+def run_nve_qct_graph_ensemble(
+    ts_result: PRFOResult,
+    atomic_numbers: np.ndarray,
+    r_species_key: str,
+    charge: float = 0.0,
+    uhf: int = 0,
+    *,
+    rc_sign: float = 1.0,
+    n_trajectories: int = 240,
+    dt_fs: float = 0.5,
+    max_steps: int = 240,
+    hold_steps: int = 24,
+    temperature_k: float = 298.15,
+    seed: int = 2026,
+    oracle_worker_name: str = "tblite_gfn2_xtb",
+    oracle_worker_kwargs: dict[str, Any] | None = None,
+    n_workers: int = 16,
+) -> QCTEnsembleResult:
+    """Product-free conservative NVE QCT ensemble classified purely by exact canonical covalent graphs."""
+    masses_au = atomic_masses_au(atomic_numbers)
+    coords_ts_b = ts_result.coords_ang * BOHR_PER_ANGSTROM
+    rng = np.random.default_rng(seed)
+
+    payloads: list[tuple[Any, ...]] = []
+    for tid in range(n_trajectories):
+        p0, v0 = sample_zpe_thermal_phase_space(
+            coords_ts_b,
+            masses_au,
+            ts_result.evals_int,
+            ts_result.evecs_mw,
+            ts_result.freqs_cm1,
+            rc_sign=rc_sign,
+            temperature_k=temperature_k,
+            rng=rng,
+        )
+        payloads.append(
+            (tid, atomic_numbers, charge, uhf, p0, v0, r_species_key, dt_fs, max_steps, hold_steps)
+        )
+
+    ctx = mp.get_context("spawn")
+    with ProcessPoolExecutor(
+        max_workers=max(1, n_workers),
+        mp_context=ctx,
+        initializer=_init_qct_worker,
+        initargs=(oracle_worker_name, dict(oracle_worker_kwargs or {})),
+    ) as ex:
+        trajs = list(ex.map(_run_qct_graph_worker_task, payloads))
+
+    counts = Counter(t.outcome for t in trajs)
+    rms_drifts = [t.rms_nve_drift_kcal for t in trajs if np.isfinite(t.rms_nve_drift_kcal)]
+    max_drifts = [t.max_nve_drift_kcal for t in trajs if np.isfinite(t.max_nve_drift_kcal)]
+    total_calls = sum(t.oracle_calls for t in trajs)
+
+    prod_items = sorted(
+        [(k, v) for k, v in counts.items() if k not in ("reactant", "timeout", "scf_fail")],
+        key=lambda kv: -kv[1],
+    )
+    la, na = prod_items[0] if len(prod_items) >= 1 else ("none_A", 0)
+    lb, nb = prod_items[1] if len(prod_items) >= 2 else ("none_B", 0)
+    n_top2 = na + nb
+    branching: dict[str, Any] = {
+        "n_distinct_product_basins": len(prod_items),
+        "all_product_basins": dict(prod_items),
+        "label_a": la,
+        "label_b": lb,
+        "count_a": int(na),
+        "count_b": int(nb),
+        "total_top2_productive": int(n_top2),
+        "total_all_productive": int(sum(v for _, v in prod_items)),
+        "fraction_a_of_top2": float(na / n_top2) if n_top2 > 0 else None,
+        "fraction_a_wilson95": wilson_ci(int(na), int(n_top2)) if n_top2 > 0 else [0.0, 0.0],
+        "fraction_b_of_top2": float(nb / n_top2) if n_top2 > 0 else None,
+        "fraction_b_wilson95": wilson_ci(int(nb), int(n_top2)) if n_top2 > 0 else [0.0, 0.0],
+        "ratio_a_to_b": float(na / nb) if nb > 0 else None,
+        "exact_binomial_p_vs_50_50": exact_binomial_pvalue(int(na), int(n_top2), p0=0.5),
+    }
+
+    return QCTEnsembleResult(
+        n_trajectories=n_trajectories,
+        dt_fs=dt_fs,
+        temperature_k=temperature_k,
+        outcomes=dict(counts),
+        median_rms_nve_drift_kcal=float(np.median(rms_drifts)) if rms_drifts else float("nan"),
+        max_rms_nve_drift_kcal=float(np.max(rms_drifts)) if rms_drifts else float("nan"),
+        median_max_nve_drift_kcal=float(np.median(max_drifts)) if max_drifts else float("nan"),
+        recrossing_rate=float(counts.get("reactant", 0) / max(n_trajectories, 1)),
+        timeout_rate=float(counts.get("timeout", 0) / max(n_trajectories, 1)),
+        scf_fail_rate=float(counts.get("scf_fail", 0) / max(n_trajectories, 1)),
+        total_oracle_calls=total_calls,
+        branching_stats=branching,
+    )
+
+
 @dataclass
 class QCTEnsembleResult:
     n_trajectories: int
