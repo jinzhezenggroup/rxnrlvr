@@ -213,6 +213,7 @@ def _audit_candidate_dft(
         "barrier_abs_err_kcal": bar_err,
         "spin_contamination": spin_contam,
         "dft_calls": calls,
+        "_v1_cart": _v1,
     }
 
 
@@ -223,41 +224,48 @@ def _run_10step_dft_refinement(
     charge: float,
     uhf: int,
     *,
+    seed_mode_cart: np.ndarray | None = None,
+    init_grad_rms_meh: float | None = None,
     max_steps: int = 10,
     target_meh: float = 5.0,
 ) -> dict[str, Any]:
     """Run up to 10 steps of hybrid-DFT GAD refinement tracking force drop and call savings."""
     mol = MoleculeInput(z, x_init, charge=charge, uhf=uhf)
-    _, f0, ok0, _ = oracle.evaluate_one(mol, want_forces=True)
-    calls = 1
-    if (not ok0) or f0 is None:
-        return {
-            "status": "scf_fail",
-            "init_grad_rms_meh": None,
-            "final_grad_rms_meh": None,
-            "reached_5meh": False,
-            "reached_10meh": False,
-            "calls_to_5meh": None,
-            "calls_to_10meh": None,
-            "total_calls": calls,
-            "steps_executed": 0,
-        }
-    g0 = float(np.sqrt(np.mean(f0 * f0)) * 1000.0)
+    calls = 0
+    if init_grad_rms_meh is not None and np.isfinite(init_grad_rms_meh):
+        g0 = float(init_grad_rms_meh)
+    else:
+        _, f0, ok0, _ = oracle.evaluate_one(mol, want_forces=True)
+        calls += 1
+        if (not ok0) or f0 is None:
+            return {
+                "status": "scf_fail",
+                "init_grad_rms_meh": None,
+                "final_grad_rms_meh": None,
+                "reached_5meh": False,
+                "reached_10meh": False,
+                "calls_to_5meh": None,
+                "calls_to_10meh": None,
+                "total_calls": calls,
+                "steps_executed": 0,
+            }
+        g0 = float(np.sqrt(np.mean(f0 * f0)) * 1000.0)
+
     g_best = g0
-    calls_5 = calls if g0 <= target_meh else None
-    calls_10 = calls if g0 <= 10.0 else None
+    calls_5 = 0 if g0 <= target_meh else None
+    calls_10 = 0 if g0 <= 10.0 else None
     cur_mol = mol
     steps_done = 0
     if g0 > target_meh:
-        v_cur: np.ndarray | None = None
+        v_cur = seed_mode_cart
         for st in range(1, max_steps + 1):
             cur_mol, v_cur, c_step = gentlest_ascent_search(
                 oracle,
                 cur_mol,
-                v_init=v_cur,
+                seed_cart_dir=v_cur,
                 n_steps=1,
                 step_scale_bohr=0.35,
-                max_step_bohr=0.06,
+                max_step_ang=0.05,
                 grad_tol_eh_bohr=target_meh * 1.0e-3,
             )
             calls += c_step
@@ -324,6 +332,17 @@ def _run_shard(args: argparse.Namespace) -> None:
     records_out: list[dict[str, Any]] = []
     refine_out: list[dict[str, Any]] = []
     total_dft_calls = 0
+    done_ids: set[str] = set()
+    if shard_path.exists():
+        prev = json.loads(shard_path.read_text(encoding="utf-8"))
+        records_out = list(prev.get("records", []))
+        refine_out = list(prev.get("refinement", []))
+        total_dft_calls = int(prev.get("total_dft_calls", 0))
+        done_ids = {r["reaction_id"] for r in records_out}
+        print(
+            f"=== [V2-3B Shard {args.shard_idx}/{args.num_shards}] Resuming with {len(done_ids)} completed targets ({total_dft_calls} calls) ===",
+            flush=True,
+        )
 
     print(
         f"=== [V2-3B Shard {args.shard_idx}/{args.num_shards}] "
@@ -333,10 +352,12 @@ def _run_shard(args: argparse.Namespace) -> None:
     )
 
     for ti, tgt in enumerate(shard_targets):
+        rid = tgt["reaction_id"]
+        if rid in done_ids:
+            continue
         if total_dft_calls >= args.shard_call_cap:
             print(f"[Shard {args.shard_idx}] Hit shard_call_cap={args.shard_call_cap}, stopping.", flush=True)
             break
-        rid = tgt["reaction_id"]
         z = np.asarray(tgt["atomic_numbers"], dtype=np.int32)
         x_r = np.asarray(tgt["r_coords_ang"], dtype=np.float64)
         q = float(tgt["charge"])
@@ -351,6 +372,7 @@ def _run_shard(args: argparse.Namespace) -> None:
         e_r_val = float(e_r) if (ok_r and np.isfinite(e_r)) else None
 
         arm_audits: dict[str, Any] = {}
+        arm_v1_seeds: dict[str, np.ndarray | None] = {}
         for arm in arms_present:
             row = cand_map[(arm, rid)]
             cands = row["candidates"][: args.top_m]
@@ -360,6 +382,9 @@ def _run_shard(args: argparse.Namespace) -> None:
                 aud = _audit_candidate_dft(
                     oracle, z, x_ts, q, uhf, e_r_val, ref_bar, n_lanczos=args.n_lanczos
                 )
+                v1_s = aud.pop("_v1_cart", None)
+                if len(c_res) == 0:
+                    arm_v1_seeds[arm] = v1_s
                 aud["rank"] = int(cand["rank"])
                 aud["online_status"] = cand["online_status"]
                 aud["online_barrier_fwd_kcal"] = cand.get("online_barrier_fwd_kcal")
@@ -383,7 +408,7 @@ def _run_shard(args: argparse.Namespace) -> None:
         )
 
         # 2. Downstream 10-step hybrid DFT GAD refinement on the deterministic subset
-        if (not args.skip_refine) and (rid in refine_ids) and (total_dft_calls + 120 <= args.shard_call_cap):
+        if (not args.skip_refine) and (rid in refine_ids) and (total_dft_calls + 130 <= args.shard_call_cap):
             ref_row: dict[str, Any] = {
                 "quadrant": tgt["quadrant"],
                 "reaction_id": rid,
@@ -398,7 +423,15 @@ def _run_shard(args: argparse.Namespace) -> None:
                 top0 = cand_map[(r_arm, rid)]["candidates"][0]
                 x_init = np.asarray(top0["ts_coords_ang"], dtype=np.float64)
                 r_res = _run_10step_dft_refinement(
-                    oracle, z, x_init, q, uhf, max_steps=args.refine_steps, target_meh=5.0
+                    oracle,
+                    z,
+                    x_init,
+                    q,
+                    uhf,
+                    seed_mode_cart=arm_v1_seeds.get(r_arm),
+                    init_grad_rms_meh=arm_audits[r_arm][0].get("grad_rms_meh_bohr"),
+                    max_steps=args.refine_steps,
+                    target_meh=5.0,
                 )
                 total_dft_calls += int(r_res["total_calls"])
                 ref_row["arms"][r_arm] = r_res
@@ -645,9 +678,11 @@ def _merge_shards(args: argparse.Namespace) -> None:
             "reward_hacking_signal": reward_hacking_signal,
         },
         "resource_accounting": {
-            "total_dft_calls": total_dft_calls,
+            "completed_dft_calls": total_dft_calls,
+            "prior_failed_attempt_dft_calls": int(args.prior_lost_calls),
+            "total_dft_calls": total_dft_calls + int(args.prior_lost_calls),
             "dft_calls_cap": 4_500,
-            "within_dft_cap": total_dft_calls <= 4_500,
+            "within_dft_cap": (total_dft_calls + int(args.prior_lost_calls)) <= 4_500,
             "ef_semiempirical_calls": 0,
             "n_shards": len(shard_files),
             "shard_wall_sec": shard_walls,
@@ -704,7 +739,8 @@ def main() -> None:
     ap.add_argument("--skip-refine", action="store_true")
     ap.add_argument("--shard-idx", type=int, default=0)
     ap.add_argument("--num-shards", type=int, default=4)
-    ap.add_argument("--shard-call-cap", type=int, default=1_125)
+    ap.add_argument("--shard-call-cap", type=int, default=1_050)
+    ap.add_argument("--prior-lost-calls", type=int, default=0)
     ap.add_argument("--merge", action="store_true")
     args = ap.parse_args()
 
