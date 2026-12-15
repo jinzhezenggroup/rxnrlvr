@@ -229,58 +229,125 @@ def _run_10step_dft_refinement(
     max_steps: int = 10,
     target_meh: float = 5.0,
 ) -> dict[str, Any]:
-    """Run up to 10 steps of hybrid-DFT GAD refinement tracking force drop and call savings."""
-    mol = MoleculeInput(z, x_init, charge=charge, uhf=uhf)
-    calls = 0
-    if init_grad_rms_meh is not None and np.isfinite(init_grad_rms_meh):
-        g0 = float(init_grad_rms_meh)
-    else:
-        _, f0, ok0, _ = oracle.evaluate_one(mol, want_forces=True)
-        calls += 1
-        if (not ok0) or f0 is None:
-            return {
-                "status": "scf_fail",
-                "init_grad_rms_meh": None,
-                "final_grad_rms_meh": None,
-                "reached_5meh": False,
-                "reached_10meh": False,
-                "calls_to_5meh": None,
-                "calls_to_10meh": None,
-                "total_calls": calls,
-                "steps_executed": 0,
-            }
-        g0 = float(np.sqrt(np.mean(f0 * f0)) * 1000.0)
+    """Run up to 10 steps of adaptive hybrid-DFT GAD refinement (3 DFT calls/step) tracking force drop."""
+    from rxnrlvr.geometry import ANGSTROM_PER_BOHR, BOHR_PER_ANGSTROM
+    from rxnrlvr.verifier.saddle import internal_mw_basis
 
-    g_best = g0
-    calls_5 = 0 if g0 <= target_meh else None
-    calls_10 = 0 if g0 <= 10.0 else None
-    cur_mol = mol
+    n_at = len(z)
+    unit_masses = np.ones(n_at, dtype=np.float64)
+    coords_ang = np.asarray(x_init, dtype=np.float64).copy()
+    q_int = internal_mw_basis(coords_ang * BOHR_PER_ANGSTROM, unit_masses)
+    if seed_mode_cart is not None:
+        v = q_int @ (q_int.T @ np.asarray(seed_mode_cart, dtype=np.float64).ravel())
+    else:
+        v = q_int[:, 0].copy()
+    vn = float(np.linalg.norm(v))
+    v = v / vn if vn > 1.0e-12 else q_int[:, 0].copy()
+
+    calls = 0
+    g0: float | None = float(init_grad_rms_meh) if (init_grad_rms_meh is not None and np.isfinite(init_grad_rms_meh)) else None
+    g_best = g0 if g0 is not None else float("inf")
+    prev_g = float("inf")
+    cur_step_scale = 0.35
+    delta_bohr = 2.0e-3
+    calls_5 = 0 if (g0 is not None and g0 <= target_meh) else None
+    calls_10 = 0 if (g0 is not None and g0 <= 10.0) else None
     steps_done = 0
-    if g0 > target_meh:
-        v_cur = seed_mode_cart
+
+    if calls_5 is None:
         for st in range(1, max_steps + 1):
-            cur_mol, v_cur, c_step = gentlest_ascent_search(
-                oracle,
-                cur_mol,
-                seed_cart_dir=v_cur,
-                n_steps=1,
-                step_scale_bohr=0.35,
-                max_step_ang=0.05,
-                grad_tol_eh_bohr=target_meh * 1.0e-3,
+            q_int = internal_mw_basis(coords_ang * BOHR_PER_ANGSTROM, unit_masses)
+            v = q_int @ (q_int.T @ v)
+            vn = float(np.linalg.norm(v))
+            if vn < 1.0e-12:
+                break
+            v /= vn
+
+            dv_ang = (v.reshape(n_at, 3) * delta_bohr) * ANGSTROM_PER_BOHR
+            res = oracle.evaluate_batch(
+                [
+                    MoleculeInput(z, coords_ang, charge, uhf),
+                    MoleculeInput(z, coords_ang + dv_ang, charge, uhf),
+                    MoleculeInput(z, coords_ang - dv_ang, charge, uhf),
+                ],
+                want_forces=True,
             )
-            calls += c_step
-            steps_done = st
-            _, f_st, ok_st, _ = oracle.evaluate_one(cur_mol, want_forces=True)
-            calls += 1
-            if (not ok_st) or f_st is None:
+            calls += res.calls_consumed
+            if (not bool(np.all(res.converged))) or res.forces_eh_bohr is None:
+                if g0 is None:
+                    return {
+                        "status": "scf_fail",
+                        "init_grad_rms_meh": None,
+                        "final_grad_rms_meh": None,
+                        "reached_5meh": False,
+                        "reached_10meh": False,
+                        "calls_to_5meh": None,
+                        "calls_to_10meh": None,
+                        "total_calls": calls,
+                        "steps_executed": steps_done,
+                    }
                 break
-            g_st = float(np.sqrt(np.mean(f_st * f_st)) * 1000.0)
-            g_best = min(g_best, g_st)
-            if calls_10 is None and g_st <= 10.0:
+
+            f0 = res.forces_eh_bohr[0]
+            g_meh = float(np.sqrt(np.mean(f0 * f0)) * 1000.0)
+            if g0 is None:
+                g0 = g_meh
+            g_best = min(g_best, g_meh)
+            if calls_10 is None and g_meh <= 10.0:
                 calls_10 = calls
-            if g_st <= target_meh:
+            if g_meh <= target_meh:
                 calls_5 = calls
+                steps_done = st
                 break
+
+            if np.isfinite(prev_g):
+                if g_meh > prev_g * 1.02:
+                    cur_step_scale = max(cur_step_scale * 0.5, 0.04)
+                elif g_meh < prev_g * 0.98:
+                    cur_step_scale = min(cur_step_scale * 1.15, 0.90)
+            prev_g = g_meh
+
+            hv_raw = -(res.forces_eh_bohr[1].ravel() - res.forces_eh_bohr[2].ravel()) / (2.0 * delta_bohr)
+            hv = q_int @ (q_int.T @ hv_raw)
+            rayleigh = float(np.dot(v, hv))
+            mode_grad = hv - rayleigh * v
+            mg_norm = float(np.linalg.norm(mode_grad))
+            if mg_norm > 1.0e-12:
+                angle = min(0.45, 0.5 * mg_norm / (abs(rayleigh) + mg_norm + 1.0e-12))
+                v = v - angle * (mode_grad / mg_norm)
+                v = q_int @ (q_int.T @ v)
+                v /= max(float(np.linalg.norm(v)), 1.0e-12)
+
+            u_cart = v.reshape(n_at, 3)
+            f_int = (q_int @ (q_int.T @ f0.ravel())).reshape(n_at, 3)
+            f_gad = f_int - 2.0 * float(np.sum(f_int * u_cart)) * u_cart
+            f_gad = f_gad - np.mean(f_gad, axis=0, keepdims=True)
+            dx_ang = f_gad * (cur_step_scale * ANGSTROM_PER_BOHR)
+            max_atom = float(np.max(np.linalg.norm(dx_ang, axis=-1)))
+            if max_atom > 0.05:
+                dx_ang *= 0.05 / max_atom
+            cand = coords_ang + dx_ang
+            if min_interatomic_distance(cand) < 0.55:
+                cur_step_scale *= 0.5
+                continue
+            coords_ang = cand
+            steps_done = st
+
+        # Final force evaluation at post-step geometry if we didn't already converge
+        if calls_5 is None and steps_done > 0:
+            _, f_fin, ok_fin, _ = oracle.evaluate_one(
+                MoleculeInput(z, coords_ang, charge, uhf), want_forces=True
+            )
+            calls += 1
+            if ok_fin and f_fin is not None:
+                g_fin = float(np.sqrt(np.mean(f_fin * f_fin)) * 1000.0)
+                g_best = min(g_best, g_fin)
+                if calls_10 is None and g_fin <= 10.0:
+                    calls_10 = calls
+                if g_fin <= target_meh:
+                    calls_5 = calls
+
+    assert g0 is not None
     return {
         "status": "converged" if calls_5 is not None else "max_steps",
         "init_grad_rms_meh": g0,
