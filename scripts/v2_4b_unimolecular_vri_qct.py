@@ -39,21 +39,29 @@ from rxnrlvr.qct.dynamics import (
 # Strictly unimolecular (1 connected covalent component) classic ambimodal/VRI benchmark reactants
 # Built purely from public SMILES + RDKit 3D + tblite minimum relaxation (ZERO product input!)
 UNIMOLECULAR_VRI_REACTANTS: dict[str, tuple[str, str]] = {
-    "spnf_macrocycle": (
-        "O=C1/C=C\\C=C/C=C\\C/C=C\\CCCO1",
-        "Patel et al. JACS 2016 SpnF simplified 34-atom C14H18O2 macrolactone triene-diene",
+    "vinyl_bicyclo310": (
+        "C=CC1C2C=CCC21",
+        "6-Vinylbicyclo[3.1.0]hex-2-ene (C8H10, 18 atoms) classic Cope/[1,3]-shift VRI manifold",
+    ),
+    "methylene_bicyclo210": (
+        "C=C1CC2CC21",
+        "2-Methylenebicyclo[2.1.0]pentane (C6H8, 14 atoms) classic Singleton/Houk VRI manifold",
+    ),
+    "cyclooctatriene": (
+        "C1=CC=CC=CCC1",
+        "1,3,5-Cyclooctatriene (C8H10, 18 atoms) classic pericyclic/VRI manifold",
+    ),
+    "tethered_cp_diene": (
+        "C1=CC(CC=CC=C)C=C1",
+        "5-(Pent-2,4-dien-1-yl)cyclopenta-1,3-diene (C10H12, 22 atoms) intramolecular [4+2]/[2+4] diene-diene",
     ),
     "bicyclo610_nonatriene": (
         "C1=CC=CC=CC2CC21",
         "Bicyclo[6.1.0]nona-2,4,6-triene (C9H10, 19 atoms) classic pericyclic/VRI manifold",
     ),
-    "vinyl_bicyclo310": (
-        "C=CC1C2C=CCC21",
-        "6-Vinylbicyclo[3.1.0]hex-2-ene (C8H10, 18 atoms) classic Cope/[1,3]-shift VRI manifold",
-    ),
-    "tethered_cp_diene": (
-        "C1=CC(CC=CC=C)C=C1",
-        "5-(Pent-2,4-dien-1-yl)cyclopenta-1,3-diene (C10H12, 22 atoms) intramolecular [4+2]/[2+4] diene-diene",
+    "spnf_macrocycle": (
+        "O=C1/C=C\\C=C/C=C\\C/C=C\\CCCO1",
+        "Patel et al. JACS 2016 SpnF simplified 34-atom C14H18O2 macrolactone triene-diene",
     ),
 }
 
@@ -246,18 +254,18 @@ def _phase_discover_qct(args: argparse.Namespace) -> None:
         chosen_rc_sign = 1.0
         chosen_chan_info: dict[str, Any] | None = None
 
-        for ci, (ck, (x_cand, vr_c)) in enumerate(ranked_chans[:5]):
+        for ci, (ck, (x_cand, vr_c)) in enumerate(ranked_chans[:6]):
             prfo = prfo_optimize_saddle(
                 oracle,
                 MoleculeInput(z, x_cand, 0.0, 0),
-                max_steps=40,
+                max_steps=65,
                 grad_rms_tol=5.0e-4,
                 grad_max_tol=1.5e-3,
-                trust_bohr_init=0.10,
-                recompute_hessian_every=18,
+                trust_bohr_init=0.08,
+                recompute_hessian_every=15,
             )
             total_ef_calls += prfo.oracle_calls
-            if not prfo.is_index1_saddle:
+            if (not prfo.converged) or (not prfo.is_index1_saddle):
                 continue
             is_1r, rc_sign, p_key, p_disp, c_irc = _check_prfo_irc_one_r(oracle, z, prfo, r_key)
             total_ef_calls += c_irc
@@ -362,12 +370,13 @@ def _phase_discover_qct(args: argparse.Namespace) -> None:
         rng_p = np.random.default_rng(args.seed + 777)
         repro_nu1s: list[float] = []
         for _ in range(3):
-            x_jit = prfo_best.coords_ang + rng_p.normal(0.0, 0.025, size=prfo_best.coords_ang.shape)
+            x_jit = prfo_best.coords_ang + rng_p.normal(0.0, 0.02, size=prfo_best.coords_ang.shape)
             p_rep = prfo_optimize_saddle(
-                oracle, MoleculeInput(z_b, x_jit, 0.0, 0), max_steps=30, grad_rms_tol=5.0e-4, grad_max_tol=1.5e-3
+                oracle, MoleculeInput(z_b, x_jit, 0.0, 0), max_steps=50, grad_rms_tol=5.0e-4, grad_max_tol=1.5e-3,
+                trust_bohr_init=0.06, recompute_hessian_every=12,
             )
             total_ef_calls += p_rep.oracle_calls
-            if p_rep.is_index1_saddle and abs(p_rep.nu1_cm1 - prfo_best.nu1_cm1) < 25.0:
+            if p_rep.converged and p_rep.is_index1_saddle and abs(p_rep.nu1_cm1 - prfo_best.nu1_cm1) < 15.0:
                 repro_ok += 1
                 repro_nu1s.append(float(p_rep.nu1_cm1))
 
@@ -475,8 +484,8 @@ def _phase_discover_qct(args: argparse.Namespace) -> None:
         "best_ts_for_dft_audit": best_ts_for_dft,
         "resource_accounting": {
             "unimolecular_ef_calls": total_ef_calls,
-            "prior_bimolecular_ef_calls": prior_bimol_calls,
-            "total_flagship_b_ef_calls": total_ef_calls + prior_bimol_calls,
+            "prior_bimolecular_and_diag_ef_calls": prior_bimol_calls + int(args.prior_extra_ef_calls),
+            "total_flagship_b_ef_calls": total_ef_calls + prior_bimol_calls + int(args.prior_extra_ef_calls),
             "wall_sec": round(time.monotonic() - t0, 2),
         },
         "claim_limits": [
@@ -547,8 +556,16 @@ def main() -> None:
     ap.add_argument(
         "--systems",
         nargs="+",
-        default=["bicyclo610_nonatriene", "vinyl_bicyclo310", "tethered_cp_diene", "spnf_macrocycle"],
+        default=[
+            "vinyl_bicyclo310",
+            "methylene_bicyclo210",
+            "cyclooctatriene",
+            "tethered_cp_diene",
+            "bicyclo610_nonatriene",
+            "spnf_macrocycle",
+        ],
     )
+    ap.add_argument("--prior-extra-ef-calls", type=int, default=0)
     ap.add_argument("--k-samples", type=int, default=64)
     ap.add_argument("--gad-top-k", type=int, default=16)
     ap.add_argument("--n-qct", type=int, default=240)
