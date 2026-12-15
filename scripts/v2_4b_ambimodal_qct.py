@@ -449,7 +449,7 @@ def _phase_discover_and_qct(args: argparse.Namespace) -> None:
         # Verify FD force accuracy of tblite directly on the refined ambimodal TS
         ts_mol = MoleculeInput(z, best_prfo.coords_ang, 0.0, 0)
         fd_chk = oracle.verify_finite_difference(ts_mol, delta_bohr=1.0e-4)
-        total_ef_calls += int(fd_chk["calls_consumed"])
+        total_ef_calls += int(fd_chk["n_calls"])
 
         # Determine exact forming bond pairs dynamically at this TS geometry!
         inter_at_ts = _count_intermolecular_bonds(z, best_prfo.coords_ang, n_frag1, cutoff=3.5)
@@ -503,6 +503,18 @@ def _phase_discover_and_qct(args: argparse.Namespace) -> None:
                     "conditions": [{"i": p_i, "j": p_j, "op": ">", "ang": 3.10}],
                 },
             ]
+            if len(sec_cands) >= 3:
+                sc_i, sc_j, _dc = sec_cands[2]
+                rules.insert(
+                    2,
+                    {
+                        "label": f"channel_C_({p_i}-{p_j},{sc_i}-{sc_j})",
+                        "conditions": [
+                            {"i": p_i, "j": p_j, "op": "<", "ang": 1.65},
+                            {"i": sc_i, "j": sc_j, "op": "<", "ang": 1.68},
+                        ],
+                    },
+                )
         else:
             lbl_a, lbl_b = "adduct_A", "adduct_B"
             rules = [
@@ -598,7 +610,9 @@ def _phase_discover_and_qct(args: argparse.Namespace) -> None:
         "systems": systems_report,
         "best_ts_for_dft_audit": best_ts_for_dft,
         "resource_accounting": {
-            "total_ef_calls": total_ef_calls,
+            "completed_ef_calls": total_ef_calls,
+            "prior_failed_attempt_ef_calls": int(args.prior_ef_calls),
+            "total_ef_calls": total_ef_calls + int(args.prior_ef_calls),
             "wall_sec": round(time.monotonic() - t0, 2),
         },
         "claim_limits": [
@@ -684,6 +698,7 @@ def main() -> None:
     ap.add_argument("--basis", type=str, default="def2-svp")
     ap.add_argument("--grid-level", type=int, default=2)
     ap.add_argument("--cpu-only", action="store_true")
+    ap.add_argument("--prior-ef-calls", type=int, default=0)
     ap.add_argument("--seed", type=int, default=2026)
     args = ap.parse_args()
 
