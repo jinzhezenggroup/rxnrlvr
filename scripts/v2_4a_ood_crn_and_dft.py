@@ -9,6 +9,8 @@ import argparse
 import hashlib
 import json
 import os
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ[_var] = "1"
 import socket
 import subprocess
 import sys
@@ -42,9 +44,6 @@ def _phase_discover(args: argparse.Namespace) -> None:
     from rxnrlvr.oracles import TbliteGFN2Oracle
     from rxnrlvr.rlvr.trainer import load_checkpoint
 
-    os.environ["OMP_NUM_THREADS"] = "1"
-    os.environ["OPENBLAS_NUM_THREADS"] = "1"
-    os.environ["MKL_NUM_THREADS"] = "1"
 
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     args.out_dir.mkdir(parents=True, exist_ok=True)

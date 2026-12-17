@@ -11,6 +11,8 @@ import hashlib
 import json
 import multiprocessing as mp
 import os
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ[_var] = "1"
 import socket
 import subprocess
 import time
@@ -144,9 +146,6 @@ def _phase_discover_qct(args: argparse.Namespace) -> None:
     )
     from rxnrlvr.verifier.saddle import MatrixFreeSaddleVerifier, RewardConfig
 
-    os.environ["OMP_NUM_THREADS"] = "1"
-    os.environ["OPENBLAS_NUM_THREADS"] = "1"
-    os.environ["MKL_NUM_THREADS"] = "1"
 
     t0 = time.monotonic()
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")

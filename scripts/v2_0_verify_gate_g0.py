@@ -14,6 +14,8 @@ import argparse
 import hashlib
 import json
 import os
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ[_var] = "1"
 import socket
 import subprocess
 import sys
@@ -42,9 +44,6 @@ def _git_sha(repo_root: Path) -> str:
 
 
 def main() -> None:
-    os.environ.setdefault("OMP_NUM_THREADS", "1")
-    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-    os.environ.setdefault("MKL_NUM_THREADS", "1")
 
     parser = argparse.ArgumentParser(description="Verify Gate G0 frozen assets & tblite FD parity.")
     parser.add_argument(

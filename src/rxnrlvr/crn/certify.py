@@ -201,7 +201,12 @@ def certify_step_full_dft(
     )
     calls_optts = prfo.oracle_calls
 
-    if (not prfo.is_index1_saddle) or prfo.evecs_mw.shape[1] == 0:
+    if (not prfo.converged) or (not prfo.is_index1_saddle) or prfo.evecs_mw.shape[1] == 0:
+        irc_skip_label = (
+            "not_run_non_converged"
+            if (prfo.is_index1_saddle and not prfo.converged)
+            else "not_run_non_index1"
+        )
         return DFTFullCertification(
             step_id=step.step_id,
             passed_full_certification=False,
@@ -214,7 +219,7 @@ def certify_step_full_dft(
             ts_grad_max_meh=prfo.grad_max_eh_bohr * 1000.0,
             ts_energy_eh=prfo.energy_eh,
             ts_spin_contamination=prfo.spin_contamination,
-            irc_label="not_run_non_index1",
+            irc_label=irc_skip_label,
             irc_connects_discovered_r=False,
             irc_connects_discovered_p=False,
             endpoint_a_key="",
@@ -288,12 +293,15 @@ def certify_step_full_dft(
     bar_rev = float((prfo.energy_eh - e_p_fin) * HARTREE_TO_KCAL_MOL)
     d_rxn = float((e_p_fin - e_r_fin) * HARTREE_TO_KCAL_MOL)
     passed = bool(
-        prfo.is_index1_saddle
-        and prfo.grad_rms_eh_bohr <= 1.5e-3
+        prfo.converged
+        and prfo.is_index1_saddle
+        and prfo.grad_rms_eh_bohr <= 1.0e-3
+        and prfo.grad_max_eh_bohr <= 2.5e-3
         and irc_label == "one_R"
         and r_is_min
         and p_is_min
         and bar_fwd > 0.0
+        and bar_rev > 0.0
     )
     return DFTFullCertification(
         step_id=step.step_id,

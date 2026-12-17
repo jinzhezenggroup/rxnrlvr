@@ -198,3 +198,47 @@ def test_zero_overlap_split_and_kabsch() -> None:
     rot = np.array([[np.cos(ang), -np.sin(ang), 0.0], [np.sin(ang), np.cos(ang), 0.0], [0.0, 0.0, 1.0]])
     b = a @ rot.T + np.array([2.5, -1.0, 4.0])
     assert kabsch_rmsd(kabsch_align(b, a), a) < 1.0e-12
+
+
+def test_molecule_input_requires_explicit_electronic_state() -> None:
+    cls = MoleculeInput
+    z = np.array([1, 1], np.int32)
+    x = np.array([[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+    with pytest.raises(TypeError):
+        cls(z, x)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        cls(z, x, charge=0.0)  # type: ignore[call-arg]
+
+
+def test_saddle_verifier_fails_closed_on_endpoint_scf_failure() -> None:
+    from rxnrlvr.verifier.saddle import MatrixFreeSaddleVerifier
+
+    rec = make_synthetic_dataset(1, seed=5)[0]
+    assert rec.ts_coords_ang is not None and rec.p_coords_ang is not None
+
+    class _EndpointFailOracle(HarmonicSaddleMockOracle):
+        def __init__(self, fail_idx: int) -> None:
+            super().__init__(rec.r_coords_ang, rec.ts_coords_ang, rec.p_coords_ang)
+            self._fail_idx = fail_idx
+
+        def evaluate_batch(self, molecules, **kwargs):  # type: ignore[override]
+            res = super().evaluate_batch(molecules, **kwargs)
+            conv = res.converged.copy()
+            if self._fail_idx < len(conv):
+                conv[self._fail_idx] = False
+            from dataclasses import replace
+
+            return replace(res, converged=conv)
+
+    m_ts = MoleculeInput(rec.atomic_numbers, rec.ts_coords_ang, charge=0.0, uhf=0)
+    m_r = MoleculeInput(rec.atomic_numbers, rec.r_coords_ang, charge=0.0, uhf=0)
+    m_p = MoleculeInput(rec.atomic_numbers, rec.p_coords_ang, charge=0.0, uhf=0)
+
+    r_se = MatrixFreeSaddleVerifier(_EndpointFailOracle(1)).verify_single_ended(m_ts, m_r)
+    assert r_se.status == "scf_fail" and not r_se.converged and np.isnan(r_se.barrier_fwd_kcal)
+
+    r_de_r = MatrixFreeSaddleVerifier(_EndpointFailOracle(1)).verify_double_ended(m_ts, m_r, m_p)
+    assert r_de_r.status == "scf_fail" and np.isnan(r_de_r.barrier_fwd_kcal)
+
+    r_de_p = MatrixFreeSaddleVerifier(_EndpointFailOracle(2)).verify_double_ended(m_ts, m_r, m_p)
+    assert r_de_p.status == "scf_fail" and np.isnan(r_de_p.barrier_rev_kcal)

@@ -685,7 +685,34 @@ class MatrixFreeSaddleVerifier:
         g_max = float(np.max(np.abs(f_ts)))
         s2_contam = abs(float(sp_res.s2_expectation[0]) - mol_ts.exact_s2)
         if need_r:
-            e_r_eh = float(sp_res.energies_eh[1]) if bool(sp_res.converged[1]) else e_ts
+            if not bool(sp_res.converged[1]):
+                return VerificationResult(
+                    status="scf_fail",
+                    converged=False,
+                    energy_eh=e_ts,
+                    barrier_fwd_kcal=float("nan"),
+                    barrier_rev_kcal=float("nan"),
+                    grad_rms_eh_bohr=g_rms,
+                    grad_max_eh_bohr=g_max,
+                    min_dist_ang=min_d,
+                    nu1_cm1=0.0,
+                    nu2_cm1=0.0,
+                    n_imag=0,
+                    is_index1_saddle=False,
+                    v1_cart_unit=None,
+                    irc_label="not_run",
+                    irc_connected=False,
+                    irc_score=0.0,
+                    channel_key=None,
+                    channel_display=None,
+                    x_p_irc_ang=None,
+                    b_p_irc=None,
+                    spin_contamination=s2_contam,
+                    reward=-0.8,
+                    reward_components={"scf_fail": -0.8},
+                    n_oracle_evals=n_evals,
+                )
+            e_r_eh = float(sp_res.energies_eh[1])
         assert e_r_eh is not None
         bar_fwd = (e_ts - e_r_eh) * HARTREE_TO_KCAL_MOL
 
@@ -894,10 +921,32 @@ class MatrixFreeSaddleVerifier:
         s2_contam = abs(float(sp_res.s2_expectation[0]) - mol_ts.exact_s2)
         ptr = 1
         if need_r:
-            e_r_eh = float(sp_res.energies_eh[ptr]) if bool(sp_res.converged[ptr]) else e_ts
+            if not bool(sp_res.converged[ptr]):
+                return VerificationResult(
+                    status="scf_fail", converged=False, energy_eh=e_ts,
+                    barrier_fwd_kcal=float("nan"), barrier_rev_kcal=float("nan"),
+                    grad_rms_eh_bohr=g_rms, grad_max_eh_bohr=g_max,
+                    min_dist_ang=min_d, nu1_cm1=0.0, nu2_cm1=0.0, n_imag=0,
+                    is_index1_saddle=False, v1_cart_unit=None, irc_label="not_run",
+                    irc_connected=False, irc_score=0.0, channel_key=None, channel_display=None,
+                    x_p_irc_ang=None, b_p_irc=None, spin_contamination=s2_contam, reward=-0.8,
+                    reward_components={"scf_fail": -0.8}, n_oracle_evals=n_evals,
+                )
+            e_r_eh = float(sp_res.energies_eh[ptr])
             ptr += 1
         if need_p:
-            e_p_eh = float(sp_res.energies_eh[ptr]) if bool(sp_res.converged[ptr]) else e_ts
+            if not bool(sp_res.converged[ptr]):
+                return VerificationResult(
+                    status="scf_fail", converged=False, energy_eh=e_ts,
+                    barrier_fwd_kcal=float("nan"), barrier_rev_kcal=float("nan"),
+                    grad_rms_eh_bohr=g_rms, grad_max_eh_bohr=g_max,
+                    min_dist_ang=min_d, nu1_cm1=0.0, nu2_cm1=0.0, n_imag=0,
+                    is_index1_saddle=False, v1_cart_unit=None, irc_label="not_run",
+                    irc_connected=False, irc_score=0.0, channel_key=None, channel_display=None,
+                    x_p_irc_ang=None, b_p_irc=None, spin_contamination=s2_contam, reward=-0.8,
+                    reward_components={"scf_fail": -0.8}, n_oracle_evals=n_evals,
+                )
+            e_p_eh = float(sp_res.energies_eh[ptr])
         assert e_r_eh is not None and e_p_eh is not None
         bar_fwd = (e_ts - e_r_eh) * HARTREE_TO_KCAL_MOL
         bar_rev = (e_ts - e_p_eh) * HARTREE_TO_KCAL_MOL

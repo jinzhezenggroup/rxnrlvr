@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import os
+os.environ.setdefault("OMP_NUM_THREADS", "4")
 import socket
 import subprocess
 import sys
@@ -23,7 +24,7 @@ import numpy as np
 from rxnrlvr.geometry import HARTREE_TO_KCAL_MOL, min_interatomic_distance
 from rxnrlvr.oracles import MoleculeInput, PySCFDftOracle
 from rxnrlvr.rlvr.metrics import exact_mcnemar_pvalue, paired_wilcoxon_pvalue, wilson_ci
-from rxnrlvr.verifier.saddle import gentlest_ascent_search, matrix_free_lowest_modes
+from rxnrlvr.verifier.saddle import matrix_free_lowest_modes
 
 ARMS_ORDER: tuple[str, ...] = (
     "SFT",
@@ -774,7 +775,6 @@ def _merge_shards(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    os.environ.setdefault("OMP_NUM_THREADS", "4")
     ap = argparse.ArgumentParser(description="V2-3B non-circular black-box hybrid DFT audit.")
     ap.add_argument(
         "--candidates-json",

@@ -9,6 +9,8 @@ import hashlib
 import json
 import multiprocessing as mp
 import os
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ[_var] = "1"
 import socket
 import subprocess
 import sys
@@ -162,9 +164,6 @@ def _summarize_tts_quadrant(
 
 
 def main() -> None:
-    os.environ["OMP_NUM_THREADS"] = "1"
-    os.environ["OPENBLAS_NUM_THREADS"] = "1"
-    os.environ["MKL_NUM_THREADS"] = "1"
 
     ap = argparse.ArgumentParser(description="V2-3A 5-arm TTS, 4-quadrant blind eval, and SE-GAD baseline.")
     ap.add_argument("--sft-ckpt", type=Path, default=Path("/data/lhshen/rxnrlvr/runs/v2_1b/se3d_seed0.pt"))

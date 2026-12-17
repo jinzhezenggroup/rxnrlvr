@@ -68,8 +68,8 @@ class MoleculeInput:
 
     atomic_numbers: np.ndarray  # (N,) int32
     coords_ang: np.ndarray      # (N, 3) float64 in Ångström
-    charge: float = 0.0
-    uhf: int = 0                # multiplicity - 1
+    charge: float
+    uhf: int                    # multiplicity - 1
 
     def __post_init__(self) -> None:
         if int(self.uhf) < 0:

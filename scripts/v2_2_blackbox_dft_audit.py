@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+os.environ["OMP_NUM_THREADS"] = "4"
 import socket
 import subprocess
 import sys
@@ -33,7 +34,6 @@ def _git_sha(root: Path) -> str:
 
 
 def main() -> None:
-    os.environ["OMP_NUM_THREADS"] = "4"
     ap = argparse.ArgumentParser(description="Non-circular black-box GPU4PySCF hybrid DFT audit (V2-2).")
     ap.add_argument("--candidates-json", type=Path, required=True)
     ap.add_argument("--rlvr-results-json", type=Path, required=True)

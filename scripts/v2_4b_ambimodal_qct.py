@@ -18,6 +18,8 @@ import hashlib
 import json
 import multiprocessing as mp
 import os
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ[_var] = "1"
 import socket
 import subprocess
 import time
@@ -255,9 +257,6 @@ def _phase_discover_and_qct(args: argparse.Namespace) -> None:
     )
     from rxnrlvr.verifier.saddle import MatrixFreeSaddleVerifier, RewardConfig
 
-    os.environ["OMP_NUM_THREADS"] = "1"
-    os.environ["OPENBLAS_NUM_THREADS"] = "1"
-    os.environ["MKL_NUM_THREADS"] = "1"
 
     t0 = time.monotonic()
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
@@ -420,7 +419,7 @@ def _phase_discover_and_qct(args: argparse.Namespace) -> None:
                     "shortest_inter_cc_ang": [(int(i), int(j), round(d, 3)) for i, j, d in inter_cc[:4]],
                 }
             )
-            if prfo.is_index1_saddle and len(inter_cc) >= 2:
+            if prfo.converged and prfo.is_index1_saddle and len(inter_cc) >= 2:
                 # Prefer true ambimodal cycloaddition TS (1 primary bond ~1.8-2.4 A + >=2 secondary < 3.2 A)
                 if best_prfo is None or (prfo.energy_eh < best_prfo.energy_eh):
                     best_prfo = prfo
@@ -443,7 +442,7 @@ def _phase_discover_and_qct(args: argparse.Namespace) -> None:
                 oracle, MoleculeInput(z, x_jit, 0.0, 0), max_steps=30, grad_rms_tol=5.0e-4, grad_max_tol=1.5e-3
             )
             total_ef_calls += p_rep.oracle_calls
-            if p_rep.is_index1_saddle and abs(p_rep.nu1_cm1 - best_prfo.nu1_cm1) < 25.0:
+            if p_rep.converged and p_rep.is_index1_saddle and abs(p_rep.nu1_cm1 - best_prfo.nu1_cm1) < 25.0:
                 repro_ok += 1
 
         # Verify FD force accuracy of tblite directly on the refined ambimodal TS

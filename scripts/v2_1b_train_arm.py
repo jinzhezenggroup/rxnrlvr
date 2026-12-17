@@ -6,6 +6,8 @@ import argparse
 import hashlib
 import json
 import os
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ[_var] = "1"
 import time
 from pathlib import Path
 from typing import Any
@@ -144,9 +146,6 @@ def evaluate_t1x_catalog(
 
 
 def main() -> None:
-    os.environ["OMP_NUM_THREADS"] = "1"
-    os.environ["OPENBLAS_NUM_THREADS"] = "1"
-    os.environ["MKL_NUM_THREADS"] = "1"
 
     ap = argparse.ArgumentParser(description="Train and evaluate one V2-1B SFT arm.")
     ap.add_argument("--arm", choices=("se3d", "se2d", "double_ended"), required=True)

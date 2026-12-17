@@ -13,6 +13,8 @@ import argparse
 import hashlib
 import json
 import os
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ[_var] = "1"
 import socket
 import subprocess
 import sys
@@ -40,9 +42,6 @@ def _git_sha(root: Path) -> str:
 
 
 def main() -> None:
-    os.environ["OMP_NUM_THREADS"] = "1"
-    os.environ["OPENBLAS_NUM_THREADS"] = "1"
-    os.environ["MKL_NUM_THREADS"] = "1"
 
     ap = argparse.ArgumentParser(description="Train one V2-3A RLVR ablation arm.")
     ap.add_argument(
@@ -56,8 +55,16 @@ def main() -> None:
     ap.add_argument("--cyclo-pool", type=Path, default=Path("/data/lhshen/xtbflow-v2/frozen/cyclo70_rl_pool_single_ended.npz"))
     ap.add_argument("--cyclo-blind", type=Path, default=Path("/data/lhshen/xtbflow-v2/frozen/cyclo70_blind_test.npz"))
     ap.add_argument("--t1x-dir", type=Path, default=Path("/data/lhshen/rxnrlvr/frozen"))
-    ap.add_argument("--aimnet-model", type=Path, default=Path("/home/lhshen/xtbflow-runs/review-align-20261009/tools/aimnet2_wb97m_d3_0.pt"))
-    ap.add_argument("--aimnet-python", type=Path, default=Path("/home/lhshen/xtbflow-runs/review-align-20261009/envs/aimnet/bin/python"))
+    ap.add_argument(
+        "--aimnet-model",
+        type=Path,
+        default=Path(os.environ.get("RXNRLVR_AIMNET2_MODEL", str(Path.home() / "xtbflow-runs/review-align-20261009/tools/aimnet2_wb97m_d3_0.pt"))),
+    )
+    ap.add_argument(
+        "--aimnet-python",
+        type=Path,
+        default=Path(os.environ.get("RXNRLVR_AIMNET2_PYTHON", str(Path.home() / "xtbflow-runs/review-align-20261009/envs/aimnet/bin/python"))),
+    )
     ap.add_argument("--out-dir", type=Path, default=Path("/data/lhshen/rxnrlvr/runs/v2_3a"))
     ap.add_argument("--rl-iters", type=int, default=80)
     ap.add_argument("--rxns-per-iter", type=int, default=4)

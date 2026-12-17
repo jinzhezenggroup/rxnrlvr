@@ -15,6 +15,8 @@ import argparse
 import hashlib
 import json
 import os
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ[_var] = "1"
 import socket
 import subprocess
 import sys
@@ -245,9 +247,6 @@ def export_blind_candidates_for_dft_audit(
 
 
 def main() -> None:
-    os.environ["OMP_NUM_THREADS"] = "1"
-    os.environ["OPENBLAS_NUM_THREADS"] = "1"
-    os.environ["MKL_NUM_THREADS"] = "1"
 
     ap = argparse.ArgumentParser(description="Run V2-2 Gate G2 single-ended zero-label RLVR MVP.")
     ap.add_argument("--sft-ckpt", type=Path, required=True)

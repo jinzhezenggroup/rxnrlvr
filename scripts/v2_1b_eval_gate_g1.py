@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ[_var] = "1"
 import socket
 import subprocess
 import sys
@@ -164,9 +166,6 @@ def run_bh9_cold_start(
 
 
 def main() -> None:
-    os.environ["OMP_NUM_THREADS"] = "1"
-    os.environ["OPENBLAS_NUM_THREADS"] = "1"
-    os.environ["MKL_NUM_THREADS"] = "1"
 
     ap = argparse.ArgumentParser(description="Aggregate V2-1B Gate G1 evidence and BH9 cold-start baseline.")
     ap.add_argument("--run-dir", type=Path, default=Path("/data/lhshen/rxnrlvr/runs/v2_1b"))

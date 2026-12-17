@@ -11,6 +11,8 @@
 ## 2. 执行环境与存储约定（`n2` / `node2`）
 
 - 本地开发机仅用于设计、编写代码与轻量 CPU/mock 单测；所有真实公开数据计算、SFT/RLVR 训练、量子验证、黑箱杂化 DFT 审计与 QCT 轨迹均在 `n2`（4× NVIDIA RTX PRO 6000 Blackwell `gpu:pro6000:4`、192 CPU、~500 GiB RAM）执行。
+- **本地零依赖预检（推 `n2` 前必跑）**：`python3 scripts/check_rxnrlvr_static.py`（纯标准库，兼容 Python 3.10，检查语法、`OMP_NUM_THREADS` 置顶顺序、`xtbflow-qc` 无顶层 `torch` 导入、函数关键字参数、`MoleculeInput` 显式 `charge`/`uhf`、`verify_finite_difference` 键名 `n_calls`、以及 `is_index1_saddle` 与 `converged` 联合门控）。
+- **远端仓库**：`origin` 为私有仓库 `git@github.com:jinzhezenggroup/rxnrlvr.git`（https://github.com/jinzhezenggroup/rxnrlvr）；不要将 `rxnrlvr` 改动推回已过时的 `xtbflow` 仓库。
 - **存储路径**：所有数据集、缓存、模型检查点与运行日志必须存放在 `/data/lhshen/rxnrlvr/` 或复用只读 `/data/lhshen/xtbflow-v2/frozen/`（`/data` 可用 ~48 TiB，严禁往 `/` 根分区写入大文件）；仓库仅提交源码、测试、清单（URL / SHA-256 / 零重叠审计）与 JSON 证据报告。
 - **`tblite` 性能红线**：在 `n2`（192 核）运行 `tblite` 时**必须**固定 `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1`，通过多进程（`spawn` 进程池）做分子级并行；`tblite` 电子温度参数以 Hartree（`T_K * 3.1668115634556e-6`）传入。
 - **已核验后端状态（2026-12-14）**：

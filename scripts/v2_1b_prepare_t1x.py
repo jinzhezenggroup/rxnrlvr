@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ[_var] = "1"
 import time
 from pathlib import Path
 
@@ -17,12 +19,13 @@ from rxnrlvr.data import (
 
 
 def main() -> None:
-    os.environ["OMP_NUM_THREADS"] = "1"
-    os.environ["OPENBLAS_NUM_THREADS"] = "1"
-    os.environ["MKL_NUM_THREADS"] = "1"
 
     ap = argparse.ArgumentParser(description="Precompute T1x electronic features via tblite.")
-    ap.add_argument("--t1x-npz", type=Path, default=Path("/home/lhshen/data/t1x/t1x_m0_v1.npz"))
+    ap.add_argument(
+        "--t1x-npz",
+        type=Path,
+        default=Path(os.environ.get("RXNRLVR_T1X_NPZ", str(Path.home() / "data/t1x/t1x_m0_v1.npz"))),
+    )
     ap.add_argument("--out-dir", type=Path, default=Path("/data/lhshen/rxnrlvr/frozen"))
     ap.add_argument("--workers", type=int, default=32)
     args = ap.parse_args()
