@@ -177,6 +177,8 @@ def certify_step_full_dft(
     irc_steps: int = 26,
     verify_endpoint_hessians: bool = True,
     eps_bohr: float = 2.0e-3,
+    trust_bohr_init: float = 0.10,
+    recompute_hessian_every: int = 18,
 ) -> DFTFullCertification:
     """Execute full independent hybrid-DFT certification:
     (1) DFT P-RFO OptTS, (2) exact DFT Hessian (n_imag == 1),
@@ -195,8 +197,8 @@ def certify_step_full_dft(
         max_steps=max_prfo_steps,
         grad_rms_tol=1.0e-3,
         grad_max_tol=2.5e-3,
-        trust_bohr_init=0.10,
-        recompute_hessian_every=18,
+        trust_bohr_init=trust_bohr_init,
+        recompute_hessian_every=recompute_hessian_every,
         eps_bohr=eps_bohr,
     )
     calls_optts = prfo.oracle_calls

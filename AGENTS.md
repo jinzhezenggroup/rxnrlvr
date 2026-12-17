@@ -6,7 +6,7 @@
 
 - 本仓库为**全新独立代码库**（`/home/lhshen/rxnrlvr`），不依赖、不导入、不修改原 `/home/lhshen/xtbflow`、`saddlerl` 或 `prior_work_package` 中的任何历史代码；上述材料仅作只读科学参考。
 - 严禁沿用 `Nexus*` 命名、严禁引入历史兼容层或硬编码任何私有路径（如 `/home/jzzeng/...`、`/data/jzzeng/...`）。
-- 全部进度、预算上限与门禁以 GitHub Milestone `v2: Single-Ended Quantum RLVR`（Issues `#211`–`#218`）为准；**不设日历时间线，仅按硬算力配额与科学门禁（Gate G0–G4）推进**。
+- 全部进度、预算上限与门禁以本仓库 GitHub Milestone `v2: Single-Ended Quantum RLVR`（Issues `#1`–`#8`，迁移自 `askusk521-cyber/xtbflow#211`–`#218`）为准；**不设日历时间线，仅按硬算力配额与科学门禁（Gate G0–G4）推进**。
 
 ## 2. 执行环境与存储约定（`n2` / `node2`）
 
