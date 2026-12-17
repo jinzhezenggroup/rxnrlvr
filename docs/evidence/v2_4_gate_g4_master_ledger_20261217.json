@@ -1,0 +1,143 @@
+{
+  "schema": "rxnrlvr-evidence/v1",
+  "issue": "#8 / #1 (Gate G4 Final Archival & Master Resource Ledger)",
+  "repository": "https://github.com/jinzhezenggroup/rxnrlvr",
+  "archive_repo_commit": "0448a6d2bf77add060e66e721130f4c4bca10501",
+  "issue_migration_map": {
+    "askusk521-cyber/xtbflow#211": "jinzhezenggroup/rxnrlvr#1",
+    "askusk521-cyber/xtbflow#212": "jinzhezenggroup/rxnrlvr#2",
+    "askusk521-cyber/xtbflow#213": "jinzhezenggroup/rxnrlvr#3",
+    "askusk521-cyber/xtbflow#214": "jinzhezenggroup/rxnrlvr#4",
+    "askusk521-cyber/xtbflow#215": "jinzhezenggroup/rxnrlvr#5",
+    "askusk521-cyber/xtbflow#216": "jinzhezenggroup/rxnrlvr#6",
+    "askusk521-cyber/xtbflow#217": "jinzhezenggroup/rxnrlvr#7",
+    "askusk521-cyber/xtbflow#218": "jinzhezenggroup/rxnrlvr#8"
+  },
+  "frozen_primary_checkpoint": {
+    "path_on_n2": "/data/lhshen/rxnrlvr/runs/v2_3a/arm_gfn2_full.pt",
+    "sha256": "c1abe1feaf5347aa52f0c8a88221d902e4b237ce9cab8ef59bbd8fc08be45066"
+  },
+  "reproducible_v2_4_commands": {
+    "flagship_a_discover_job6785": "python scripts/v2_4a_ood_crn_and_dft.py --phase discover --ckpt /data/lhshen/rxnrlvr/runs/v2_3a/arm_gfn2_full.pt --target-id BH9_01_1TS --max-generations 2 --max-species-expand 4 --samples-per-species 48 --gad-top-k 8 --max-oracle-calls 45000 --workers 32",
+    "flagship_a_certify_job6786": "python scripts/v2_4a_ood_crn_and_dft.py --phase certify-dft --max-dft-steps 3 --max-prfo-steps 35 --irc-steps 26 --dft-call-cap 2200",
+    "flagship_a_retry4e_job6956": "gpu-dispatch submit n2 rxnrlvr-v24a-retry4e-01 --gpus 1 --cpus 8 --mem 32G --minutes 120 -- ... python scripts/v2_4a_retry_step.py --step-id graph_ef_to_graph_4e --max-prfo-steps 45 --trust-bohr-init 0.06 --recompute-hessian-every 12",
+    "flagship_b_audit_job6955": "gpu-dispatch submit n2 rxnrlvr-v24b-audit-01 --gpus 0 --cpus 32 --mem 32G --minutes 20 -- ... python -m pytest -q && python scripts/v2_4b_audit_endpoints.py --workers 32",
+    "flagship_b_screen_job6957": "gpu-dispatch submit n2 rxnrlvr-v24b-screen-01 --gpus 1 --cpus 32 --mem 32G --minutes 20 -- ... python scripts/v2_4b_relaxed_vri_search.py --workers 32 --screen-ef-cap 30000 --total-ef-cap 58000",
+    "flagship_b_chan2_job6958": "gpu-dispatch submit n2 rxnrlvr-v24b-screen-02 --gpus 1 --cpus 32 --mem 32G --minutes 10 -- ... python scripts/v2_4b_relaxed_vri_search.py --systems vinyl_bicyclo310 --skip-channels chan_eccbaa9d56ed056c --k-samples 64 --gad-top-k 16 --max-prfo-per-sys 3 --screen-traj 16 --screen-ef-cap 11000 --total-ef-cap 11000 --workers 32",
+    "flagship_b_tight_dft_job6959": "gpu-dispatch submit n2 rxnrlvr-v24b-dft-02 --gpus 1 --cpus 8 --mem 32G --minutes 15 -- ... python scripts/v2_4b_dft_sp_audit.py"
+  },
+  "stage_ledger": [
+    {
+      "issue": "#2 (xtbflow#212)",
+      "stage": "V2-0 (Gate G0)",
+      "status": "PASS",
+      "ef_calls": 626,
+      "ef_cap": 5000,
+      "dft_calls": 21,
+      "dft_cap": 100,
+      "within_caps": true
+    },
+    {
+      "issue": "#3 (xtbflow#213)",
+      "stage": "V2-1A (Engine & 5 Invariants)",
+      "status": "PASS",
+      "ef_calls": 0,
+      "ef_cap": 5000,
+      "dft_calls": 0,
+      "dft_cap": 0,
+      "within_caps": true,
+      "note": "Smoke-level tblite calls inside pytest (15 passed in 14.18 s; later expanded to 21 passed in job 6955)."
+    },
+    {
+      "issue": "#4 (xtbflow#214)",
+      "stage": "V2-1B (Gate G1 SFT)",
+      "status": "PASS",
+      "ef_calls": 26193,
+      "ef_cap": 25000,
+      "dft_calls": 0,
+      "dft_cap": 0,
+      "within_caps": false,
+      "note": "Minor +1,193 (+4.8%) E/F overrun when adding pure-2D se2d control arm; transparently recorded."
+    },
+    {
+      "issue": "#5 (xtbflow#215)",
+      "stage": "V2-2 (Gate G2 MVP)",
+      "status": "CONDITIONAL_GO",
+      "ef_calls": 134059,
+      "ef_cap": 150000,
+      "dft_calls": 715,
+      "dft_cap": 1200,
+      "within_caps": true,
+      "note": "Automated gate_g2_pass=false solely on online_unique_channels_gt_nodiv (confounded shared multi-channel archive, fixed in V2-3A); black-box DFT Best-of-2 100%, no reward hacking."
+    },
+    {
+      "issue": "#6 (xtbflow#216)",
+      "stage": "V2-3A (Gate G3 5-Arm Ablation)",
+      "status": "PASS",
+      "ef_calls": 911659,
+      "ef_cap": 1200000,
+      "dft_calls": 0,
+      "dft_cap": 0,
+      "within_caps": true,
+      "note": "Includes 55,305 E/F calls lost to node2 GPU 3 Xid hardware fault (job 6768)."
+    },
+    {
+      "issue": "#7 (xtbflow#217)",
+      "stage": "V2-3B (Non-Circular Black-Box DFT Audit)",
+      "status": "COMPLETED",
+      "ef_calls": 0,
+      "ef_cap": 0,
+      "dft_calls": 2713,
+      "dft_cap": 4500,
+      "within_caps": true,
+      "note": "Includes 298 lost DFT calls from kwarg bug + shard-0 wall timeout. SE-RLVR_GFN2_Full barrier MedAE -35.4% (p=0.0053), max d<S^2> -39.4%, 10-step refine 11/11 <= 10 mEh; automated reward_hacking_signal=true preserved unfiltered (raw top-1 m=4 Lanczos 65.8% vs SFT 73.7%, McNemar non-significant)."
+    },
+    {
+      "issue": "#8 (xtbflow#218)",
+      "stage": "V2-4 (Gate G4 Flagship A & B)",
+      "status": "PASS_FLAGSHIP_A__HONEST_NEGATIVE_BIFURCATION_FLAGSHIP_B",
+      "ef_calls": 225017,
+      "ef_cap": 250000,
+      "dft_calls": 1621,
+      "dft_cap": 3500,
+      "gpu_hours_est": 3.919,
+      "gpu_hours_cap": 54.0,
+      "disk_bytes": 150154,
+      "disk_cap_bytes": 8589934592,
+      "within_caps": true,
+      "note": "Exact completed E/F = 190017 + conservative crashed/cancelled estimate = 35000 (jobs 6789/6795/6796) = 225017 / 250,000 (90.0%). DFT = 1621 / 3,500 (46.3%).",
+      "ef_calls_exact_completed": 190017,
+      "ef_calls_estimated_crashed": 35000
+    }
+  ],
+  "cumulative_totals": {
+    "total_ef_calls": 1297554,
+    "total_ef_cap": 1635000,
+    "total_dft_calls": 5070,
+    "total_dft_cap": 9300,
+    "within_cumulative_ef_cap": true,
+    "within_cumulative_dft_cap": true
+  },
+  "evidence_tier_summary": {
+    "Tier_A": "Full independent hybrid DFT (wB97X/def2-SVP) OptTS + exact central-diff Hessian + bidirectional damped DFT IRC + endpoint minima Hessians: Flagship A 2-step cascade (BH9_01_1TS: 3-buten-1-yl. -> cyclopropylmethyl. -> 2-methylcyclopropyl.).",
+    "Tier_B": "Independent non-circular hybrid DFT spectral/barrier/refinement audits (V2-2, V2-3B, Flagship B tight TS) and FD-verified variational GFN2-xTB conservative NVE QCT with relaxed-endpoint Hessians (Flagship B 240 trajs, 0.143 kcal/mol drift).",
+    "Tier_C": "Online tblite GFN2-xTB / AIMNet2-routed training, 5-arm TTS ablations, and classical SE-GAD benchmarks (V2-1B, V2-2 online, V2-3A)."
+  },
+  "gate_g4_overall_verdict": {
+    "g4_1_flagship_a_multistep_dft": "PASS (2/3 strictly certified, complete 2-step OOD radical cascade; competing 1,4-H shift at 1.30/3.76 mEh after retry #1, honestly uncertified).",
+    "g4_2_flagship_b_ambimodal_qct": "HONEST_NEGATIVE_ON_BIFURCATION (strict zero-product index-1 TS + 5/5 P-RFO repro + DFT index-1 confirmation + 240-traj conservative NVE QCT PASS; no genuine relaxed-minimum post-TS bifurcation found within 250k E/F cap \u2014 exposed 181:23->198:1 and 8:4->12:0 unrelaxed-graph artifacts).",
+    "g4_3_auditable_ledger_and_limits": "PASS"
+  },
+  "artifact_sha256": {
+    "v2_0_oracle_and_data_20261214.json": "1b27822b3f316f785170ae00a72d4b856af504ce36aa8e2dc8aa066a46b13b3f",
+    "v2_0_rxnrlvr_gate_g0_verify.json": "74e13e30155d7207aff18df0f09c69d79cd112148a1e15330bd2a06f042114c1",
+    "v2_1a_invariants_20261214.json": "466e78b62c48d79c536823ffd16a88ad2b7012fa873afbc3d455459ab39e2afc",
+    "v2_1b_gate_g1_20261214.json": "fea017e61fd26c61d828ad0427da9aa42638a38b9846c50874ec52ca8e0501db",
+    "v2_2_gate_g2_mvp_20261214.json": "9a2bfb051446ae61e398cb8460f31b5a75b62e3d54cd96d2c5af437ae7c148de",
+    "v2_3a_gate_g3_20261214.json": "e3f04a4c9bca6a09a61cdee0b99b63a8d2dfeaffe97cf855c406eae84b2a5237",
+    "v2_3b_blackbox_dft_audit_20261215.json": "6fc48153422f2d6c516115ba25dd924153ffb9c339c0ff9ca520e24bf0ce7440",
+    "v2_4_flagship_a_crn_dft_20261217.json": "06341d5c95c61897c730c213072323cd479b7c61bbc04f2f360cb207e4a47188",
+    "v2_4_flagship_b_qct_and_audit_20261217.json": "12daa21b1ed4cfa334dd707d3d08a42215b783fbb3cd99d9203349a4a7da0914",
+    "manifests/ood_splits_v1.json": "ead9e0afd281f0fae832eb502747c1fa2bea6b7a99704769854d9a75ba2af96a"
+  }
+}

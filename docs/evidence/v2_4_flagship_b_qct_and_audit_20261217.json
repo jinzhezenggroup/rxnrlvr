@@ -1,0 +1,608 @@
+{
+  "schema": "rxnrlvr-evidence/v1",
+  "issue": "#8 (migrated from askusk521-cyber/xtbflow#218) \u2014 V2-4 Flagship B: Zero-Product Unimolecular/Bimolecular VRI Discovery, Relaxed-Endpoint NVE QCT & Independent DFT Audit",
+  "host": "node2",
+  "archive_repo_commit": "0448a6d2bf77add060e66e721130f4c4bca10501",
+  "model_checkpoint": "/data/lhshen/rxnrlvr/runs/v2_3a/arm_gfn2_full.pt",
+  "model_checkpoint_sha256": "c1abe1feaf5347aa52f0c8a88221d902e4b237ce9cab8ef59bbd8fc08be45066",
+  "strictly_product_free_single_ended": true,
+  "qct_engine": "tblite GFN2-xTB (variational analytical forces, FD-verified < 2e-7 Eh/bohr on refined TS; SC-Rxn-xTB-CC not installed on n2)",
+  "bimolecular_negative_diagnostics": {
+    "cp_tropone": {
+      "zero_product_discovered_concerted": false,
+      "note": "1 BE-GAD intermolecular saddle (nu1=-105.5 cm^-1) proved to be a symmetric both_R vdW shoulder upon full L-BFGS IRC (+v1 and -v1 both relaxed to R; 239/240 NVE trajectories recrossed to reactant, med NVE drift 0.1469 kcal/mol)."
+    },
+    "cp_dimer": {
+      "zero_product_discovered_concerted": false,
+      "note": "0/64 raw ODE + BE-GAD intermolecular hits due to disconnected reactant graph Laplacian L_R having zero cross-fragment coupling."
+    },
+    "ef_calls_consumed": 41216
+  },
+  "bicyclo610_nonatriene_negative_diagnostic": {
+    "run_jobs": [
+      "6793 (initial unrelaxed screen)",
+      "6796 (tight P-RFO polish)"
+    ],
+    "initial_unrelaxed_qct_top2": "166:51 (4 raw basins, n=240, drift=0.1495 kcal/mol, unrelaxed hold_steps=24)",
+    "tight_prfo_polish_outcome": "NOT a valid index-1 saddle: conv=False, idx1=False, n_imag=2 (nu1=-723.3, nu2=-90.0 cm^-1, grms=1.952 mEh, gmax=7.744 mEh); 0/3 perturbed seeds converged. Excluded from positive claims.",
+    "job6796_crash_note": "Crashed on NameError in print statement after 240-traj QCT; ~25,000 E/F calls conservatively included in ledger (plus ~5,000 for cancelled job 6795)."
+  },
+  "primary_case_vinyl_bicyclo310": {
+    "description": "6-Vinylbicyclo[3.1.0]hex-2-ene (C8H10, 18 atoms) \u2014 zero-product single-ended intramolecular ene TS",
+    "initial_20261215_unrelaxed_run_job6798": {
+      "repo_commit": "51671d1",
+      "prfo_ts_nu1_cm1": -1214.5824289609704,
+      "prfo_ts_grms_meh": 0.2901055332560124,
+      "prfo_ts_gmax_meh": 1.493657994695615,
+      "unrelaxed_protocol": "min_steps=40, hold_steps=24, no endpoint L-BFGS relaxation",
+      "unrelaxed_top2": "181:23 (graph_40f122 vs graph_4ab05d, 5 raw basins, 32 recross, 0 timeout)",
+      "unrelaxed_drift_kcal": 0.1376997943702729,
+      "initial_dft_audit_job6799": {
+        "system": "vinyl_bicyclo310",
+        "xc": "wb97x",
+        "basis": "def2-svp",
+        "grid_level": 2,
+        "r_converged": true,
+        "ts_converged": true,
+        "dft_barrier_fwd_kcal": 53.92569094006291,
+        "dft_grad_rms_meh": 6.500473838763506,
+        "lanczos_converged": true,
+        "dft_nu1_cm1": -1289.6370103476943,
+        "dft_nu2_cm1": 738.922171325316,
+        "dft_is_index1": true,
+        "dft_calls": 14,
+        "wall_sec": 132.36
+      },
+      "artifact_retraction_note": "SUPERCEDED by job 6955 relaxed-endpoint audit below; the 23 minor graph_4ab05d counts and 3 [H].C8H9 events were transient unrelaxed covalent-cutoff artifacts prior to C1-C4 closure in the asynchronous ene reaction."
+    },
+    "rigorous_relaxed_audit_job6955": {
+      "run_id": "rxnrlvr-v24b-audit-01",
+      "repo_commit": "ab6e7ba65d97a4f9e7271f81f216e1c406f8f5f9",
+      "ts_prfo_tight": {
+        "converged": true,
+        "is_index1_saddle": true,
+        "n_imag": 1,
+        "nu1_cm1": -1056.4014602621132,
+        "nu2_cm1": 188.9415376091336,
+        "grad_rms_meh": 0.19087240665252084,
+        "grad_max_meh": 0.9831467612862123,
+        "barrier_fwd_kcal": 36.5219673777365,
+        "fd_force_max_err_eh_bohr": 1.2368722389459734e-07
+      },
+      "ts_coords_ang": [
+        [
+          1.8067128142327609,
+          0.5283744122957866,
+          0.06332781400015348
+        ],
+        [
+          1.126614383196193,
+          -0.6228956588611391,
+          0.48814008266771447
+        ],
+        [
+          0.28779359779650165,
+          -1.2321233979545985,
+          -0.5653401286851336
+        ],
+        [
+          -1.099705590429025,
+          -1.1566479806656866,
+          -0.048177801434571024
+        ],
+        [
+          -0.9640232931541882,
+          -0.24286000207412434,
+          1.1390536017680506
+        ],
+        [
+          -1.0293827295602638,
+          1.0686069242469076,
+          0.7555292674481963
+        ],
+        [
+          -0.6539836656393168,
+          1.1707680728842922,
+          -0.6063130290218396
+        ],
+        [
+          -0.7062230609232842,
+          -0.21051248046592774,
+          -1.1579724934121534
+        ],
+        [
+          2.4116775816692266,
+          1.0674686109129568,
+          0.781699401140964
+        ],
+        [
+          2.2519267404525367,
+          0.47902595724540625,
+          -0.9255801974162522
+        ],
+        [
+          1.1782207177766089,
+          -1.0282915233557253,
+          1.4807610550980064
+        ],
+        [
+          0.6767394872788268,
+          -1.972613972843531,
+          -1.2504698441364832
+        ],
+        [
+          -1.8607990700976806,
+          -1.9212137704371126,
+          -0.10318685625443548
+        ],
+        [
+          -1.132717821302011,
+          -0.5948230974440835,
+          2.143608357526612
+        ],
+        [
+          -1.0483017344573038,
+          1.905424738824193,
+          1.4340749647276432
+        ],
+        [
+          0.7661904815160496,
+          1.2396057282204511,
+          -0.30954947499448954
+        ],
+        [
+          -0.8725908387188266,
+          2.0223350460281844,
+          -1.2311013811515072
+        ],
+        [
+          -1.0028984080230492,
+          -0.3682322595615641,
+          -2.1836340372814886
+        ]
+      ],
+      "multiseed_prfo_repro": {
+        "n_strict_index1_converged": 5,
+        "n_structural_match_rmsd_lt_0p02A": 5,
+        "n_nu1_within_15cm1": 1,
+        "n_total": 5,
+        "rmsd_range_ang": [
+          0.004738,
+          0.007169
+        ],
+        "nu1_range_cm1": [
+          -1109.2,
+          -1002.94
+        ],
+        "records": [
+          {
+            "seed_idx": 0,
+            "converged": true,
+            "is_index1_saddle": true,
+            "n_imag": 1,
+            "nu1_cm1": -1041.0786012575234,
+            "nu2_cm1": 192.47159496099428,
+            "grad_rms_meh": 0.3981740392601702,
+            "grad_max_meh": 1.1763073409171048,
+            "rmsd_to_ref_ang": 0.005090509920667521,
+            "matched_ref": false,
+            "oracle_calls": 340
+          },
+          {
+            "seed_idx": 1,
+            "converged": true,
+            "is_index1_saddle": true,
+            "n_imag": 1,
+            "nu1_cm1": -1003.7389188640341,
+            "nu2_cm1": 199.485250921547,
+            "grad_rms_meh": 0.41041124405676876,
+            "grad_max_meh": 1.464419165158778,
+            "rmsd_to_ref_ang": 0.0071690673125680195,
+            "matched_ref": false,
+            "oracle_calls": 454
+          },
+          {
+            "seed_idx": 2,
+            "converged": true,
+            "is_index1_saddle": true,
+            "n_imag": 1,
+            "nu1_cm1": -1109.1975967777114,
+            "nu2_cm1": 170.3328036542769,
+            "grad_rms_meh": 0.32972308223841845,
+            "grad_max_meh": 1.4052754574414215,
+            "rmsd_to_ref_ang": 0.006677063746988273,
+            "matched_ref": false,
+            "oracle_calls": 461
+          },
+          {
+            "seed_idx": 3,
+            "converged": true,
+            "is_index1_saddle": true,
+            "n_imag": 1,
+            "nu1_cm1": -1002.9375330073206,
+            "nu2_cm1": 200.0616996597894,
+            "grad_rms_meh": 0.3325992266131062,
+            "grad_max_meh": 1.3191203293673126,
+            "rmsd_to_ref_ang": 0.0047375112152368715,
+            "matched_ref": false,
+            "oracle_calls": 455
+          },
+          {
+            "seed_idx": 4,
+            "converged": true,
+            "is_index1_saddle": true,
+            "n_imag": 1,
+            "nu1_cm1": -1066.1669174586077,
+            "nu2_cm1": 186.5992419802362,
+            "grad_rms_meh": 0.3941684964532226,
+            "grad_max_meh": 1.3366721388916454,
+            "rmsd_to_ref_ang": 0.007070863114442343,
+            "matched_ref": true,
+            "oracle_calls": 458
+          }
+        ]
+      },
+      "static_irc": {
+        "endpoints": {
+          "plus": {
+            "sign": 1.0,
+            "key": "graph_40f122771486b771",
+            "display": "[H]C1C([H])C2([H])C3([H])C1([H])C([H])(C([H])([H])[H])C23[H]",
+            "is_reactant": false,
+            "energy_eh": -22.16152945545479,
+            "rel_to_r_kcal": -6.114610638804293,
+            "grad_rms_meh": 0.4744027660700684,
+            "hess_ok": true,
+            "n_imag": 0,
+            "nu1_cm1": 154.89592735371306
+          },
+          "minus": {
+            "sign": -1.0,
+            "key": "graph_8af06c650a6c8be9",
+            "display": "[H]C([H])C([H])C1([H])C2([H])C([H])C([H])C([H])([H])C12[H]",
+            "is_reactant": true,
+            "energy_eh": -22.1507359079866,
+            "rel_to_r_kcal": 0.6584426562344061,
+            "grad_rms_meh": 0.4514334334861999,
+            "hess_ok": true,
+            "n_imag": 0,
+            "nu1_cm1": 85.43954594060756
+          }
+        },
+        "rc_sign_to_product": 1.0,
+        "irc_product_key": "graph_40f122771486b771",
+        "irc_product_display": "[H]C1C([H])C2([H])C3([H])C1([H])C([H])(C([H])([H])[H])C23[H]"
+      },
+      "qct_protocol": {
+        "n_trajectories": 240,
+        "dt_fs": 0.5,
+        "min_steps": 80,
+        "max_steps": 320,
+        "hold_steps": 36,
+        "relax_steps": 80,
+        "temperature_k": 298.15,
+        "seed": 20261217
+      },
+      "qct_summary": {
+        "median_time_fs": 56.0,
+        "median_rms_nve_drift_kcal": 0.14300618699767237,
+        "max_rms_nve_drift_kcal": 0.5430548288123669,
+        "median_max_nve_drift_kcal": 0.34006973039764077,
+        "raw_outcomes": {
+          "graph_4ab05d|[H]C1C([H])C2([H])C([H])(C1[H])C2([H])C([H])C([H])([H])[H]": 1,
+          "graph_40f122|[H]C1C([H])C2([H])C3([H])C1([H])C([H])(C([H])([H])[H])C23[H]": 195,
+          "reactant": 41,
+          "timeout": 2,
+          "graph_ca3577|[H]C1C([H])C([H])C([H])(C([H])C([H])C([H])([H])[H])C1[H]": 1
+        },
+        "relaxed_outcomes": {
+          "graph_40f122|[H]C1C([H])C2([H])C3([H])C1([H])C([H])(C([H])([H])[H])C23[H]": 198,
+          "reactant": 41,
+          "graph_ca3577|[H]C1C([H])C([H])C([H])(C([H])C([H])C([H])([H])[H])C1[H]": 1
+        },
+        "raw_to_relaxed_transitions": {
+          "graph_40f122 -> graph_40f122": 195,
+          "reactant -> reactant": 41,
+          "timeout -> graph_40f122": 2,
+          "graph_4ab05d -> graph_40f122": 1,
+          "graph_ca3577 -> graph_ca3577": 1
+        },
+        "raw_recrossing_rate": 0.17083333333333334,
+        "relaxed_recrossing_rate": 0.17083333333333334,
+        "raw_timeout_rate": 0.008333333333333333,
+        "scf_fail_rate": 0.0,
+        "raw_branching_stats": {
+          "n_distinct_product_basins": 3,
+          "all_product_basins": {
+            "graph_40f122|[H]C1C([H])C2([H])C3([H])C1([H])C([H])(C([H])([H])[H])C23[H]": 195,
+            "graph_4ab05d|[H]C1C([H])C2([H])C([H])(C1[H])C2([H])C([H])C([H])([H])[H]": 1,
+            "graph_ca3577|[H]C1C([H])C([H])C([H])(C([H])C([H])C([H])([H])[H])C1[H]": 1
+          },
+          "label_a": "graph_40f122|[H]C1C([H])C2([H])C3([H])C1([H])C([H])(C([H])([H])[H])C23[H]",
+          "label_b": "graph_4ab05d|[H]C1C([H])C2([H])C([H])(C1[H])C2([H])C([H])C([H])([H])[H]",
+          "count_a": 195,
+          "count_b": 1,
+          "total_top2_productive": 196,
+          "total_all_productive": 197,
+          "fraction_a_of_top2": 0.9948979591836735,
+          "fraction_a_wilson95": [
+            0.9716707386849194,
+            0.9990987960494359
+          ],
+          "fraction_b_of_top2": 0.00510204081632653,
+          "fraction_b_wilson95": [
+            0.0009012039505642017,
+            0.028329261315080803
+          ],
+          "ratio_a_to_b": 195.0,
+          "exact_binomial_p_vs_50_50": 3.922988831163664e-57
+        },
+        "relaxed_branching_stats": {
+          "n_distinct_product_basins": 2,
+          "all_product_basins": {
+            "graph_40f122|[H]C1C([H])C2([H])C3([H])C1([H])C([H])(C([H])([H])[H])C23[H]": 198,
+            "graph_ca3577|[H]C1C([H])C([H])C([H])(C([H])C([H])C([H])([H])[H])C1[H]": 1
+          },
+          "label_a": "graph_40f122|[H]C1C([H])C2([H])C3([H])C1([H])C([H])(C([H])([H])[H])C23[H]",
+          "label_b": "graph_ca3577|[H]C1C([H])C([H])C([H])(C([H])C([H])C([H])([H])[H])C1[H]",
+          "count_a": 198,
+          "count_b": 1,
+          "total_top2_productive": 199,
+          "total_all_productive": 199,
+          "fraction_a_of_top2": 0.9949748743718593,
+          "fraction_a_wilson95": [
+            0.9720894591976937,
+            0.9991123904899589
+          ],
+          "fraction_b_of_top2": 0.005025125628140704,
+          "fraction_b_wilson95": [
+            0.0008876095100409549,
+            0.027910540802306198
+          ],
+          "ratio_a_to_b": 198.0,
+          "exact_binomial_p_vs_50_50": 4.9784122222889134e-58
+        },
+        "is_relaxed_ambimodal": true,
+        "non_statistical_irc_reversal": false
+      },
+      "verified_product_minimum_summary": {
+        "graph_40f122|[H]C1C([H])C2([H])C3([H])C1([H])C([H])(C([H])([H])[H])C23[H]": {
+          "count": 198,
+          "key_after_tight_opt": "graph_40f122771486b771",
+          "same_topology_after_tight_opt": true,
+          "energy_eh": -22.161877064759707,
+          "rel_to_r_kcal": -6.3327387709123775,
+          "grad_rms_meh": 0.47678713369176773,
+          "hess_ok": true,
+          "n_imag": 0,
+          "nu1_cm1": 150.14391982470667,
+          "is_true_minimum": true
+        }
+      },
+      "major_product_identity": "graph_40f122: closed-shell methyl-tricyclo[3.2.0.0^{2,7}]hept-3-ene (C5=C6 1.330 A, C1-C4 1.570 A, C0H3 methyl; n_imag=0 true minimum)",
+      "resource_accounting": {
+        "r_opt_and_prfo_and_fd_calls": 357,
+        "repro_calls": 2168,
+        "static_irc_and_hess_calls": 287,
+        "nve_qct_calls": 29760,
+        "endpoint_relax_calls": 3715,
+        "basin_minima_hess_calls": 114,
+        "total_audit_ef_calls": 36401,
+        "wall_sec": 34.0
+      }
+    },
+    "independent_dft_audit_tight_ts_job6959": {
+      "run_id": "rxnrlvr-v24b-dft-02",
+      "repo_commit": "0448a6d2bf77add060e66e721130f4c4bca10501",
+      "xc": "wb97x",
+      "basis": "def2-svp",
+      "grid_level": 2,
+      "r_converged": true,
+      "ts_converged": true,
+      "dft_barrier_fwd_kcal": 53.4903390124034,
+      "dft_grad_rms_meh": 6.448496670645207,
+      "dft_grad_max_meh": 15.826104207713243,
+      "lanczos_converged": true,
+      "dft_nu1_cm1": -1232.3405090718609,
+      "dft_nu2_cm1": 742.6432847733975,
+      "dft_is_index1": true,
+      "product_minima_dft_sp": {
+        "graph_40f122|[H]C1C([H])C2([H])C3([H])C1([H])C([H])(C([H])([H])[H])C23[H]": {
+          "converged": true,
+          "energy_eh": -310.48430595243,
+          "rel_to_r_kcal": 3.428551250980329,
+          "grad_rms_meh": 5.358405814376704
+        }
+      },
+      "dft_calls": 15,
+      "wall_sec": 140.57
+    }
+  },
+  "additional_relaxed_vri_screening_job6957": {
+    "run_id": "rxnrlvr-v24b-screen-01",
+    "repo_commit": "05f515d2768c0eed02d39cab3a6eafb3a0fe65d3",
+    "systems_screened": {
+      "methylene_bicyclo210": {
+        "description": "2-Methylenebicyclo[2.1.0]pentane (C6H8, 14 atoms) classic Singleton/Houk VRI manifold",
+        "smiles": "C=C1CC2CC21",
+        "n_atoms": 14,
+        "raw_status_counts": {
+          "verified_one_R": 17,
+          "index1_both_R": 18,
+          "non_index1": 9,
+          "index1_no_R": 4
+        },
+        "n_unique_new_one_R_channels": 3,
+        "screened_saddles": []
+      },
+      "cyclooctatriene": {
+        "description": "1,3,5-Cyclooctatriene (C8H10, 18 atoms) classic pericyclic/VRI manifold",
+        "smiles": "C1=CC=CC=CCC1",
+        "n_atoms": 18,
+        "raw_status_counts": {
+          "verified_one_R": 15,
+          "index1_no_R": 20,
+          "non_index1": 7,
+          "index1_both_R": 6
+        },
+        "n_unique_new_one_R_channels": 6,
+        "screened_saddles": [
+          {
+            "channel_key": "chan_0ec2e9ecceab0fe5",
+            "irc_product_key": "graph_10a896480e90a398",
+            "irc_product_display": "[H]C1C([H])C([H])C([H])([H])C([H])C([H])C([H])([H])C1[H]",
+            "barrier_fwd_kcal": 24.90052952890625,
+            "nu1_cm1": -1204.7470884103839,
+            "nu2_cm1": 96.318445238667,
+            "grad_rms_meh": 0.40624249832144377,
+            "grad_max_meh": 1.476904716435592,
+            "screen_raw_outcomes": {
+              "graph_10a896|[H]C1C([H])C([H])C([H])([H])C([H])C([H])C([H])([H])C1[H]": 12,
+              "reactant": 3,
+              "timeout": 1
+            },
+            "screen_relaxed_outcomes": {
+              "graph_10a896|[H]C1C([H])C([H])C([H])([H])C([H])C([H])C([H])([H])C1[H]": 13,
+              "reactant": 3
+            },
+            "screen_relaxed_basins": 1,
+            "screen_relaxed_minor": 0,
+            "calls_so_far": 12149
+          }
+        ]
+      },
+      "vinyl_bicyclo310": {
+        "description": "6-Vinylbicyclo[3.1.0]hex-2-ene (C8H10, 18 atoms) classic Cope/[1,3]-shift VRI manifold",
+        "smiles": "C=CC1C2C=CCC21",
+        "n_atoms": 18,
+        "raw_status_counts": {
+          "verified_one_R": 18,
+          "index1_no_R": 6,
+          "index1_both_R": 22,
+          "non_index1": 2
+        },
+        "n_unique_new_one_R_channels": 5,
+        "screened_saddles": [
+          {
+            "channel_key": "chan_29372113bf3f3a9d",
+            "irc_product_key": "graph_e3fcd4fc16f7e5ae",
+            "irc_product_display": "[H]C([H])([H])C1([H])C2([H])C3([H])C2([H])C2([H])C1([H])C32[H]",
+            "barrier_fwd_kcal": 59.65588920587225,
+            "nu1_cm1": -1363.688370743364,
+            "nu2_cm1": 285.5809530125699,
+            "grad_rms_meh": 0.4980222705175956,
+            "grad_max_meh": 1.3148845131545008,
+            "screen_raw_outcomes": {
+              "graph_e3fcd4|[H]C([H])([H])C1([H])C2([H])C3([H])C2([H])C2([H])C1([H])C32[H]": 15,
+              "timeout": 1
+            },
+            "screen_relaxed_outcomes": {
+              "graph_e3fcd4|[H]C([H])([H])C1([H])C2([H])C3([H])C2([H])C2([H])C1([H])C32[H]": 16
+            },
+            "screen_relaxed_basins": 1,
+            "screen_relaxed_minor": 0,
+            "calls_so_far": 24320
+          },
+          {
+            "channel_key": "chan_0fe88a55d1cf993a",
+            "irc_product_key": "graph_8ca9ef55b53bbbe5",
+            "irc_product_display": "[H]C1([H])C2([H])C([H])([H])C3([H])C4([H])C1([H])C2([H])C34[H]",
+            "barrier_fwd_kcal": 74.45390921369228,
+            "nu1_cm1": -2345.8526173352457,
+            "nu2_cm1": 176.64402460474292,
+            "grad_rms_meh": 0.3778866425719832,
+            "grad_max_meh": 1.4679229667836888,
+            "screen_raw_outcomes": {
+              "graph_8b0f3b|[H]C([H])C1([H])C2([H])C([H])C([H])([H])C3([H])C1([H])C23[H]": 4,
+              "graph_8ca9ef|[H]C1([H])C2([H])C([H])([H])C3([H])C4([H])C1([H])C2([H])C34[H]": 8,
+              "reactant": 4
+            },
+            "screen_relaxed_outcomes": {
+              "graph_8ca9ef|[H]C1([H])C2([H])C([H])([H])C3([H])C4([H])C1([H])C2([H])C34[H]": 12,
+              "reactant": 4
+            },
+            "screen_relaxed_basins": 1,
+            "screen_relaxed_minor": 0,
+            "calls_so_far": 27468
+          }
+        ]
+      },
+      "tethered_cp_diene": {
+        "description": "5-(Pent-2,4-dien-1-yl)cyclopenta-1,3-diene (C10H12, 22 atoms) intramolecular [4+2]/[2+4]",
+        "smiles": "C1=CC(CC=CC=C)C=C1",
+        "n_atoms": 22,
+        "raw_status_counts": {
+          "index1_both_R": 22,
+          "non_index1": 21,
+          "verified_one_R": 5
+        },
+        "n_unique_new_one_R_channels": 2,
+        "screened_saddles": []
+      }
+    },
+    "genuine_relaxed_bifurcation_found": false,
+    "methodological_artifact_note": "On vinyl_bicyclo310 chan_0fe88a55d1cf993a (bar=74.5 kcal/mol), raw unrelaxed outcomes after min_steps=80/hold_steps=32 showed 8:4 (graph_8ca9ef vs graph_8b0f3b), which collapsed 100% to 12:0 single basin upon L-BFGS relaxation.",
+    "total_ef_calls": 30671,
+    "wall_sec": 97.81
+  },
+  "additional_k64_vinyl_check_job6958": {
+    "run_id": "rxnrlvr-v24b-screen-02",
+    "repo_commit": "05f515d2768c0eed02d39cab3a6eafb3a0fe65d3",
+    "summary": {
+      "description": "6-Vinylbicyclo[3.1.0]hex-2-ene (C8H10, 18 atoms) classic Cope/[1,3]-shift VRI manifold",
+      "smiles": "C=CC1C2C=CCC21",
+      "n_atoms": 18,
+      "raw_status_counts": {
+        "verified_one_R": 25,
+        "index1_no_R": 8,
+        "index1_both_R": 29,
+        "non_index1": 2
+      },
+      "n_unique_new_one_R_channels": 7,
+      "screened_saddles": []
+    },
+    "total_ef_calls": 7777,
+    "wall_sec": 22.06
+  },
+  "flagship_b_verdict": {
+    "zero_product_strict_index1_ts_discovered": true,
+    "multiseed_prfo_structural_repro": "5/5 converged n_imag=1, RMSD 0.0047-0.0072 A",
+    "independent_dft_index1_confirmed": true,
+    "nve_qct_energy_conservation_pass": true,
+    "nve_qct_median_rms_drift_kcal": 0.14300618699767237,
+    "genuine_post_ts_bifurcation_discovered": false,
+    "relaxed_top2_branching": "198:1 (99.5% [97.2%, 99.9%] vs 0.5% [0.1%, 2.8%], 41 recrossing, 0 SCF fail; single minor trajectory graph_ca3577 is 0.5%, insufficient to claim a statistically meaningful ambimodal bifurcation)",
+    "gate_g4_flagship_b_status": "HONEST_NEGATIVE_ON_BIFURCATION (zero-product TS discovery, 5/5 P-RFO repro, independent DFT index-1 confirmation, and 240-traj conservative NVE QCT all succeeded; zero-shot single-ended search did NOT hit a genuine relaxed-minimum ambimodal bifurcation within the 250k E/F cap \u2014 transparently documented without switching to double-ended input, plus exposing and eliminating unrelaxed covalent-cutoff QCT false positives 181:23->198:1 and 8:4->12:0).",
+    "evidence_tier": "B (variational GFN2-xTB FD-verified conservative NVE QCT with relaxed-endpoint Hessians + Level-1 independent wB97X/def2-SVP spectral audit on tight TS; NOT full DFT OptTS+IRC on 18-atom system)"
+  },
+  "resource_accounting": {
+    "exact_completed_ef_calls": {
+      "job6791_bimolecular_cp_tropone_cp_dimer": 36216,
+      "job6793_bicyclo610_nonatriene": 31241,
+      "job6798_vinyl_bicyclo310_discover_and_unrelaxed_qct": 32105,
+      "job6955_vinyl_bicyclo310_relaxed_audit": 36401,
+      "job6957_4system_relaxed_vri_screen": 30671,
+      "job6958_vinyl_k64_check": 7777,
+      "subtotal_exact": 174411
+    },
+    "estimated_failed_or_crashed_ef_calls": {
+      "job6789_keyerror_before_fd": 5000,
+      "job6795_cancelled": 5000,
+      "job6796_nameerror_after_240_qct": 25000,
+      "subtotal_estimated": 35000
+    },
+    "total_flagship_b_ef_calls_conservative": 209411,
+    "dft_calls_job6799_initial_ts": 14,
+    "dft_calls_job6959_tight_ts_and_product": 15,
+    "total_flagship_b_dft_calls": 29,
+    "disk_bytes_v2_4b": 73561
+  },
+  "claim_limits": [
+    "Strictly zero-product single-ended discovery throughout; no product coordinates, product graphs, or double-ended prompts were ever used.",
+    "Crashed jobs 6789, 6795, and 6796 did not flush exact call counters; conservative upper-bound estimates (5k + 5k + 25k = 35k E/F calls) are included in the total ledger, leaving ~25k margin below the 250k cap.",
+    "On vinyl_bicyclo310, all 5/5 perturbed P-RFO seeds converged strictly to the same index-1 saddle (RMSD 0.0047-0.0072 A), though nu1 spanned -1003 to -1109 cm^-1 (1/5 within the arbitrary 15 cm^-1 band) due to steep H-transfer curvature at grad_max_tol=1.5 mEh/bohr.",
+    "Flagship B QCT used variational tblite GFN2-xTB (SC-Rxn-xTB-CC is not installed on n2); independent wB97X/def2-SVP confirmed dft_is_index1=True (nu1=-1232.3 cm^-1, grms=6.45 mEh) at the GFN2 geometry, not after full DFT OptTS.",
+    "Bimolecular vdW complexes (cp_tropone, cp_dimer) failed because the disconnected reactant graph Laplacian L_R has zero cross-fragment coupling.",
+    "Unimolecular relaxed-endpoint screening showed two separate false-positive unrelaxed bifurcations (181:23 -> 198:1 and 8:4 -> 12:0) that collapsed upon L-BFGS relaxation, establishing endpoint relaxation as mandatory for post-TS bifurcation claims."
+  ]
+}

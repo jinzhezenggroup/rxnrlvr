@@ -1,0 +1,1073 @@
+{
+  "schema": "rxnrlvr-evidence/v1",
+  "issue": "#8 (migrated from askusk521-cyber/xtbflow#218) \u2014 V2-4 Flagship A: OOD Open-Shell Multi-Step CRN + Full Hybrid DFT Certification",
+  "host": "node2",
+  "repo_commit": "5269bf2707f1e20e7b6b3305f5460ed1999c9989",
+  "discovery_summary": {
+    "target_reaction_id": "BH9_01_1TS",
+    "formula": "C4H7",
+    "n_atoms": 11,
+    "charge": 0.0,
+    "uhf": 1,
+    "model_checkpoint": "/data/lhshen/rxnrlvr/runs/v2_3a/arm_gfn2_full.pt",
+    "model_checkpoint_sha256": "c1abe1feaf5347aa52f0c8a88221d902e4b237ce9cab8ef59bbd8fc08be45066",
+    "strictly_product_free": true,
+    "n_species_discovered": 8,
+    "n_elementary_steps_discovered": 11,
+    "n_two_step_routes": 6,
+    "status_counts": {
+      "clash": 1,
+      "scf_fail": 0,
+      "non_index1": 43,
+      "index1_both_R": 34,
+      "index1_no_R": 49,
+      "verified_one_R": 65
+    },
+    "online_ef_calls": 15606,
+    "multistep_routes_top10": [
+      {
+        "n_steps": 1,
+        "step_ids": [
+          "graph_ef_to_graph_15"
+        ],
+        "species_keys": [
+          "graph_ef0ab36929f5615a",
+          "graph_156b04f812a90c27"
+        ],
+        "max_barrier_kcal": 3.5848504164201267,
+        "step_barriers_kcal": [
+          3.5848504164201267
+        ],
+        "net_reaction_energy_kcal": -9.869286737220682
+      },
+      {
+        "n_steps": 1,
+        "step_ids": [
+          "graph_ef_to_graph_4e"
+        ],
+        "species_keys": [
+          "graph_ef0ab36929f5615a",
+          "graph_4ea8747358704949"
+        ],
+        "max_barrier_kcal": 29.888773819136947,
+        "step_barriers_kcal": [
+          29.888773819136947
+        ],
+        "net_reaction_energy_kcal": 8.468484258805718
+      },
+      {
+        "n_steps": 2,
+        "step_ids": [
+          "graph_ef_to_graph_15",
+          "graph_15_to_graph_bd"
+        ],
+        "species_keys": [
+          "graph_ef0ab36929f5615a",
+          "graph_156b04f812a90c27",
+          "graph_bdad2e3ab6e846d5"
+        ],
+        "max_barrier_kcal": 36.29571066200631,
+        "step_barriers_kcal": [
+          3.5848504164201267,
+          46.16499739922699
+        ],
+        "ts2_rel_root_kcal": 36.29571066200631,
+        "net_reaction_energy_kcal": 3.405920588117286
+      },
+      {
+        "n_steps": 1,
+        "step_ids": [
+          "graph_ef_to_graph_b5"
+        ],
+        "species_keys": [
+          "graph_ef0ab36929f5615a",
+          "graph_b5e0740c00fdca7f"
+        ],
+        "max_barrier_kcal": 38.48868922006047,
+        "step_barriers_kcal": [
+          38.48868922006047
+        ],
+        "net_reaction_energy_kcal": -13.317220801486139
+      },
+      {
+        "n_steps": 2,
+        "step_ids": [
+          "graph_ef_to_graph_b5",
+          "graph_b5_to_graph_4e"
+        ],
+        "species_keys": [
+          "graph_ef0ab36929f5615a",
+          "graph_b5e0740c00fdca7f",
+          "graph_4ea8747358704949"
+        ],
+        "max_barrier_kcal": 50.203756425332855,
+        "step_barriers_kcal": [
+          38.48868922006047,
+          63.52097722681899
+        ],
+        "ts2_rel_root_kcal": 50.203756425332855,
+        "net_reaction_energy_kcal": 8.468484258805718
+      },
+      {
+        "n_steps": 2,
+        "step_ids": [
+          "graph_ef_to_graph_15",
+          "graph_15_to_graph_93"
+        ],
+        "species_keys": [
+          "graph_ef0ab36929f5615a",
+          "graph_156b04f812a90c27",
+          "graph_9342b571b0ebdb12"
+        ],
+        "max_barrier_kcal": 52.68973462602381,
+        "step_barriers_kcal": [
+          3.5848504164201267,
+          62.55902136324449
+        ],
+        "ts2_rel_root_kcal": 52.68973462602381,
+        "net_reaction_energy_kcal": 3.0150777509617424
+      },
+      {
+        "n_steps": 2,
+        "step_ids": [
+          "graph_ef_to_graph_15",
+          "graph_15_to_graph_1e"
+        ],
+        "species_keys": [
+          "graph_ef0ab36929f5615a",
+          "graph_156b04f812a90c27",
+          "graph_1eab29f9a08b644d"
+        ],
+        "max_barrier_kcal": 57.43530380085096,
+        "step_barriers_kcal": [
+          3.5848504164201267,
+          67.30459053807164
+        ],
+        "ts2_rel_root_kcal": 57.43530380085096,
+        "net_reaction_energy_kcal": -3.2960154703321725
+      },
+      {
+        "n_steps": 2,
+        "step_ids": [
+          "graph_ef_to_graph_4e",
+          "graph_4e_to_graph_b5"
+        ],
+        "species_keys": [
+          "graph_ef0ab36929f5615a",
+          "graph_4ea8747358704949",
+          "graph_b5e0740c00fdca7f"
+        ],
+        "max_barrier_kcal": 75.47778124094332,
+        "step_barriers_kcal": [
+          29.888773819136947,
+          67.0092969821376
+        ],
+        "ts2_rel_root_kcal": 75.47778124094332,
+        "net_reaction_energy_kcal": -13.317220801486139
+      },
+      {
+        "n_steps": 2,
+        "step_ids": [
+          "graph_ef_to_graph_4e",
+          "graph_4e_to_graph_29"
+        ],
+        "species_keys": [
+          "graph_ef0ab36929f5615a",
+          "graph_4ea8747358704949",
+          "graph_296a4b506e372953"
+        ],
+        "max_barrier_kcal": 83.44131757373589,
+        "step_barriers_kcal": [
+          29.888773819136947,
+          74.97283331493017
+        ],
+        "ts2_rel_root_kcal": 83.44131757373589,
+        "net_reaction_energy_kcal": 66.47574528350823
+      }
+    ]
+  },
+  "dft_protocol": {
+    "engine": "GPU4PySCF (xtbflow-qc)",
+    "xc": "wb97x",
+    "basis": "def2-svp",
+    "grid_level": 2,
+    "includes_optts_prfo": true,
+    "includes_exact_ts_hessian": true,
+    "includes_bidirectional_dft_irc": true,
+    "includes_endpoint_minima_exact_hessians": true
+  },
+  "dft_certifications": [
+    {
+      "step_id": "graph_ef_to_graph_15",
+      "passed_full_certification": true,
+      "optts_converged": true,
+      "ts_is_index1": true,
+      "ts_nu1_cm1": -681.423188673222,
+      "ts_nu2_cm1": 280.12130991352757,
+      "ts_n_imag": 1,
+      "ts_grad_rms_meh": 0.7991057157303368,
+      "ts_grad_max_meh": 2.43085120462716,
+      "ts_energy_eh": -156.36917509017843,
+      "ts_spin_contamination": 0.05352401190399192,
+      "irc_label": "one_R",
+      "irc_connects_discovered_r": true,
+      "irc_connects_discovered_p": true,
+      "endpoint_a_key": "graph_ef0ab36929f5615a",
+      "endpoint_b_key": "graph_156b04f812a90c27",
+      "r_dft_energy_eh": -156.38525714519164,
+      "p_dft_energy_eh": -156.39153079213605,
+      "r_min_nu1_cm1": 71.82186852933302,
+      "p_min_nu1_cm1": 191.38717851517768,
+      "r_is_minimum": true,
+      "p_is_minimum": true,
+      "dft_barrier_fwd_kcal": 10.091641883195983,
+      "dft_barrier_rev_kcal": 14.028414777738753,
+      "dft_reaction_energy_kcal": -3.936772894542771,
+      "ts_coords_dft_ang": [
+        [
+          0.6368916444109429,
+          0.8561045435672795,
+          0.26011307516095356
+        ],
+        [
+          1.2508056064598858,
+          -0.3771335551342997,
+          -0.2802892277043389
+        ],
+        [
+          -0.49389889701660233,
+          -0.07622770242184246,
+          0.5404338570447198
+        ],
+        [
+          -1.5537862445999033,
+          -0.27945856721402407,
+          -0.3100905784098962
+        ],
+        [
+          0.4077841309525854,
+          1.639229886203991,
+          -0.4748715514033109
+        ],
+        [
+          1.123483294573803,
+          1.2764284717971672,
+          1.1488565659862013
+        ],
+        [
+          1.1064944313239289,
+          -0.6443382618162887,
+          -1.328175956609193
+        ],
+        [
+          1.9057218963785025,
+          -1.001563335274062,
+          0.33036567671900635
+        ],
+        [
+          -2.3184563589517384,
+          -1.0296303117562722,
+          -0.09750530154500585
+        ],
+        [
+          -1.6250503817517625,
+          0.2667974112538591,
+          -1.2563896017305975
+        ],
+        [
+          -0.46829750175402024,
+          -0.603696512313198,
+          1.4996344327926054
+        ]
+      ],
+      "r_coords_dft_ang": [
+        [
+          0.6030990662350114,
+          0.6484261049633454,
+          0.22210926122772462
+        ],
+        [
+          1.6022771246099718,
+          -0.30007772263617977,
+          -0.3712315755483868
+        ],
+        [
+          -0.6708913565146539,
+          -0.08443130601636804,
+          0.5809624797858036
+        ],
+        [
+          -1.701213407791728,
+          -0.23508661169052245,
+          -0.25202412690932885
+        ],
+        [
+          0.3504383021251319,
+          1.4485734060389805,
+          -0.49014658514403553
+        ],
+        [
+          1.0123227173333087,
+          1.1466988918878847,
+          1.1145428007264444
+        ],
+        [
+          1.5326349484030248,
+          -0.5664974291232079,
+          -1.4308547545269945
+        ],
+        [
+          2.219785404419812,
+          -0.9369736433743551,
+          0.2686128861926493
+        ],
+        [
+          -2.585352053220433,
+          -0.8054019301953692,
+          0.040490217051103845
+        ],
+        [
+          -1.7005245123467803,
+          0.235953999543973,
+          -1.241507889575512
+        ],
+        [
+          -0.7042782803617472,
+          -0.5581096519373431,
+          1.572218486491186
+        ]
+      ],
+      "p_coords_dft_ang": [
+        [
+          0.659374997158852,
+          0.9260588904428664,
+          0.26895353592882887
+        ],
+        [
+          1.0593207553716748,
+          -0.43085169917348004,
+          -0.20629570359058783
+        ],
+        [
+          -0.3082779998015266,
+          -0.21823924038143042,
+          0.45076805008579607
+        ],
+        [
+          -1.5368288598353161,
+          -0.29025231611576874,
+          -0.33816653749911
+        ],
+        [
+          0.4061368991173549,
+          1.6797302949094877,
+          -0.4815214576809596
+        ],
+        [
+          1.144569855052328,
+          1.3209867659033538,
+          1.1646379210418543
+        ],
+        [
+          1.0722834529461,
+          -0.6153836558546465,
+          -1.2839517300282157
+        ],
+        [
+          1.8315789791154264,
+          -0.9718539389467302,
+          0.34736106596372474
+        ],
+        [
+          -2.3168117406725934,
+          -1.0154000732500796,
+          -0.09057527977800568
+        ],
+        [
+          -1.6329847660809154,
+          0.27178209190425945,
+          -1.272724603197956
+        ],
+        [
+          -0.40229831798008486,
+          -0.5977811083756595,
+          1.4742193342713874
+        ]
+      ],
+      "dft_calls_optts_hess": 223,
+      "dft_calls_irc_minima": 168,
+      "total_dft_calls": 391,
+      "wall_sec": 3286.93
+    },
+    {
+      "step_id": "graph_15_to_graph_bd",
+      "passed_full_certification": true,
+      "optts_converged": true,
+      "ts_is_index1": true,
+      "ts_nu1_cm1": -2243.9795469921464,
+      "ts_nu2_cm1": 391.5830593458375,
+      "ts_n_imag": 1,
+      "ts_grad_rms_meh": 0.7640143045488931,
+      "ts_grad_max_meh": 2.2618058103498484,
+      "ts_energy_eh": -156.31208923669695,
+      "ts_spin_contamination": 0.012074355303536066,
+      "irc_label": "one_R",
+      "irc_connects_discovered_r": true,
+      "irc_connects_discovered_p": true,
+      "endpoint_a_key": "graph_156b04f812a90c27",
+      "endpoint_b_key": "graph_bdad2e3ab6e846d5",
+      "r_dft_energy_eh": -156.39021126043025,
+      "p_dft_energy_eh": -156.3755015649141,
+      "r_min_nu1_cm1": 43.59788195525674,
+      "p_min_nu1_cm1": 153.67403265866025,
+      "r_is_minimum": true,
+      "p_is_minimum": true,
+      "dft_barrier_fwd_kcal": 49.02231002562825,
+      "dft_barrier_rev_kcal": 39.791836728654296,
+      "dft_reaction_energy_kcal": 9.230473296973953,
+      "ts_coords_dft_ang": [
+        [
+          0.7015710399556027,
+          0.9607657072700317,
+          0.26359411712887765
+        ],
+        [
+          1.0044940751910563,
+          -0.444773437799102,
+          -0.12058719423743237
+        ],
+        [
+          -0.26792005316688366,
+          -0.12988854040301945,
+          0.6078414074654788
+        ],
+        [
+          -1.1490006842008975,
+          -0.4398151230236233,
+          -0.5705874324563842
+        ],
+        [
+          0.43813495477470366,
+          1.707588528763803,
+          -0.49506145745513214
+        ],
+        [
+          1.2941934357044527,
+          1.3591749849618244,
+          1.0940642027318719
+        ],
+        [
+          0.07838775135979285,
+          -0.6611101401223806,
+          -1.163294325755638
+        ],
+        [
+          1.8560738693587546,
+          -1.0656991323884502,
+          0.17604601766313652
+        ],
+        [
+          -1.7137406645513036,
+          -1.379846023359264,
+          -0.535966814509691
+        ],
+        [
+          -1.6667773734694467,
+          0.39350088793472265,
+          -1.0686989478035716
+        ],
+        [
+          -0.5033717554181267,
+          -0.38625483034873265,
+          1.6441230401439473
+        ]
+      ],
+      "r_coords_dft_ang": [
+        [
+          0.6742475651218173,
+          0.9249423859041831,
+          0.23110753762169603
+        ],
+        [
+          1.0767834393964941,
+          -0.44388785774598977,
+          -0.21495771365126462
+        ],
+        [
+          -0.283229510742174,
+          -0.21487090811231427,
+          0.4335204030748471
+        ],
+        [
+          -1.5212897604047606,
+          -0.32122294280383124,
+          -0.34471208248372853
+        ],
+        [
+          0.40951009821051726,
+          1.652487763460446,
+          -0.543963230363833
+        ],
+        [
+          1.1720860968871616,
+          1.3810022518340415,
+          1.0920947924194604
+        ],
+        [
+          1.09086377212571,
+          -0.6681208462709667,
+          -1.2851647923369007
+        ],
+        [
+          1.823308050639643,
+          -0.988185744915309,
+          0.37264373430289705
+        ],
+        [
+          -2.1505979799804513,
+          -1.2128988620961962,
+          -0.2682133867438375
+        ],
+        [
+          -1.8112593375277506,
+          0.4404692172901506,
+          -1.0752835482320313
+        ],
+        [
+          -0.3472290338410879,
+          -0.6271949517763709,
+          1.4466774510217957
+        ]
+      ],
+      "p_coords_dft_ang": [
+        [
+          0.8235027452517373,
+          0.9660919881438512,
+          0.30860846164210165
+        ],
+        [
+          1.2935248996134532,
+          -0.41015302787747193,
+          0.16034916542955058
+        ],
+        [
+          -0.1353368449601598,
+          -0.2137730582511544,
+          0.40984853432135737
+        ],
+        [
+          -1.1537051476076277,
+          -0.4692838858871025,
+          -0.6824314492133954
+        ],
+        [
+          0.7839431787225027,
+          1.5962237252028753,
+          -0.5928514281178852
+        ],
+        [
+          1.034030894586942,
+          1.5287239845838225,
+          1.2258676364266263
+        ],
+        [
+          -0.651288515570987,
+          -0.6452594143318066,
+          -1.6438580818319684
+        ],
+        [
+          2.1337930504357177,
+          -1.0374281166361232,
+          0.4548323774109227
+        ],
+        [
+          -1.7558022979618275,
+          -1.3607081279752706,
+          -0.4457594666618775
+        ],
+        [
+          -1.834496688611739,
+          0.3899083886578929,
+          -0.8007855241889728
+        ],
+        [
+          -0.5137645786179856,
+          -0.431843890372582,
+          1.4205135270142177
+        ]
+      ],
+      "dft_calls_optts_hess": 231,
+      "dft_calls_irc_minima": 182,
+      "total_dft_calls": 413,
+      "wall_sec": 3232.51
+    },
+    {
+      "step_id": "graph_ef_to_graph_4e",
+      "passed_full_certification": false,
+      "optts_converged": false,
+      "ts_is_index1": true,
+      "ts_nu1_cm1": -2122.7506507870416,
+      "ts_nu2_cm1": 265.82424707012336,
+      "ts_n_imag": 1,
+      "ts_grad_rms_meh": 3.611774903026809,
+      "ts_grad_max_meh": 10.940057712085505,
+      "ts_energy_eh": -156.33176110544247,
+      "ts_spin_contamination": 0.018393304003499367,
+      "irc_label": "one_R",
+      "irc_connects_discovered_r": true,
+      "irc_connects_discovered_p": true,
+      "endpoint_a_key": "graph_ef0ab36929f5615a",
+      "endpoint_b_key": "graph_4ea8747358704949",
+      "r_dft_energy_eh": -156.38519372242035,
+      "p_dft_energy_eh": -156.37128409881552,
+      "r_min_nu1_cm1": 80.78453388997627,
+      "p_min_nu1_cm1": 139.26017764771947,
+      "r_is_minimum": true,
+      "p_is_minimum": true,
+      "dft_barrier_fwd_kcal": 33.52947337760862,
+      "dft_barrier_rev_kcal": 24.80105278492498,
+      "dft_reaction_energy_kcal": 8.728420592683635,
+      "ts_coords_dft_ang": [
+        [
+          0.5305605184146719,
+          0.6847757742933376,
+          0.3408225532421271
+        ],
+        [
+          0.9932856265790935,
+          -0.3453701623464018,
+          -0.6771163573101566
+        ],
+        [
+          -0.83036885171625,
+          0.17757453556436048,
+          0.7737223411338906
+        ],
+        [
+          -1.4335697783957928,
+          -0.492136400888489,
+          -0.2005549552781034
+        ],
+        [
+          0.3946825808108814,
+          1.6665229045066683,
+          -0.14432541678345284
+        ],
+        [
+          1.2379460775516617,
+          0.8409158294845516,
+          1.1714113323373847
+        ],
+        [
+          1.4571578671990637,
+          0.014819542019047312,
+          -1.6041106412707458
+        ],
+        [
+          1.5235165098527428,
+          -1.2065915414760229,
+          -0.24755233270595745
+        ],
+        [
+          -2.4191700098443594,
+          -0.9578834799067666,
+          -0.2788486249744061
+        ],
+        [
+          -0.284951943357918,
+          -0.7146285958732002,
+          -0.9670438247353418
+        ],
+        [
+          -1.2644876843607058,
+          0.3970847666518643,
+          1.756709444972271
+        ]
+      ],
+      "r_coords_dft_ang": [
+        [
+          0.6144441201953807,
+          0.700671913076018,
+          0.3559288855128912
+        ],
+        [
+          1.3896087439687632,
+          -0.17542402104140903,
+          -0.5672115162460639
+        ],
+        [
+          -0.7749485196845505,
+          0.16656560159527278,
+          0.6100686605453903
+        ],
+        [
+          -1.441250294353496,
+          -0.617372181437607,
+          -0.23140309880186996
+        ],
+        [
+          0.5286755003484304,
+          1.7227294187932003,
+          -0.05092735453128075
+        ],
+        [
+          1.1312212523178211,
+          0.8237121455349795,
+          1.329730135173104
+        ],
+        [
+          1.5347168492268008,
+          0.09850636942590549,
+          -1.614160657760536
+        ],
+        [
+          1.572769941941077,
+          -1.2167973963366168,
+          -0.27939340536176177
+        ],
+        [
+          -2.449874589581424,
+          -0.9640506756419718,
+          0.0041913027135357895
+        ],
+        [
+          -0.9960390893691389,
+          -0.9351385888992607,
+          -1.1830792784919313
+        ],
+        [
+          -1.2454487741096962,
+          0.4636794811334098,
+          1.5524094246190154
+        ]
+      ],
+      "p_coords_dft_ang": [
+        [
+          0.4594957173533048,
+          0.5823662179455162,
+          0.2704355294208282
+        ],
+        [
+          1.0786300575332202,
+          -0.33339178106210465,
+          -0.7840585909835047
+        ],
+        [
+          -0.9267780955944944,
+          0.17182335020380493,
+          0.7099727274933925
+        ],
+        [
+          -1.7725775095696723,
+          -0.5827350657778569,
+          0.04196346592614419
+        ],
+        [
+          0.3663942213291319,
+          1.6094446128700037,
+          -0.13368490212493855
+        ],
+        [
+          1.116789654644162,
+          0.6593100265522687,
+          1.1551278499976567
+        ],
+        [
+          1.8086334122507342,
+          0.21431483302808363,
+          -1.4023068381924026
+        ],
+        [
+          1.5769321688687932,
+          -1.1950189585386468,
+          -0.3099570797346209
+        ],
+        [
+          -2.798157588772411,
+          -0.9323254195877496,
+          0.1656087672947217
+        ],
+        [
+          0.3032619489382275,
+          -0.7322092963892697,
+          -1.4527617017503307
+        ],
+        [
+          -1.2683070238526593,
+          0.6045712767688275,
+          1.666660678981595
+        ]
+      ],
+      "dft_calls_optts_hess": 234,
+      "dft_calls_irc_minima": 178,
+      "total_dft_calls": 412,
+      "wall_sec": 3613.59
+    }
+  ],
+  "flagship_a_verdict": {
+    "n_steps_attempted": 3,
+    "n_steps_fully_certified": 2,
+    "certified_step_ids": [
+      "graph_ef_to_graph_15",
+      "graph_15_to_graph_bd"
+    ],
+    "uncertified_step_ids": [
+      "graph_ef_to_graph_4e"
+    ],
+    "passes_strict_certify_v2_gate": true,
+    "strict_thresholds": {
+      "grad_rms_eh_bohr_le": 0.001,
+      "grad_max_eh_bohr_le": 0.0025,
+      "bar_fwd_gt": 0.0,
+      "bar_rev_gt": 0.0
+    },
+    "full_2step_cascade_certified": true,
+    "gate_g4_flagship_a_pass": true,
+    "evidence_tier": "A (full hybrid DFT OptTS + exact central-diff Hessian + bidirectional damped DFT IRC + endpoint minima Hessians on unseen OOD doublet radical)"
+  },
+  "resource_accounting": {
+    "online_ef_calls": 15606,
+    "initial_dft_calls_job6786": 1216,
+    "retry_dft_calls_job6956": 376,
+    "total_flagship_a_dft_calls": 1592,
+    "initial_certify_wall_sec_job6786": 10133.03,
+    "retry_wall_sec_job6956": 3160.35,
+    "total_gpu_hours_flagship_a": 3.6926,
+    "disk_bytes_v2_4a": 76593
+  },
+  "claim_limits": [
+    "Discovery used strictly reactant-only single-ended input on unseen BH9-blind open-shell doublet radical BH9_01_1TS (verified absent from bh9_rl_pool_single_ended.npz); zero product coordinates or target labels were supplied.",
+    "Full hybrid DFT certification used independent GPU4PySCF wB97X/def2-SVP (grid_level=2) with P-RFO OptTS, exact central-difference mass-weighted Hessian (TS and both IRC minima), and bidirectional damped IRC.",
+    "The two certified steps (graph_ef_to_graph_15 and graph_15_to_graph_bd) connect via distinct conformers of cyclopropylmethyl radical (0.83 kcal/mol difference); no separate conformational interconversion TS was optimized.",
+    "Competing branch graph_ef_to_graph_4e (1,4-H shift) remained strictly uncertified after retry #1 (grms=1.30 mEh, gmax=3.76 mEh vs strict 1.0/2.5 mEh gate, though idx1=True with nu1=-1994.2 cm^-1; prior un-converged attempt at 3.61 mEh had irc=one_R and bar_fwd=33.5 kcal/mol). Respecting max_retries=1, no second retry was run."
+  ],
+  "archive_repo_commit": "0448a6d2bf77add060e66e721130f4c4bca10501",
+  "chemical_identities_verified_from_dft_coords": {
+    "graph_ef0ab36929f5615a": "3-buten-1-yl radical (CH2=CH-CH2-CH2., C4H7 doublet, root reactant BH9_01_1TS)",
+    "graph_156b04f812a90c27": "cyclopropylmethyl (cyclopropylcarbinyl) radical (cPr-CH2., I1, via 3-exo-trig cyclization)",
+    "graph_bdad2e3ab6e846d5": "2-methylcyclopropyl radical (I4, via 1,3-H shift from I1)",
+    "graph_4ea8747358704949": "1-buten-1-yl vinylic radical (CH3-CH2-CH=CH., I2, via competing 1,4-H shift from root)"
+  },
+  "conformer_offset_note_kcal_mol": {
+    "species": "graph_156b04f812a90c27 (cyclopropylmethyl radical)",
+    "step1_p_energy_eh": -156.39153079213605,
+    "step2_r_energy_eh": -156.39021126043025,
+    "abs_diff_kcal_mol": 0.828,
+    "explanation": "Distinct local conformers of the same canonical covalent graph reached by independent IRC endpoints of step 1 and step 2."
+  },
+  "single_retry_record": {
+    "run_id": "rxnrlvr-v24a-retry4e-01",
+    "slurm_job_id": "6956",
+    "host": "node2",
+    "repo_commit": "05f515d2768c0eed02d39cab3a6eafb3a0fe65d3",
+    "step_id": "graph_ef_to_graph_4e",
+    "retry_number": 1,
+    "max_retries_allowed_per_job": 1,
+    "prior_attempt_grms_meh": 3.611774903026809,
+    "prior_attempt_gmax_meh": 10.940057712085505,
+    "certification": {
+      "step_id": "graph_ef_to_graph_4e",
+      "passed_full_certification": false,
+      "optts_converged": false,
+      "ts_is_index1": true,
+      "ts_nu1_cm1": -1994.1521230303656,
+      "ts_nu2_cm1": 247.74539592016652,
+      "ts_n_imag": 1,
+      "ts_grad_rms_meh": 1.3027882090746175,
+      "ts_grad_max_meh": 3.7634071181993356,
+      "ts_energy_eh": -156.337560535003,
+      "ts_spin_contamination": 0.017250501165314347,
+      "irc_label": "not_run_non_converged",
+      "irc_connects_discovered_r": false,
+      "irc_connects_discovered_p": false,
+      "endpoint_a_key": "",
+      "endpoint_b_key": "",
+      "r_dft_energy_eh": null,
+      "p_dft_energy_eh": null,
+      "r_min_nu1_cm1": null,
+      "p_min_nu1_cm1": null,
+      "r_is_minimum": false,
+      "p_is_minimum": false,
+      "dft_barrier_fwd_kcal": null,
+      "dft_barrier_rev_kcal": null,
+      "dft_reaction_energy_kcal": null,
+      "ts_coords_dft_ang": [
+        [
+          0.5517444001867785,
+          0.6655112539171021,
+          0.37307268612862093
+        ],
+        [
+          0.967751186187951,
+          -0.32358940055666996,
+          -0.7055348690549598
+        ],
+        [
+          -0.8514858836778787,
+          0.23025302898573868,
+          0.7439851183058396
+        ],
+        [
+          -1.4066764024435396,
+          -0.5501003723640624,
+          -0.17487081615701014
+        ],
+        [
+          0.5142047614798244,
+          1.6946754926596954,
+          -0.024518250853133694
+        ],
+        [
+          1.241229552122552,
+          0.6904075710657384,
+          1.2336602519406916
+        ],
+        [
+          1.4751794290913829,
+          0.061907234906960276,
+          -1.598852443000197
+        ],
+        [
+          1.4308888003304319,
+          -1.2439418004006788,
+          -0.3249985586355827
+        ],
+        [
+          -2.392557800887943,
+          -1.0129831287589077,
+          -0.26284164786347447
+        ],
+        [
+          -0.2848064905022042,
+          -0.7044659320510399,
+          -0.9834151851063585
+        ],
+        [
+          -1.3564214364821172,
+          0.5876128152990117,
+          1.6498426872661978
+        ]
+      ],
+      "r_coords_dft_ang": [
+        [
+          0.5785082760760868,
+          0.5259876885442722,
+          0.17298823693364587
+        ],
+        [
+          1.7105315946895392,
+          -0.367949406633783,
+          -0.2002771827940276
+        ],
+        [
+          -0.7020189932403247,
+          -0.21967148740113657,
+          0.43731927684589855
+        ],
+        [
+          -1.8231436200074802,
+          -0.05724719489507777,
+          -0.24072099830864785
+        ],
+        [
+          0.39790900253975436,
+          1.2642506369281399,
+          -0.6239734488759913
+        ],
+        [
+          0.8514591971924756,
+          1.109346077007697,
+          1.0600409772679213
+        ],
+        [
+          1.5295454489738698,
+          -1.274242448591866,
+          -0.7532649521080321
+        ],
+        [
+          2.7312546502854276,
+          -0.06261762225298743,
+          -0.03291486278464928
+        ],
+        [
+          -2.714134666917417,
+          -0.6259146882679548,
+          -0.008600345790574785
+        ],
+        [
+          -1.897458377566653,
+          0.6516995848389268,
+          -1.0554777156577448
+        ],
+        [
+          -0.6624526014322457,
+          -0.9436410610451341,
+          1.244881111198427
+        ]
+      ],
+      "p_coords_dft_ang": [
+        [
+          0.4534336629791575,
+          0.605147409621248,
+          0.2739664684462488
+        ],
+        [
+          1.0577527947718726,
+          -0.35297158040569226,
+          -0.756848350789914
+        ],
+        [
+          -0.9037685594106177,
+          0.1624868734681407,
+          0.7753299316743175
+        ],
+        [
+          -1.7640679073778265,
+          -0.4698923206714411,
+          0.04389044706399084
+        ],
+        [
+          0.33284190261073715,
+          1.6008456026775242,
+          -0.16456479973149363
+        ],
+        [
+          1.1348510130830518,
+          0.7059376309257338,
+          1.1224154242386657
+        ],
+        [
+          1.6821313966159828,
+          0.18355263080562542,
+          -1.4678865855815282
+        ],
+        [
+          1.6762819577960177,
+          -1.0997097213492129,
+          -0.2575699618939305
+        ],
+        [
+          -2.710350343871919,
+          -0.9383839407400474,
+          -0.0770673851739973
+        ],
+        [
+          0.277353244815273,
+          -0.8763253437437565,
+          -1.3033577028778813
+        ],
+        [
+          -1.0991100428575267,
+          0.470445135608216,
+          1.8093895510463622
+        ]
+      ],
+      "dft_calls_optts_hess": 376,
+      "dft_calls_irc_minima": 0,
+      "total_dft_calls": 376,
+      "wall_sec": 3160.35
+    },
+    "wall_sec": 3160.35,
+    "verdict_note": "Gradient improved from 3.61/10.94 to 1.30/3.76 mEh/bohr (idx1=True, nu1=-1994.2 cm^-1), remaining just above the strict 1.0/2.5 mEh/bohr threshold; fail-closed gate skipped IRC (irc=not_run_non_converged) and no second retry was issued."
+  }
+}
