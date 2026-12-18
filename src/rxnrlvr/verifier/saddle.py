@@ -14,11 +14,14 @@ from rxnrlvr.geometry import (
     be_change_reaction_seed,
     bond_graph_f1,
     canonical_channel_key,
+    canonicalize_mode_sign,
+    cart_mode_to_mw,
     covalent_adjacency,
     distance_matrix_mae,
     graph_is_same_topology,
     internal_mw_basis,
     min_interatomic_distance,
+    mw_mode_to_cart,
     signed_eigenvalues_to_cm1,
 )
 from rxnrlvr.oracles import MoleculeInput, QuantumOracle
@@ -52,7 +55,7 @@ class RewardConfig:
 class VerificationResult:
     """Complete physical audit, topology classification, and RLVR reward for one candidate TS."""
 
-    status: str                           # clash | scf_fail | non_index1 | index1_both_R | index1_no_R | verified_one_R | verified_double
+    status: str                           # clash | scf_fail | non_index1 | index1_both_R | index1_no_R | verified_one_R | verified_double | budget_exhausted
     converged: bool
     energy_eh: float
     barrier_fwd_kcal: float
@@ -64,7 +67,7 @@ class VerificationResult:
     nu2_cm1: float
     n_imag: int
     is_index1_saddle: bool
-    v1_cart_unit: np.ndarray | None
+    v1_cart_unit: np.ndarray | None       # Eckart Cartesian unit mode M^(-1/2) u_mw / ||...||
     irc_label: str                        # one_R | both_R | no_R | double_ok | double_fail | not_run
     irc_connected: bool
     irc_score: float
@@ -76,6 +79,79 @@ class VerificationResult:
     reward: float
     reward_components: dict[str, float] = field(default_factory=dict)
     n_oracle_evals: int = 0
+    v1_mw_unit: np.ndarray | None = None  # Canonical mass-weighted unit [v-] in RP^(3N-7)
+
+
+def cap_terminal_reward(
+    reward: float,
+    *,
+    status: str,
+    converged: bool = False,
+    is_index1_saddle: bool = False,
+    irc_label: str = "not_run",
+    irc_connected: bool = False,
+    s2_valid: bool = True,
+    allow_verified_double: bool = False,
+    invalid_reward: float = -0.8,
+) -> float:
+    """Fail-closed terminal reward gate: strictly ``<= 0.0`` for all non-verified outcomes.
+
+    Single-ended verification permits positive rewards only when ``status == "verified_one_R"``,
+    ``converged``, ``is_index1_saddle``, ``irc_label == "one_R"``, ``irc_connected``, and
+    ``s2_valid`` are all satisfied and ``reward`` is finite. Double-ended verification may set
+    ``allow_verified_double=True`` to permit positive rewards only for ``"verified_double"``.
+    """
+    val = float(reward)
+    if (not np.isfinite(val)) or (not s2_valid):
+        return float(min(0.0, invalid_reward))
+    if (
+        status == "verified_one_R"
+        and converged
+        and is_index1_saddle
+        and irc_label == "one_R"
+        and irc_connected
+    ):
+        return val
+    if (
+        allow_verified_double
+        and status == "verified_double"
+        and converged
+        and is_index1_saddle
+        and irc_connected
+    ):
+        return val
+    return float(min(0.0, val))
+
+
+def budget_exhausted_result(*, n_oracle_evals: int = 0) -> VerificationResult:
+    """Construct an unmerged ``budget_exhausted`` record with terminal reward ``0.0`` (``<= 0``)."""
+    return VerificationResult(
+        status="budget_exhausted",
+        converged=False,
+        energy_eh=float("nan"),
+        barrier_fwd_kcal=float("nan"),
+        barrier_rev_kcal=float("nan"),
+        grad_rms_eh_bohr=float("inf"),
+        grad_max_eh_bohr=float("inf"),
+        min_dist_ang=float("nan"),
+        nu1_cm1=0.0,
+        nu2_cm1=0.0,
+        n_imag=0,
+        is_index1_saddle=False,
+        v1_cart_unit=None,
+        irc_label="not_run",
+        irc_connected=False,
+        irc_score=0.0,
+        channel_key=None,
+        channel_display=None,
+        x_p_irc_ang=None,
+        b_p_irc=None,
+        spin_contamination=0.0,
+        reward=0.0,
+        reward_components={"budget_exhausted": 0.0},
+        n_oracle_evals=int(n_oracle_evals),
+        v1_mw_unit=None,
+    )
 
 
 def _sigmoid(x: float) -> float:
@@ -119,10 +195,19 @@ def matrix_free_lowest_modes(
     mol: MoleculeInput,
     *,
     seed_cart_dir: np.ndarray | None = None,
+    seed_mode_mw: np.ndarray | None = None,
     n_lanczos: int = 6,
     delta_bohr: float = 2.0e-3,
 ) -> tuple[np.ndarray, np.ndarray | None, bool, int]:
-    """Full-reorthogonalized matrix-free Lanczos in the ``(3N-6)`` internal MW subspace."""
+    """Full-reorthogonalized matrix-free Lanczos in the ``(3N-6)`` internal MW subspace.
+
+    Pass either ``seed_cart_dir`` (Cartesian displacement, mapped via ``M^(+1/2)``) or
+    ``seed_mode_mw`` (already in mass-weighted coordinates, projected directly), not both.
+    Returns ``(freqs_cm1, v1_cart_unit, converged, n_evals)`` where ``v1_cart_unit`` is the
+    sign-canonicalized Eckart Cartesian unit displacement ``M^(-1/2) u_mw / ||...||``.
+    """
+    if seed_cart_dir is not None and seed_mode_mw is not None:
+        raise ValueError("Pass at most one of seed_cart_dir and seed_mode_mw")
     masses = atomic_masses_au(mol.atomic_numbers)
     sqrt_m_3 = np.repeat(np.sqrt(masses), 3)
     inv_sqrt_m_3 = 1.0 / sqrt_m_3
@@ -133,7 +218,10 @@ def matrix_free_lowest_modes(
         return np.zeros(0, dtype=np.float64), None, True, 0
 
     m_steps = min(int(n_lanczos), d_int)
-    if seed_cart_dir is not None:
+    if seed_mode_mw is not None:
+        seed_mw = np.asarray(seed_mode_mw, dtype=np.float64).reshape(3 * mol.n_atoms)
+        v0 = q_int.T @ seed_mw
+    elif seed_cart_dir is not None:
         seed_mw = np.asarray(seed_cart_dir, dtype=np.float64).ravel() * sqrt_m_3
         v0 = q_int.T @ seed_mw
     else:
@@ -191,10 +279,15 @@ def matrix_free_lowest_modes(
     freqs_cm1 = signed_eigenvalues_to_cm1(evals)
 
     v1_int = q_mat @ evecs[:, 0]
-    v1_mw = q_int @ v1_int
-    v1_cart = (v1_mw * inv_sqrt_m_3).reshape(mol.n_atoms, 3)
-    v1_norm = float(np.linalg.norm(v1_cart))
-    v1_unit = v1_cart / v1_norm if v1_norm > 1.0e-14 else None
+    v1_mw_raw = (q_int @ v1_int).reshape(mol.n_atoms, 3)
+    v1_mw_norm = float(np.linalg.norm(v1_mw_raw))
+    if v1_mw_norm > 1.0e-14:
+        v1_mw_canon = canonicalize_mode_sign(v1_mw_raw / v1_mw_norm)
+        v1_cart = (v1_mw_canon.ravel() * inv_sqrt_m_3).reshape(mol.n_atoms, 3)
+        v1_norm = float(np.linalg.norm(v1_cart))
+        v1_unit = v1_cart / v1_norm if v1_norm > 1.0e-14 else None
+    else:
+        v1_unit = None
     return freqs_cm1, v1_unit, True, n_evals
 
 
@@ -241,10 +334,15 @@ def exact_numerical_hessian_modes(
 
     evals, evecs = np.linalg.eigh(h_int)
     freqs_cm1 = signed_eigenvalues_to_cm1(evals)
-    v1_mw = q_int @ evecs[:, 0]
-    v1_cart = (v1_mw * inv_sqrt_m_3).reshape(n_at, 3)
-    v1_norm = float(np.linalg.norm(v1_cart))
-    v1_unit = v1_cart / v1_norm if v1_norm > 1.0e-14 else None
+    v1_mw_raw = (q_int @ evecs[:, 0]).reshape(n_at, 3)
+    v1_mw_norm = float(np.linalg.norm(v1_mw_raw))
+    if v1_mw_norm > 1.0e-14:
+        v1_mw_canon = canonicalize_mode_sign(v1_mw_raw / v1_mw_norm)
+        v1_cart = (v1_mw_canon.ravel() * inv_sqrt_m_3).reshape(n_at, 3)
+        v1_norm = float(np.linalg.norm(v1_cart))
+        v1_unit = v1_cart / v1_norm if v1_norm > 1.0e-14 else None
+    else:
+        v1_unit = None
     return freqs_cm1, v1_unit, True, len(displaced)
 
 
@@ -253,6 +351,7 @@ def gentlest_ascent_search(
     mol_init: MoleculeInput,
     *,
     seed_cart_dir: np.ndarray | None = None,
+    seed_mode_mw: np.ndarray | None = None,
     n_steps: int = 16,
     step_scale_bohr: float = 0.35,
     max_step_ang: float = 0.06,
@@ -265,7 +364,15 @@ def gentlest_ascent_search(
     Operates in the unweighted ``(3N-6)`` internal Cartesian subspace (exact Sylvester inertia
     parity with mass-weighted Hessian) with scale-invariant Rayleigh mode tracking and adaptive
     step damping so stiff harmonic modes never overshoot.
+
+    When ``seed_mode_mw`` (canonical mass-weighted ``[v-]``) is provided, it is converted into
+    the unweighted Cartesian internal subspace via :func:`mw_mode_to_cart` (``M^(-1/2)`` +
+    unweighted TR projection). Note that the returned ``v1_unit`` lies in the **unweighted
+    Cartesian** internal subspace; callers passing it to mass-weighted P-RFO/Lanczos or
+    comparing against ``VerificationResult.v1_mw_unit`` must apply :func:`cart_mode_to_mw`.
     """
+    if seed_cart_dir is not None and seed_mode_mw is not None:
+        raise ValueError("Pass at most one of seed_cart_dir and seed_mode_mw")
     n_at = mol_init.n_atoms
     unit_masses = np.ones(n_at, dtype=np.float64)
     coords_ang = np.asarray(mol_init.coords_ang, dtype=np.float64).copy()
@@ -273,7 +380,11 @@ def gentlest_ascent_search(
     q_int = internal_mw_basis(coords_ang * BOHR_PER_ANGSTROM, unit_masses)
     if q_int.shape[1] == 0:
         return mol_init, None, 0
-    if seed_cart_dir is not None:
+    if seed_mode_mw is not None:
+        masses = atomic_masses_au(mol_init.atomic_numbers)
+        seed_cart = mw_mode_to_cart(seed_mode_mw, coords_ang, masses, project_cart_tr=True)
+        v = q_int @ (q_int.T @ seed_cart.ravel())
+    elif seed_cart_dir is not None:
         v = q_int @ (q_int.T @ np.asarray(seed_cart_dir, dtype=np.float64).ravel())
     else:
         v = q_int[:, 0].copy()
@@ -553,20 +664,47 @@ def shape_single_ended_group_rewards(
     reward_cfg: RewardConfig | None = None,
     enable_diversity: bool = True,
 ) -> np.ndarray:
-    """Apply submodular group channel-diversity & novelty shaping to prevent mode collapse."""
+    """Apply submodular group channel-diversity & novelty shaping to prevent mode collapse.
+
+    Enforces the fail-closed cap ``reward <= 0.0`` on every non-``verified_one_R`` (or
+    non-converged / non-index-1 / non-finite) entry regardless of ``enable_diversity``, and
+    grants diversity/novelty shaping strictly to verified ``one_R`` saddles.
+    """
     cfg = reward_cfg or RewardConfig()
-    shaped = np.array([r.reward for r in results], dtype=np.float64)
+    shaped = np.array(
+        [
+            cap_terminal_reward(
+                r.reward,
+                status=r.status,
+                converged=r.converged,
+                is_index1_saddle=r.is_index1_saddle,
+                irc_label=r.irc_label,
+                irc_connected=r.irc_connected,
+                s2_valid=bool(np.isfinite(r.spin_contamination)),
+            )
+            for r in results
+        ],
+        dtype=np.float64,
+    )
     if not enable_diversity:
         return shaped
 
     known = known_channel_keys or set()
     by_chan: dict[str, list[int]] = {}
     for idx, res in enumerate(results):
-        if res.is_index1_saddle and res.irc_label == "one_R" and res.channel_key is not None:
+        if (
+            res.status == "verified_one_R"
+            and res.converged
+            and res.is_index1_saddle
+            and res.irc_label == "one_R"
+            and res.irc_connected
+            and res.channel_key is not None
+            and np.isfinite(res.spin_contamination)
+        ):
             by_chan.setdefault(res.channel_key, []).append(idx)
 
     for c_key, idxs in by_chan.items():
-        idxs_sorted = sorted(idxs, key=lambda i: -results[i].reward)
+        idxs_sorted = sorted(idxs, key=lambda i: -float(shaped[i]))
         for rank_0, idx in enumerate(idxs_sorted):
             mult = 1.0 / np.sqrt(float(rank_0 + 1))
             delta = (mult - 1.0) * cfg.irc_bonus
@@ -600,8 +738,11 @@ class MatrixFreeSaddleVerifier:
 
     def _clash_result(self, min_d: float) -> VerificationResult:
         cfg = self.cfg
-        safe_d = 0.0 if not np.isfinite(min_d) else max(0.0, min_d)
-        clash_rew = float(-1.0 + 0.5 * (safe_d / max(cfg.min_dist_cutoff_ang, 1.0e-6)))
+        cutoff = max(float(cfg.min_dist_cutoff_ang), 1.0e-6)
+        safe_d = 0.0 if (not np.isfinite(min_d)) else float(np.clip(min_d, 0.0, cutoff))
+        clash_rew = float(min(0.0, -1.0 + 0.5 * (safe_d / cutoff)))
+        if not np.isfinite(clash_rew):
+            clash_rew = -1.0
         return VerificationResult(
             status="clash",
             converged=False,
@@ -627,7 +768,75 @@ class MatrixFreeSaddleVerifier:
             reward=clash_rew,
             reward_components={"clash_penalty": clash_rew},
             n_oracle_evals=0,
+            v1_mw_unit=None,
         )
+
+    @staticmethod
+    def _scf_fail_result(
+        min_d: float,
+        n_evals: int,
+        *,
+        energy_eh: float = float("nan"),
+        grad_rms_eh_bohr: float = float("inf"),
+        grad_max_eh_bohr: float = float("inf"),
+        spin_contamination: float = 0.0,
+    ) -> VerificationResult:
+        return VerificationResult(
+            status="scf_fail",
+            converged=False,
+            energy_eh=float(energy_eh),
+            barrier_fwd_kcal=float("nan"),
+            barrier_rev_kcal=float("nan"),
+            grad_rms_eh_bohr=float(grad_rms_eh_bohr),
+            grad_max_eh_bohr=float(grad_max_eh_bohr),
+            min_dist_ang=min_d,
+            nu1_cm1=0.0,
+            nu2_cm1=0.0,
+            n_imag=0,
+            is_index1_saddle=False,
+            v1_cart_unit=None,
+            irc_label="not_run",
+            irc_connected=False,
+            irc_score=0.0,
+            channel_key=None,
+            channel_display=None,
+            x_p_irc_ang=None,
+            b_p_irc=None,
+            spin_contamination=float(spin_contamination),
+            reward=-0.8,
+            reward_components={"scf_fail": -0.8},
+            n_oracle_evals=int(n_evals),
+            v1_mw_unit=None,
+        )
+
+    @staticmethod
+    def _extract_spin_contamination(
+        s2_expectation: np.ndarray | None,
+        exact_s2: float,
+    ) -> tuple[float, bool]:
+        if s2_expectation is None or len(s2_expectation) == 0 or s2_expectation[0] is None:
+            return float("nan"), False
+        s2_raw = float(s2_expectation[0])
+        if not np.isfinite(s2_raw):
+            return float("nan"), False
+        return abs(s2_raw - float(exact_s2)), True
+
+    @staticmethod
+    def _canonical_mw_and_cart(
+        mol_ts: MoleculeInput,
+        v1_unit: np.ndarray | None,
+        spec_ok: bool,
+    ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        if (not spec_ok) or v1_unit is None:
+            return None, v1_unit
+        masses = atomic_masses_au(mol_ts.atomic_numbers)
+        cand_mw = cart_mode_to_mw(v1_unit, mol_ts.coords_ang, masses, canonicalize_sign=True)
+        if float(np.linalg.norm(cand_mw)) <= 1.0e-12:
+            return None, None
+        aligned_cart = mw_mode_to_cart(cand_mw, mol_ts.coords_ang, masses, project_cart_tr=False)
+        if float(np.linalg.norm(aligned_cart)) <= 1.0e-12:
+            return None, None
+        return cand_mw, aligned_cart
 
     def verify_single_ended(
         self,
@@ -637,6 +846,7 @@ class MatrixFreeSaddleVerifier:
         b_r: np.ndarray | None = None,
         b_pred: np.ndarray | None = None,
         e_r_eh: float | None = None,
+        seed_mode_mw: np.ndarray | None = None,
     ) -> VerificationResult:
         """Verify a single-ended candidate TS with zero product knowledge."""
         cfg = self.cfg
@@ -652,81 +862,56 @@ class MatrixFreeSaddleVerifier:
         n_evals = len(eval_mols)
 
         if (not bool(sp_res.converged[0])) or sp_res.forces_eh_bohr is None:
-            return VerificationResult(
-                status="scf_fail",
-                converged=False,
-                energy_eh=float("nan"),
-                barrier_fwd_kcal=float("nan"),
-                barrier_rev_kcal=float("nan"),
-                grad_rms_eh_bohr=float("inf"),
-                grad_max_eh_bohr=float("inf"),
-                min_dist_ang=min_d,
-                nu1_cm1=0.0,
-                nu2_cm1=0.0,
-                n_imag=0,
-                is_index1_saddle=False,
-                v1_cart_unit=None,
-                irc_label="not_run",
-                irc_connected=False,
-                irc_score=0.0,
-                channel_key=None,
-                channel_display=None,
-                x_p_irc_ang=None,
-                b_p_irc=None,
-                spin_contamination=0.0,
-                reward=-0.8,
-                reward_components={"scf_fail": -0.8},
-                n_oracle_evals=n_evals,
-            )
+            return self._scf_fail_result(min_d, n_evals)
 
         e_ts = float(sp_res.energies_eh[0])
         f_ts = sp_res.forces_eh_bohr[0]
+        if (not np.isfinite(e_ts)) or (not np.all(np.isfinite(f_ts))):
+            return self._scf_fail_result(min_d, n_evals)
         g_rms = float(np.sqrt(np.mean(f_ts * f_ts)))
         g_max = float(np.max(np.abs(f_ts)))
-        s2_contam = abs(float(sp_res.s2_expectation[0]) - mol_ts.exact_s2)
+        s2_contam, s2_valid = self._extract_spin_contamination(sp_res.s2_expectation, mol_ts.exact_s2)
         if need_r:
             if not bool(sp_res.converged[1]):
-                return VerificationResult(
-                    status="scf_fail",
-                    converged=False,
+                return self._scf_fail_result(
+                    min_d,
+                    n_evals,
                     energy_eh=e_ts,
-                    barrier_fwd_kcal=float("nan"),
-                    barrier_rev_kcal=float("nan"),
                     grad_rms_eh_bohr=g_rms,
                     grad_max_eh_bohr=g_max,
-                    min_dist_ang=min_d,
-                    nu1_cm1=0.0,
-                    nu2_cm1=0.0,
-                    n_imag=0,
-                    is_index1_saddle=False,
-                    v1_cart_unit=None,
-                    irc_label="not_run",
-                    irc_connected=False,
-                    irc_score=0.0,
-                    channel_key=None,
-                    channel_display=None,
-                    x_p_irc_ang=None,
-                    b_p_irc=None,
                     spin_contamination=s2_contam,
-                    reward=-0.8,
-                    reward_components={"scf_fail": -0.8},
-                    n_oracle_evals=n_evals,
                 )
             e_r_eh = float(sp_res.energies_eh[1])
-        assert e_r_eh is not None
-        bar_fwd = (e_ts - e_r_eh) * HARTREE_TO_KCAL_MOL
+        if e_r_eh is None or (not np.isfinite(float(e_r_eh))):
+            return self._scf_fail_result(
+                min_d,
+                n_evals,
+                energy_eh=e_ts,
+                grad_rms_eh_bohr=g_rms,
+                grad_max_eh_bohr=g_max,
+                spin_contamination=s2_contam,
+            )
+        e_r_val = float(e_r_eh)
+        bar_fwd = (e_ts - e_r_val) * HARTREE_TO_KCAL_MOL
+
+        seed_mw_use: np.ndarray | None = None
+        if seed_mode_mw is not None:
+            smw = np.asarray(seed_mode_mw, dtype=np.float64)
+            if np.all(np.isfinite(smw)) and float(np.linalg.norm(smw)) > 1.0e-12:
+                seed_mw_use = smw.reshape(mol_ts.n_atoms, 3)
 
         seed_dir: np.ndarray | None = None
-        if b_r is not None and b_pred is not None:
-            seed_dir = be_change_reaction_seed(
-                mol_ts.coords_ang,
-                b_pred - b_r,
-                fallback_disp=mol_ts.coords_ang - mol_r.coords_ang,
-            )
-        else:
-            disp = mol_ts.coords_ang - mol_r.coords_ang
-            if float(np.linalg.norm(disp)) > 1.0e-8:
-                seed_dir = disp / float(np.linalg.norm(disp))
+        if seed_mw_use is None:
+            if b_r is not None and b_pred is not None:
+                seed_dir = be_change_reaction_seed(
+                    mol_ts.coords_ang,
+                    b_pred - b_r,
+                    fallback_disp=mol_ts.coords_ang - mol_r.coords_ang,
+                )
+            else:
+                disp = mol_ts.coords_ang - mol_r.coords_ang
+                if float(np.linalg.norm(disp)) > 1.0e-8:
+                    seed_dir = disp / float(np.linalg.norm(disp))
 
         if self.use_exact_hessian:
             freqs, v1_unit, spec_ok, n_h = exact_numerical_hessian_modes(
@@ -737,16 +922,23 @@ class MatrixFreeSaddleVerifier:
                 self.oracle,
                 mol_ts,
                 seed_cart_dir=seed_dir,
+                seed_mode_mw=seed_mw_use,
                 n_lanczos=self.n_lanczos,
                 delta_bohr=self.delta_bohr,
             )
         n_evals += n_h
+        v1_mw_unit, v1_unit = self._canonical_mw_and_cart(mol_ts, v1_unit, spec_ok)
 
         nu1 = float(freqs[0]) if (spec_ok and len(freqs) >= 1) else 0.0
         nu2 = float(freqs[1]) if (spec_ok and len(freqs) >= 2) else 100.0
         n_imag = int(np.sum(freqs < -cfg.second_mode_tol_cm1)) if spec_ok else 0
         is_index1 = bool(
-            spec_ok and (nu1 < -cfg.imag_min_cm1) and (nu2 > -cfg.second_mode_tol_cm1)
+            spec_ok
+            and len(freqs) >= 1
+            and np.isfinite(nu1)
+            and np.isfinite(nu2)
+            and (nu1 < -cfg.imag_min_cm1)
+            and (nu2 > -cfg.second_mode_tol_cm1)
         )
 
         irc_label = "not_run"
@@ -773,9 +965,21 @@ class MatrixFreeSaddleVerifier:
             if np.isfinite(e_p_eh):
                 bar_rev = (e_ts - e_p_eh) * HARTREE_TO_KCAL_MOL
 
-        r_grad = float(np.exp(-g_rms / cfg.grad_scale_eh_bohr))
-        r_spec = _sigmoid((-nu1 - cfg.imag_min_cm1) / cfg.imag_scale_cm1) * _sigmoid(
-            (nu2 + cfg.second_mode_tol_cm1) / cfg.second_mode_scale_cm1
+        if not is_index1:
+            status = "non_index1"
+        elif irc_label == "one_R" and irc_connected and chan_key is not None and x_p_irc is not None:
+            status = "verified_one_R"
+        elif irc_label == "both_R":
+            status = "index1_both_R"
+        else:
+            status = "index1_no_R"
+
+        grad_scale = max(float(cfg.grad_scale_eh_bohr), 1.0e-12)
+        imag_scale = max(float(cfg.imag_scale_cm1), 1.0e-12)
+        sec_scale = max(float(cfg.second_mode_scale_cm1), 1.0e-12)
+        r_grad = float(np.exp(-g_rms / grad_scale))
+        r_spec = _sigmoid((-nu1 - cfg.imag_min_cm1) / imag_scale) * _sigmoid(
+            (nu2 + cfg.second_mode_tol_cm1) / sec_scale
         )
         bar_lo = min(bar_fwd, bar_rev) if np.isfinite(bar_rev) else bar_fwd
         bar_hi = max(bar_fwd, bar_rev) if np.isfinite(bar_rev) else bar_fwd
@@ -783,31 +987,50 @@ class MatrixFreeSaddleVerifier:
             _sigmoid((bar_lo - cfg.min_barrier_kcal) / 5.0)
             * _sigmoid((cfg.max_barrier_kcal - bar_hi) / 25.0)
         )
-        p_spin = float(cfg.w_spin_penalty * max(0.0, s2_contam - 0.10))
+        p_spin = float(cfg.w_spin_penalty * max(0.0, s2_contam - 0.10)) if s2_valid else float("nan")
         p_extra_imag = float(cfg.w_extra_imag_penalty * max(0, n_imag - 1))
         p_both_r = float(cfg.both_r_penalty if irc_label == "both_R" else 0.0)
         irc_gated = float(irc_score * (0.35 + 0.65 * r_spec)) if irc_label != "both_R" else 0.0
 
-        reward = (
+        is_verified = status == "verified_one_R"
+        b_index1 = float(cfg.index1_bonus) if is_verified else 0.0
+        b_irc = float(cfg.irc_bonus) if is_verified else 0.0
+        raw_reward = float(
             cfg.w_grad * r_grad
             + cfg.w_spec * r_spec
             + cfg.w_irc * irc_gated
             + cfg.w_barrier * r_barrier
-            + (cfg.index1_bonus if (is_index1 and irc_label != "both_R") else 0.0)
-            + (cfg.irc_bonus if (is_index1 and irc_connected and irc_label == "one_R") else 0.0)
+            + b_index1
+            + b_irc
             - p_spin
             - p_extra_imag
             - p_both_r
         )
+        reward = cap_terminal_reward(
+            raw_reward,
+            status=status,
+            converged=True,
+            is_index1_saddle=is_index1,
+            irc_label=irc_label,
+            irc_connected=irc_connected,
+            s2_valid=s2_valid,
+        )
 
-        if not is_index1:
-            status = "non_index1"
-        elif irc_label == "one_R":
-            status = "verified_one_R"
-        elif irc_label == "both_R":
-            status = "index1_both_R"
-        else:
-            status = "index1_no_R"
+        reward_components = {
+            "r_grad": r_grad,
+            "r_spec": r_spec,
+            "r_irc": irc_score,
+            "r_barrier": r_barrier,
+            "index1_bonus": b_index1,
+            "irc_bonus": b_irc,
+            "p_spin": -p_spin if np.isfinite(p_spin) else float("nan"),
+            "p_extra_imag": -p_extra_imag,
+            "p_both_r": -p_both_r,
+            "raw_reward": raw_reward,
+            "reward_capped": 1.0 if ((not is_verified) and np.isfinite(raw_reward) and raw_reward > 0.0) else 0.0,
+        }
+        if not s2_valid:
+            reward_components["s2_invalid"] = 1.0
 
         return VerificationResult(
             status=status,
@@ -832,16 +1055,9 @@ class MatrixFreeSaddleVerifier:
             b_p_irc=b_p_irc,
             spin_contamination=s2_contam,
             reward=float(reward),
-            reward_components={
-                "r_grad": r_grad,
-                "r_spec": r_spec,
-                "r_irc": irc_score,
-                "r_barrier": r_barrier,
-                "p_spin": -p_spin,
-                "p_extra_imag": -p_extra_imag,
-                "p_both_r": -p_both_r,
-            },
+            reward_components=reward_components,
             n_oracle_evals=n_evals,
+            v1_mw_unit=v1_mw_unit,
         )
 
     def search_and_verify_single_ended(
@@ -853,28 +1069,52 @@ class MatrixFreeSaddleVerifier:
         b_pred: np.ndarray | None = None,
         gad_steps: int = 16,
         e_r_eh: float | None = None,
+        seed_mode_mw: np.ndarray | None = None,
     ) -> tuple[MoleculeInput, VerificationResult]:
-        """Run BE-seeded GAD search then single-ended Morse index-1 + IRC verification."""
+        """Run BE-seeded or mode-seeded GAD search then single-ended Morse index-1 + IRC verification."""
+        seed_mw_in: np.ndarray | None = None
+        if seed_mode_mw is not None:
+            smw = np.asarray(seed_mode_mw, dtype=np.float64)
+            if np.all(np.isfinite(smw)) and float(np.linalg.norm(smw)) > 1.0e-12:
+                seed_mw_in = smw.reshape(mol_ts.n_atoms, 3)
+
+        verify_seed_mw: np.ndarray | None = seed_mw_in
         if gad_steps > 0 and min_interatomic_distance(mol_ts.coords_ang) >= self.cfg.min_dist_cutoff_ang:
-            seed_dir = (
-                be_change_reaction_seed(
-                    mol_ts.coords_ang,
-                    b_pred - b_r,
-                    fallback_disp=mol_ts.coords_ang - mol_r.coords_ang,
+            seed_dir = None
+            if seed_mw_in is None:
+                seed_dir = (
+                    be_change_reaction_seed(
+                        mol_ts.coords_ang,
+                        b_pred - b_r,
+                        fallback_disp=mol_ts.coords_ang - mol_r.coords_ang,
+                    )
+                    if (b_r is not None and b_pred is not None)
+                    else (mol_ts.coords_ang - mol_r.coords_ang)
                 )
-                if (b_r is not None and b_pred is not None)
-                else (mol_ts.coords_ang - mol_r.coords_ang)
-            )
-            refined, _v1, n_gad = gentlest_ascent_search(
+            refined, v1_gad, n_gad = gentlest_ascent_search(
                 self.oracle,
                 mol_ts,
                 seed_cart_dir=seed_dir,
+                seed_mode_mw=seed_mw_in,
                 n_steps=gad_steps,
                 delta_bohr=self.delta_bohr,
             )
+            if seed_mw_in is not None and v1_gad is not None:
+                cand_mw = cart_mode_to_mw(
+                    v1_gad, refined.coords_ang, atomic_masses_au(refined.atomic_numbers)
+                )
+                if float(np.linalg.norm(cand_mw)) > 1.0e-12:
+                    verify_seed_mw = cand_mw
         else:
             refined, n_gad = mol_ts, 0
-        ver = self.verify_single_ended(refined, mol_r, b_r=b_r, b_pred=b_pred, e_r_eh=e_r_eh)
+        ver = self.verify_single_ended(
+            refined,
+            mol_r,
+            b_r=b_r,
+            b_pred=b_pred,
+            e_r_eh=e_r_eh,
+            seed_mode_mw=verify_seed_mw,
+        )
         ver.n_oracle_evals += n_gad
         return refined, ver
 
@@ -903,53 +1143,55 @@ class MatrixFreeSaddleVerifier:
         sp_res = self.oracle.evaluate_batch(eval_mols, want_forces=True)
         n_evals = len(eval_mols)
         if (not bool(sp_res.converged[0])) or sp_res.forces_eh_bohr is None:
-            return VerificationResult(
-                status="scf_fail", converged=False, energy_eh=float("nan"),
-                barrier_fwd_kcal=float("nan"), barrier_rev_kcal=float("nan"),
-                grad_rms_eh_bohr=float("inf"), grad_max_eh_bohr=float("inf"),
-                min_dist_ang=min_d, nu1_cm1=0.0, nu2_cm1=0.0, n_imag=0,
-                is_index1_saddle=False, v1_cart_unit=None, irc_label="not_run",
-                irc_connected=False, irc_score=0.0, channel_key=None, channel_display=None,
-                x_p_irc_ang=None, b_p_irc=None, spin_contamination=0.0, reward=-0.8,
-                reward_components={"scf_fail": -0.8}, n_oracle_evals=n_evals,
-            )
+            return self._scf_fail_result(min_d, n_evals)
 
         e_ts = float(sp_res.energies_eh[0])
         f_ts = sp_res.forces_eh_bohr[0]
+        if (not np.isfinite(e_ts)) or (not np.all(np.isfinite(f_ts))):
+            return self._scf_fail_result(min_d, n_evals)
         g_rms = float(np.sqrt(np.mean(f_ts * f_ts)))
         g_max = float(np.max(np.abs(f_ts)))
-        s2_contam = abs(float(sp_res.s2_expectation[0]) - mol_ts.exact_s2)
+        s2_contam, s2_valid = self._extract_spin_contamination(sp_res.s2_expectation, mol_ts.exact_s2)
         ptr = 1
         if need_r:
             if not bool(sp_res.converged[ptr]):
-                return VerificationResult(
-                    status="scf_fail", converged=False, energy_eh=e_ts,
-                    barrier_fwd_kcal=float("nan"), barrier_rev_kcal=float("nan"),
-                    grad_rms_eh_bohr=g_rms, grad_max_eh_bohr=g_max,
-                    min_dist_ang=min_d, nu1_cm1=0.0, nu2_cm1=0.0, n_imag=0,
-                    is_index1_saddle=False, v1_cart_unit=None, irc_label="not_run",
-                    irc_connected=False, irc_score=0.0, channel_key=None, channel_display=None,
-                    x_p_irc_ang=None, b_p_irc=None, spin_contamination=s2_contam, reward=-0.8,
-                    reward_components={"scf_fail": -0.8}, n_oracle_evals=n_evals,
+                return self._scf_fail_result(
+                    min_d,
+                    n_evals,
+                    energy_eh=e_ts,
+                    grad_rms_eh_bohr=g_rms,
+                    grad_max_eh_bohr=g_max,
+                    spin_contamination=s2_contam,
                 )
             e_r_eh = float(sp_res.energies_eh[ptr])
             ptr += 1
         if need_p:
             if not bool(sp_res.converged[ptr]):
-                return VerificationResult(
-                    status="scf_fail", converged=False, energy_eh=e_ts,
-                    barrier_fwd_kcal=float("nan"), barrier_rev_kcal=float("nan"),
-                    grad_rms_eh_bohr=g_rms, grad_max_eh_bohr=g_max,
-                    min_dist_ang=min_d, nu1_cm1=0.0, nu2_cm1=0.0, n_imag=0,
-                    is_index1_saddle=False, v1_cart_unit=None, irc_label="not_run",
-                    irc_connected=False, irc_score=0.0, channel_key=None, channel_display=None,
-                    x_p_irc_ang=None, b_p_irc=None, spin_contamination=s2_contam, reward=-0.8,
-                    reward_components={"scf_fail": -0.8}, n_oracle_evals=n_evals,
+                return self._scf_fail_result(
+                    min_d,
+                    n_evals,
+                    energy_eh=e_ts,
+                    grad_rms_eh_bohr=g_rms,
+                    grad_max_eh_bohr=g_max,
+                    spin_contamination=s2_contam,
                 )
             e_p_eh = float(sp_res.energies_eh[ptr])
-        assert e_r_eh is not None and e_p_eh is not None
-        bar_fwd = (e_ts - e_r_eh) * HARTREE_TO_KCAL_MOL
-        bar_rev = (e_ts - e_p_eh) * HARTREE_TO_KCAL_MOL
+        if (
+            e_r_eh is None
+            or e_p_eh is None
+            or (not np.isfinite(float(e_r_eh)))
+            or (not np.isfinite(float(e_p_eh)))
+        ):
+            return self._scf_fail_result(
+                min_d,
+                n_evals,
+                energy_eh=e_ts,
+                grad_rms_eh_bohr=g_rms,
+                grad_max_eh_bohr=g_max,
+                spin_contamination=s2_contam,
+            )
+        bar_fwd = (e_ts - float(e_r_eh)) * HARTREE_TO_KCAL_MOL
+        bar_rev = (e_ts - float(e_p_eh)) * HARTREE_TO_KCAL_MOL
 
         seed_dir = mol_p.coords_ang - mol_r.coords_ang
         if self.use_exact_hessian:
@@ -961,10 +1203,18 @@ class MatrixFreeSaddleVerifier:
                 self.oracle, mol_ts, seed_cart_dir=seed_dir, n_lanczos=self.n_lanczos, delta_bohr=self.delta_bohr
             )
         n_evals += n_h
+        v1_mw_unit, v1_unit = self._canonical_mw_and_cart(mol_ts, v1_unit, spec_ok)
         nu1 = float(freqs[0]) if (spec_ok and len(freqs) >= 1) else 0.0
         nu2 = float(freqs[1]) if (spec_ok and len(freqs) >= 2) else 100.0
         n_imag = int(np.sum(freqs < -cfg.second_mode_tol_cm1)) if spec_ok else 0
-        is_index1 = bool(spec_ok and (nu1 < -cfg.imag_min_cm1) and (nu2 > -cfg.second_mode_tol_cm1))
+        is_index1 = bool(
+            spec_ok
+            and len(freqs) >= 1
+            and np.isfinite(nu1)
+            and np.isfinite(nu2)
+            and (nu1 < -cfg.imag_min_cm1)
+            and (nu2 > -cfg.second_mode_tol_cm1)
+        )
 
         irc_connected = False
         irc_score = 0.0
@@ -976,27 +1226,55 @@ class MatrixFreeSaddleVerifier:
             n_evals += n_irc
             irc_label = "double_ok" if irc_connected else "double_fail"
 
-        r_grad = float(np.exp(-g_rms / cfg.grad_scale_eh_bohr))
-        r_spec = _sigmoid((-nu1 - cfg.imag_min_cm1) / cfg.imag_scale_cm1) * _sigmoid(
-            (nu2 + cfg.second_mode_tol_cm1) / cfg.second_mode_scale_cm1
+        status = "verified_double" if (is_index1 and irc_connected) else ("non_index1" if not is_index1 else "index1_no_R")
+        is_verified = status == "verified_double"
+        grad_scale = max(float(cfg.grad_scale_eh_bohr), 1.0e-12)
+        imag_scale = max(float(cfg.imag_scale_cm1), 1.0e-12)
+        sec_scale = max(float(cfg.second_mode_scale_cm1), 1.0e-12)
+        r_grad = float(np.exp(-g_rms / grad_scale))
+        r_spec = _sigmoid((-nu1 - cfg.imag_min_cm1) / imag_scale) * _sigmoid(
+            (nu2 + cfg.second_mode_tol_cm1) / sec_scale
         )
         r_barrier = float(
             _sigmoid((min(bar_fwd, bar_rev) - cfg.min_barrier_kcal) / 5.0)
             * _sigmoid((cfg.max_barrier_kcal - max(bar_fwd, bar_rev)) / 25.0)
         )
-        p_spin = float(cfg.w_spin_penalty * max(0.0, s2_contam - 0.10))
+        p_spin = float(cfg.w_spin_penalty * max(0.0, s2_contam - 0.10)) if s2_valid else float("nan")
         p_extra_imag = float(cfg.w_extra_imag_penalty * max(0, n_imag - 1))
-        reward = (
+        b_index1 = float(cfg.index1_bonus) if is_verified else 0.0
+        b_irc = float(cfg.irc_bonus) if is_verified else 0.0
+        raw_reward = float(
             cfg.w_grad * r_grad
             + cfg.w_spec * r_spec
             + cfg.w_irc * irc_score * (0.35 + 0.65 * r_spec)
             + cfg.w_barrier * r_barrier
-            + (cfg.index1_bonus if is_index1 else 0.0)
-            + (cfg.irc_bonus if (is_index1 and irc_connected) else 0.0)
+            + b_index1
+            + b_irc
             - p_spin
             - p_extra_imag
         )
-        status = "verified_double" if (is_index1 and irc_connected) else ("non_index1" if not is_index1 else "index1_no_R")
+        reward = cap_terminal_reward(
+            raw_reward,
+            status=status,
+            converged=True,
+            is_index1_saddle=is_index1,
+            irc_label=irc_label,
+            irc_connected=irc_connected,
+            s2_valid=s2_valid,
+            allow_verified_double=True,
+        )
+        reward_components = {
+            "r_grad": r_grad,
+            "r_spec": r_spec,
+            "r_irc": irc_score,
+            "r_barrier": r_barrier,
+            "index1_bonus": b_index1,
+            "irc_bonus": b_irc,
+            "raw_reward": raw_reward,
+            "reward_capped": 1.0 if ((not is_verified) and np.isfinite(raw_reward) and raw_reward > 0.0) else 0.0,
+        }
+        if not s2_valid:
+            reward_components["s2_invalid"] = 1.0
         return VerificationResult(
             status=status, converged=True, energy_eh=e_ts,
             barrier_fwd_kcal=bar_fwd, barrier_rev_kcal=bar_rev,
@@ -1005,6 +1283,7 @@ class MatrixFreeSaddleVerifier:
             is_index1_saddle=is_index1, v1_cart_unit=v1_unit, irc_label=irc_label,
             irc_connected=irc_connected, irc_score=irc_score, channel_key=None, channel_display=None,
             x_p_irc_ang=None, b_p_irc=None, spin_contamination=s2_contam, reward=float(reward),
-            reward_components={"r_grad": r_grad, "r_spec": r_spec, "r_irc": irc_score, "r_barrier": r_barrier},
+            reward_components=reward_components,
             n_oracle_evals=n_evals,
+            v1_mw_unit=v1_mw_unit,
         )

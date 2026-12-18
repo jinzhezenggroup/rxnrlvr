@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import deque
+from typing import Any
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment, minimize
@@ -553,3 +554,476 @@ def signed_eigenvalues_to_cm1(evals_au: np.ndarray) -> np.ndarray:
     """Convert mass-weighted Hessian eigenvalues (a.u.) to signed frequencies in cm^-1."""
     arr = np.asarray(evals_au, dtype=np.float64)
     return np.sign(arr) * np.sqrt(np.abs(arr)) * AU_TO_CM1
+
+
+# ---------------------------------------------------------------------------
+# Unified [v-] unstable tangent representation (RP^(3N-7)) & M^(±1/2) metric
+# ---------------------------------------------------------------------------
+# Canonical [v-] is stored and predicted as a unit-norm vector u_mw of shape (N, 3)
+# in the Eckart mass-weighted internal subspace:
+#   sum_i sqrt(m_i) u_mw[i] = 0
+#   sum_i sqrt(m_i) (r_i - r_com) x u_mw[i] = 0
+#   ||u_mw||_2 = 1  (sign-equivalent class [u_mw] in RP^(d_int - 1))
+# Converting between mass-weighted (Lanczos / Hessian / P-RFO) and Cartesian
+# (IRC / Cartesian GAD) requires exact M^(-1/2) and M^(+1/2) scaling plus TR
+# projection (e.g. in H-transfer, M^(-1/2) amplifies H displacement by ~3.5x
+# relative to C).
+MODE_CANONICAL_METRIC: str = "mass_weighted"
+_TR_INERTIA_REL_TOL_NP: float = 1.0e-12
+_TR_INERTIA_REL_TOL_TORCH: float = 1.0e-10
+_ATOMIC_MASS_TABLE_MAX_Z: int = 118
+
+
+def canonicalize_mode_sign(mode: np.ndarray) -> np.ndarray:
+    """Return a copy of ``mode`` with a deterministic sign (largest-magnitude entry >= 0).
+
+    Strictly invariant to ``mode -> -mode`` (bit-exact in IEEE 754 for ``argmax(abs)``).
+    """
+    arr = np.asarray(mode, dtype=np.float64).copy()
+    if arr.size == 0:
+        return arr
+    flat = arr.ravel()
+    idx = int(np.argmax(np.abs(flat)))
+    if flat[idx] < 0.0:
+        arr = -arr
+    return arr
+
+
+def _project_tr_weighted_np(
+    vec: np.ndarray,
+    coords: np.ndarray,
+    weights: np.ndarray,
+) -> np.ndarray:
+    """Orthogonally project ``vec (N, 3)`` out of weighted rigid TR modes.
+
+    Enforces ``sum_i sqrt(w_i) u_i = 0`` and ``sum_i sqrt(w_i) (r_i - r_w) x u_i = 0``
+    via the exact 3x3 inertia-tensor pseudoinverse (handles linear molecules and is
+    invariant to uniform positive scaling of ``coords`` or ``weights``).
+    """
+    n_at = int(coords.shape[0])
+    if n_at <= 1:
+        return np.zeros((n_at, 3), dtype=np.float64)
+    w_tot = float(np.sum(weights))
+    w_rel = weights / w_tot
+    sqrt_w = np.sqrt(w_rel)
+    r_com = np.sum(w_rel[:, None] * coords, axis=0, keepdims=True)
+    r = coords - r_com
+    r2 = np.sum(r * r, axis=-1)
+    inertia = (
+        float(np.sum(w_rel * r2)) * np.eye(3, dtype=np.float64)
+        - np.einsum("n,ni,nj->ij", w_rel, r, r)
+    )
+    inertia = 0.5 * (inertia + inertia.T)
+    evals, evecs = np.linalg.eigh(inertia)
+    eig_max = float(evals[-1])
+    if eig_max > 1.0e-24:
+        tol = _TR_INERTIA_REL_TOL_NP * eig_max
+        inv_evals = np.where(evals > tol, 1.0 / np.maximum(evals, 1.0e-30), 0.0)
+        inv_i = (evecs * inv_evals[None, :]) @ evecs.T
+    else:
+        inv_i = None
+
+    u = vec.astype(np.float64, copy=True)
+    # Two-pass classical Gram-Schmidt projection removes cancellation when ||u_tr|| >> ||u_int||.
+    for _ in range(2):
+        t_coeff = np.sum(sqrt_w[:, None] * u, axis=0, keepdims=True)
+        u = u - sqrt_w[:, None] * t_coeff
+        if inv_i is not None:
+            ang_mom = np.sum(sqrt_w[:, None] * np.cross(r, u), axis=0)
+            omega = inv_i @ ang_mom
+            u = u - sqrt_w[:, None] * np.cross(omega[None, :], r)
+    return u
+
+
+def _validate_mode_inputs_np(
+    mode: np.ndarray,
+    coords_ang: np.ndarray,
+    masses_au: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    pos = np.asarray(coords_ang, dtype=np.float64)
+    if pos.ndim != 2 or pos.shape[1] != 3:
+        raise ValueError(f"coords_ang must have shape (N, 3), got {pos.shape}")
+    n_at = int(pos.shape[0])
+    arr = np.asarray(mode, dtype=np.float64)
+    if arr.shape != (n_at, 3):
+        if arr.size == 3 * n_at:
+            arr = arr.reshape(n_at, 3)
+        else:
+            raise ValueError(f"mode shape {arr.shape} is incompatible with n_atoms={n_at}")
+    if masses_au is None:
+        return arr, pos, None
+    m = np.asarray(masses_au, dtype=np.float64).ravel()
+    if m.shape != (n_at,):
+        raise ValueError(f"masses_au length {m.shape[0]} does not match n_atoms={n_at}")
+    if (not np.all(np.isfinite(m))) or np.any(m <= 0.0):
+        raise ValueError("masses_au must be finite and strictly positive")
+    return arr, pos, m
+
+
+def _finalize_mode_np(
+    vec: np.ndarray,
+    *,
+    normalize: bool,
+    canonicalize_sign: bool,
+    eps: float,
+) -> np.ndarray:
+    if normalize:
+        norm = float(np.linalg.norm(vec))
+        if (not np.isfinite(norm)) or norm <= eps:
+            return np.zeros_like(vec, dtype=np.float64)
+        vec = vec / norm
+    if canonicalize_sign:
+        vec = canonicalize_mode_sign(vec)
+    return vec
+
+
+def project_mode_mw(
+    mode_mw: np.ndarray,
+    coords_ang: np.ndarray,
+    masses_au: np.ndarray,
+    *,
+    normalize: bool = True,
+    canonicalize_sign: bool = False,
+    eps: float = 1.0e-12,
+) -> np.ndarray:
+    """Project a mode onto the Eckart mass-weighted internal subspace (shape ``(N, 3)``).
+
+    Satisfies ``sum_i sqrt(m_i) u_i = 0`` and ``sum_i sqrt(m_i) (r_i - r_com) x u_i = 0``.
+    Leave ``canonicalize_sign=False`` for strict ``+O(3)`` equivariance (including reflections).
+    Returns zeros when ``normalize=True`` and the projected norm is ``<= eps`` (e.g. pure TR
+    or ``N <= 1``).
+    """
+    arr, pos, m = _validate_mode_inputs_np(mode_mw, coords_ang, masses_au)
+    assert m is not None
+    proj = _project_tr_weighted_np(arr, pos, m)
+    return _finalize_mode_np(proj, normalize=normalize, canonicalize_sign=canonicalize_sign, eps=eps)
+
+
+def project_mode_cart(
+    mode_cart: np.ndarray,
+    coords_ang: np.ndarray,
+    *,
+    normalize: bool = True,
+    canonicalize_sign: bool = False,
+    eps: float = 1.0e-12,
+) -> np.ndarray:
+    """Project a mode onto the unweighted Cartesian internal subspace (shape ``(N, 3)``).
+
+    Satisfies ``sum_i v_i = 0`` and ``sum_i (r_i - r_mean) x v_i = 0``, matching the subspace
+    used by unweighted Cartesian GAD.
+    """
+    arr, pos, _ = _validate_mode_inputs_np(mode_cart, coords_ang, None)
+    unit_w = np.ones(pos.shape[0], dtype=np.float64)
+    proj = _project_tr_weighted_np(arr, pos, unit_w)
+    return _finalize_mode_np(proj, normalize=normalize, canonicalize_sign=canonicalize_sign, eps=eps)
+
+
+def mw_mode_to_cart(
+    mode_mw: np.ndarray,
+    coords_ang: np.ndarray,
+    masses_au: np.ndarray,
+    *,
+    project_cart_tr: bool = True,
+    normalize: bool = True,
+    canonicalize_sign: bool = False,
+    eps: float = 1.0e-12,
+) -> np.ndarray:
+    """Convert a mass-weighted mode ``u_mw`` to a Cartesian displacement via ``M^(-1/2)``.
+
+    First projects ``mode_mw`` onto the Eckart MW internal subspace so rigid TR contamination
+    cannot leak through ``M^(-1/2)``.
+    - ``project_cart_tr=True`` (default): additionally projects out unweighted Cartesian TR
+      modes (``P_cart M^(-1/2) u_mw``), matching Cartesian GAD's internal subspace.
+    - ``project_cart_tr=False``: retains the Eckart Cartesian displacement
+      (``sum_i m_i v_i = 0``, ``sum_i m_i (r_i - r_com) x v_i = 0``), matching normal-mode
+      IRC displacements and ``VerificationResult.v1_cart_unit``.
+    """
+    arr, pos, m = _validate_mode_inputs_np(mode_mw, coords_ang, masses_au)
+    assert m is not None
+    u_mw = _project_tr_weighted_np(arr, pos, m)
+    v_cart = u_mw / np.sqrt(m)[:, None]
+    if project_cart_tr:
+        v_cart = _project_tr_weighted_np(v_cart, pos, np.ones(pos.shape[0], dtype=np.float64))
+    return _finalize_mode_np(v_cart, normalize=normalize, canonicalize_sign=canonicalize_sign, eps=eps)
+
+
+def cart_mode_to_mw(
+    mode_cart: np.ndarray,
+    coords_ang: np.ndarray,
+    masses_au: np.ndarray,
+    *,
+    normalize: bool = True,
+    canonicalize_sign: bool = False,
+    eps: float = 1.0e-12,
+) -> np.ndarray:
+    """Convert a Cartesian displacement ``v_cart`` to a mass-weighted mode via ``P_mw M^(+1/2)``.
+
+    Exact inverse (up to normalization) of :func:`mw_mode_to_cart` for both
+    ``project_cart_tr=True`` and ``project_cart_tr=False``, because ``M^(+1/2)`` maps every
+    rigid Cartesian TR mode into the kernel of the Eckart MW projector ``P_mw``.
+    """
+    arr, pos, m = _validate_mode_inputs_np(mode_cart, coords_ang, masses_au)
+    assert m is not None
+    u_mw = _project_tr_weighted_np(arr * np.sqrt(m)[:, None], pos, m)
+    return _finalize_mode_np(u_mw, normalize=normalize, canonicalize_sign=canonicalize_sign, eps=eps)
+
+
+def mode_alignment_loss(
+    u_pred: np.ndarray,
+    u_target: np.ndarray,
+    *,
+    normalize: bool = True,
+    eps: float = 1.0e-12,
+) -> float:
+    """Sign-invariant projective tangent loss ``L_mode = 1 - <u_pred, u_target>^2`` in ``[0, 1]``.
+
+    Invariant to ``u_pred -> -u_pred``, ``u_target -> -u_target``, and shared ``O(3)``
+    rotations/reflections. Returns ``1.0`` when either input has norm ``<= eps``.
+    """
+    p = np.asarray(u_pred, dtype=np.float64).ravel()
+    t = np.asarray(u_target, dtype=np.float64).ravel()
+    if p.shape != t.shape:
+        raise ValueError(f"u_pred shape {p.shape} does not match u_target shape {t.shape}")
+    if p.size == 0:
+        return 1.0
+    if normalize:
+        pn = float(np.linalg.norm(p))
+        tn = float(np.linalg.norm(t))
+        if (not np.isfinite(pn)) or (not np.isfinite(tn)) or pn <= eps or tn <= eps:
+            return 1.0
+        cos = float(np.dot(p, t) / (pn * tn))
+    else:
+        cos = float(np.dot(p, t))
+        if not np.isfinite(cos):
+            return 1.0
+    cos = float(np.clip(cos, -1.0, 1.0))
+    return float(max(0.0, 1.0 - cos * cos))
+
+
+def atomic_masses_au_torch(
+    atomic_numbers: Any,
+    *,
+    mask: Any | None = None,
+    dtype: Any | None = None,
+) -> Any:
+    """Look up atomic masses in electron masses (a.u.) for a Torch tensor of atomic numbers.
+
+    Lazily imports ``torch`` so ``geometry.py`` remains usable in torch-free ``xtbflow-qc``.
+    Padded/masked positions (``Z <= 0`` or ``mask == False``) are set to ``1.0`` to prevent
+    division-by-zero / ``NaN`` gradients.
+    """
+    import torch
+
+    out_dtype = dtype if dtype is not None else torch.float32
+    table_vals = [1.0] + [
+        ATOMIC_MASS_AMU.get(z, float(z) * 2.0) * AMU_TO_ELECTRON_MASS
+        for z in range(1, _ATOMIC_MASS_TABLE_MAX_Z + 1)
+    ]
+    table = torch.tensor(table_vals, device=atomic_numbers.device, dtype=out_dtype)
+    z_idx = atomic_numbers.to(torch.long).clamp(0, _ATOMIC_MASS_TABLE_MAX_Z)
+    masses = table[z_idx]
+    if mask is not None:
+        masses = torch.where(mask.to(torch.bool), masses, torch.ones_like(masses))
+    return masses
+
+
+def project_mode_tr_torch(
+    mode: Any,
+    coords: Any,
+    *,
+    masses: Any | None = None,
+    mask: Any | None = None,
+    normalize: bool = True,
+    detach_frame: bool = True,
+    eps: float = 1.0e-12,
+) -> Any:
+    """Batched differentiable TR projection for ``mode, coords`` of shape ``(..., N, 3)``.
+
+    - When ``masses`` (shape ``(..., N)``) is provided, applies Eckart mass-weighted TR
+      projection (``sum_i sqrt(m_i) u_i = 0``, ``sum_i sqrt(m_i) (r_i - r_com) x u_i = 0``).
+    - When ``masses is None``, applies unweighted Cartesian TR projection.
+    - When ``detach_frame=True`` (default), the 3x3 inertia-tensor pseudoinverse is built in
+      ``float64`` inside ``torch.no_grad()`` so degenerate inertia tensors (linear molecules,
+      spherical tops) never produce ``NaN`` gradients.
+    - Strictly ``+O(3)``-equivariant (including reflections) and translation-invariant.
+    """
+    import torch
+
+    dtype = mode.dtype
+    device = mode.device
+    m_bool = (
+        mask.to(dtype=torch.bool, device=device)
+        if mask is not None
+        else torch.ones(mode.shape[:-1], dtype=torch.bool, device=device)
+    )
+    m_f = m_bool.to(dtype)[..., None]
+
+    pos_src = coords.detach() if detach_frame else coords
+    if masses is None:
+        w_src = m_bool.to(torch.float64)
+    else:
+        w_raw = masses.detach() if detach_frame else masses
+        w_src = torch.where(m_bool, w_raw.to(torch.float64).clamp_min(1.0e-30), torch.zeros_like(w_raw, dtype=torch.float64))
+
+    def _build_frame(
+        pos_in: Any, w_in: Any
+    ) -> tuple[Any, Any, Any]:
+        pos64 = pos_in.to(torch.float64)
+        w_tot = w_in.sum(dim=-1, keepdim=True).clamp_min(1.0e-30)
+        w_rel = torch.where(m_bool, w_in / w_tot, torch.zeros_like(w_in))
+        sqrt_w = torch.where(
+            m_bool,
+            torch.sqrt(w_rel.clamp_min(1.0e-30)),
+            torch.zeros_like(w_rel),
+        )
+        r_com = (w_rel[..., None] * pos64).sum(dim=-2, keepdim=True)
+        r_rel = (pos64 - r_com) * m_bool.to(torch.float64)[..., None]
+        r2 = (r_rel * r_rel).sum(dim=-1)
+        eye3 = torch.eye(3, device=device, dtype=torch.float64)
+        trace_part = (w_rel * r2).sum(dim=-1)[..., None, None] * eye3
+        outer_part = torch.einsum("...n,...ni,...nj->...ij", w_rel, r_rel, r_rel)
+        inertia = 0.5 * ((trace_part - outer_part) + (trace_part - outer_part).transpose(-1, -2))
+        evals, evecs = torch.linalg.eigh(inertia)
+        eig_max = evals[..., -1:]
+        tol = _TR_INERTIA_REL_TOL_TORCH * eig_max
+        keep = (evals > tol) & (eig_max > 1.0e-24)
+        inv_evals = torch.where(keep, 1.0 / evals.clamp_min(1.0e-30), torch.zeros_like(evals))
+        inv_i = torch.einsum("...ij,...j,...kj->...ik", evecs, inv_evals, evecs)
+        return sqrt_w.to(dtype)[..., None], r_rel.to(dtype), inv_i.to(dtype)
+
+    if detach_frame:
+        with torch.no_grad():
+            sqrt_w, r_rel, inv_i = _build_frame(pos_src, w_src)
+    else:
+        sqrt_w, r_rel, inv_i = _build_frame(pos_src, w_src)
+
+    u = mode * m_f
+    for _ in range(2):
+        t_coeff = (sqrt_w * u).sum(dim=-2, keepdim=True)
+        u = (u - sqrt_w * t_coeff) * m_f
+        ang_mom = (sqrt_w * torch.cross(r_rel, u, dim=-1)).sum(dim=-2)
+        omega = torch.einsum("...ij,...j->...i", inv_i, ang_mom)
+        omega_exp = omega.unsqueeze(-2).expand_as(r_rel)
+        u = (u - sqrt_w * torch.cross(omega_exp, r_rel, dim=-1)) * m_f
+
+    if normalize:
+        sq = (u * u).sum(dim=(-2, -1), keepdim=True)
+        eps2 = float(eps) * float(eps)
+        norm = torch.sqrt(sq + eps2)
+        u = torch.where(sq > eps2, u / norm, torch.zeros_like(u))
+    return u * m_f
+
+
+def mw_mode_to_cart_torch(
+    mode_mw: Any,
+    coords: Any,
+    masses: Any,
+    *,
+    mask: Any | None = None,
+    project_cart_tr: bool = True,
+    normalize: bool = True,
+    detach_frame: bool = True,
+    eps: float = 1.0e-12,
+) -> Any:
+    """Batched Torch counterpart of :func:`mw_mode_to_cart` for ``(..., N, 3)`` tensors."""
+    import torch
+
+    u_mw = project_mode_tr_torch(
+        mode_mw, coords, masses=masses, mask=mask, normalize=False, detach_frame=detach_frame, eps=eps
+    )
+    m_bool = (
+        mask.to(dtype=torch.bool, device=mode_mw.device)
+        if mask is not None
+        else torch.ones(mode_mw.shape[:-1], dtype=torch.bool, device=mode_mw.device)
+    )
+    m_safe = torch.where(m_bool, masses.to(mode_mw.dtype).clamp_min(1.0e-30), torch.ones_like(masses, dtype=mode_mw.dtype))
+    v_cart = u_mw / torch.sqrt(m_safe)[..., None]
+    if project_cart_tr:
+        return project_mode_tr_torch(
+            v_cart, coords, masses=None, mask=mask, normalize=normalize, detach_frame=detach_frame, eps=eps
+        )
+    v_cart = v_cart * m_bool.to(mode_mw.dtype)[..., None]
+    if normalize:
+        sq = (v_cart * v_cart).sum(dim=(-2, -1), keepdim=True)
+        eps2 = float(eps) * float(eps)
+        norm = torch.sqrt(sq + eps2)
+        v_cart = torch.where(sq > eps2, v_cart / norm, torch.zeros_like(v_cart))
+    return v_cart * m_bool.to(mode_mw.dtype)[..., None]
+
+
+def cart_mode_to_mw_torch(
+    mode_cart: Any,
+    coords: Any,
+    masses: Any,
+    *,
+    mask: Any | None = None,
+    normalize: bool = True,
+    detach_frame: bool = True,
+    eps: float = 1.0e-12,
+) -> Any:
+    """Batched Torch counterpart of :func:`cart_mode_to_mw` for ``(..., N, 3)`` tensors."""
+    import torch
+
+    m_bool = (
+        mask.to(dtype=torch.bool, device=mode_cart.device)
+        if mask is not None
+        else torch.ones(mode_cart.shape[:-1], dtype=torch.bool, device=mode_cart.device)
+    )
+    m_safe = torch.where(m_bool, masses.to(mode_cart.dtype).clamp_min(1.0e-30), torch.ones_like(masses, dtype=mode_cart.dtype))
+    u_mw = mode_cart * torch.sqrt(m_safe)[..., None]
+    return project_mode_tr_torch(
+        u_mw, coords, masses=masses, mask=mask, normalize=normalize, detach_frame=detach_frame, eps=eps
+    )
+
+
+def mode_alignment_loss_torch(
+    u_pred: Any,
+    u_target: Any,
+    mask: Any | None = None,
+    *,
+    valid_mask: Any | None = None,
+    normalize: bool = True,
+    reduction: str = "mean",
+    eps: float = 1.0e-12,
+) -> Any:
+    """Batched sign-invariant projective loss ``1 - <u_pred, u_target>^2`` (``NaN``-free).
+
+    ``u_pred`` and ``u_target`` have shape ``(..., N, 3)`` in the same metric (canonical:
+    ``mass_weighted``). Optional ``mask`` has shape ``(..., N)``; optional ``valid_mask`` has
+    shape ``(...)`` marking samples that carry a valid tangent target.
+    ``reduction`` is ``"mean"`` or ``"none"``.
+    """
+    import torch
+
+    if reduction not in {"mean", "none"}:
+        raise ValueError(f"Unsupported reduction {reduction!r}; expected 'mean' or 'none'")
+    dtype = u_pred.dtype
+    p = u_pred
+    t = u_target.to(device=u_pred.device, dtype=dtype)
+    if mask is not None:
+        m_f = mask.to(device=u_pred.device, dtype=dtype)[..., None]
+        p = p * m_f
+        t = t * m_f
+    dot = (p * t).sum(dim=(-2, -1))
+    if normalize:
+        eps2 = float(eps) * float(eps)
+        p_sq = (p * p).sum(dim=(-2, -1))
+        t_sq = (t * t).sum(dim=(-2, -1))
+        denom = torch.sqrt(p_sq + eps2) * torch.sqrt(t_sq + eps2)
+        both_pos = (p_sq > eps2) & (t_sq > eps2)
+        cos = torch.where(both_pos, dot / denom, torch.zeros_like(dot))
+    else:
+        cos = dot
+    cos = cos.clamp(-1.0, 1.0)
+    per_item = (1.0 - cos * cos).clamp(0.0, 1.0)
+
+    if valid_mask is not None:
+        vm = valid_mask.to(device=u_pred.device, dtype=dtype)
+        if reduction == "none":
+            return per_item * vm
+        denom_v = vm.sum()
+        return (per_item * vm).sum() / denom_v.clamp_min(1.0)
+
+    if reduction == "none":
+        return per_item
+    return per_item.mean()
