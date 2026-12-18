@@ -315,7 +315,14 @@ def verify_dual_lock_and_load(
     queue_data = json.loads(queue_bytes.decode("utf-8"))
     if not isinstance(queue_data, dict) or not isinstance(queue_data.get("candidates"), list):
         raise ValueError(f"Invalid blind queue JSON: {queue_path}")
-    cand_by_uuid = {str(c["candidate_uuid"]): c for c in queue_data["candidates"]}
+    cand_by_uuid: dict[str, dict[str, Any]] = {}
+    for i, c in enumerate(queue_data["candidates"]):
+        if not isinstance(c, dict) or not isinstance(c.get("candidate_uuid"), str) or not c["candidate_uuid"].strip():
+            raise ValueError(f"Invalid candidate[{i}] missing candidate_uuid in {queue_path}")
+        u = str(c["candidate_uuid"])
+        if u in cand_by_uuid:
+            raise ValueError(f"Duplicate candidate_uuid {u!r} in blind queue {queue_path}")
+        cand_by_uuid[u] = c
     queue_uuids = set(cand_by_uuid.keys())
 
     # Verify BOTH tracks before touching mapping_key_path!
@@ -343,6 +350,16 @@ def verify_dual_lock_and_load(
         raise FileNotFoundError(f"Arm mapping key JSON not found: {mapping_key_path}")
     key_bytes = mapping_key_path.read_bytes()
     key_sha = sha256_bytes(key_bytes)
+    key_sidecar = Path(f"{mapping_key_path}.sha256")
+    key_sidecar_verified = False
+    if key_sidecar.is_file():
+        locked_key_sha = _read_sidecar_sha256(key_sidecar)
+        if locked_key_sha != key_sha:
+            raise ValueError(
+                f"Dual-lock REJECTED: SHA-256 tamper/mismatch on mapping key {mapping_key_path}: "
+                f"lockfile={locked_key_sha} actual={key_sha}"
+            )
+        key_sidecar_verified = True
     mapping_key = json.loads(key_bytes.decode("utf-8"))
     if not isinstance(mapping_key, dict):
         raise ValueError(f"Mapping key {mapping_key_path} must be a JSON object")
@@ -378,6 +395,7 @@ def verify_dual_lock_and_load(
             "decode_start_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
             "queue_sha256": queue_sha,
             "mapping_key_sha256": key_sha,
+            "mapping_key_sidecar_verified": key_sidecar_verified,
             "gpu4pyscf": lock_a,
             "generativeqc": lock_b,
         },
@@ -412,7 +430,9 @@ def load_world_c_and_train_info(
             else:
                 wc_arms_obj = raw
 
-    if train_runs_dir is not None and train_runs_dir.is_dir():
+    if train_runs_dir is not None:
+        if not train_runs_dir.is_dir():
+            raise FileNotFoundError(f"--train-runs-dir not found or not a directory: {train_runs_dir}")
         for fp in sorted(train_runs_dir.glob("**/arm_*_summary.json")):
             d = json.loads(fp.read_text(encoding="utf-8"))
             if isinstance(d, dict) and d.get("arm") and d.get("oracle_calls_used") is not None:
@@ -429,7 +449,9 @@ def load_world_c_and_train_info(
         else:
             fp = Path(spec)
             d = json.loads(fp.read_text(encoding="utf-8"))
-            arm_label = str(d.get("arm", fp.stem))
+            base_arm = str(d.get("arm", fp.stem))
+            tag = d.get("tag")
+            arm_label = f"{base_arm}_{tag}" if tag else base_arm
             c_train[arm_label] = int(d["oracle_calls_used"])
 
     return wc_arms_obj, c_train
@@ -623,9 +645,18 @@ def compute_six_way_verdict(
                 entry = p_vs_a.get(arm_n)
                 if not isinstance(entry, dict):
                     continue
-                blk = entry.get("K=4") or next(
-                    (entry[k] for k in sorted(entry) if k.startswith("K=")), None
-                )
+                blk = entry.get("K=4")
+                if blk is None:
+                    k_numeric: list[tuple[int, str]] = []
+                    for k_name in entry:
+                        if isinstance(k_name, str) and k_name.startswith("K="):
+                            try:
+                                k_numeric.append((int(k_name[2:]), k_name))
+                            except ValueError:
+                                continue
+                    if k_numeric:
+                        k_numeric.sort(key=lambda t: t[0], reverse=True)
+                        blk = entry[k_numeric[0][1]]
                 if not isinstance(blk, dict):
                     continue
                 mcn = blk.get("mcnemar_ge_1_channel") or blk.get("mcnemar_ge_1")
@@ -657,6 +688,18 @@ def compute_six_way_verdict(
         "D_vs_E_ci90": d_vs_e["tost_equivalence_ge_1"]["ci90"] if d_vs_e is not None else None,
         "D_better_than_A": _better(d_arm, "A") if (d_arm in arms_present and has_a) else None,
         "D_better_than_C": _better(d_arm, "C") if (d_arm in arms_present and "C" in arms_present) else None,
+        "D_better_than_E": (
+            bool(
+                d_vs_e is not None
+                and d_vs_e["bootstrap_ge_1"]["delta"] is not None
+                and d_vs_e["bootstrap_ge_1"]["delta"] < 0.0
+                and d_vs_e["bootstrap_ge_1"]["ci95"][1] is not None
+                and d_vs_e["bootstrap_ge_1"]["ci95"][1] < 0.0
+                and d_vs_e.get("mcnemar_p_lt_005_ge_1") is True
+            )
+            if (d_arm in arms_present and "E" in arms_present)
+            else None
+        ),
         "E_better_than_D": _better("E", d_arm) if ("E" in arms_present and d_arm in arms_present) else None,
         "E_better_than_A": _better("E", "A") if ("E" in arms_present and has_a) else None,
         "F_all_reference_arms_present": f_all_present,
@@ -710,8 +753,8 @@ def compute_six_way_verdict(
                 if p is None:
                     no_dft_gain_on_online = False
                     break
-                d_val = p["bootstrap_ge_1"]["delta"]
-                if d_val is None or d_val > float(delta_eq):
+                hi95 = p["bootstrap_ge_1"]["ci95"][1]
+                if hi95 is None or hi95 > float(delta_eq):
                     no_dft_gain_on_online = False
                     break
             if no_dft_gain_on_online:
@@ -1074,7 +1117,7 @@ def decode_single_track(
         # First-success cumulative cost curve
         km_curve = max_k_by_arm[arm]
         curve: list[dict[str, Any]] = []
-        for kk in range(1, min(km_curve, 16) + 1):
+        for kk in range(1, min(km_curve, 64) + 1):
             blk = by_k.get(f"K={kk}") or _eval_arm_k(arm, kk)
             curve.append(
                 {

@@ -297,34 +297,47 @@ def test_audit_rejects_mapping_key_and_forbidden_fields(tmp_path: Path) -> None:
     _, _, c0 = _make_queue_candidate("00000000-0000-4000-8000-000000000001")
 
     # 1. Forbidden filename
+    qs = "blind-quantum-audit-queue/v1"
+    # 1. Forbidden filename (and symlink to forbidden filename)
     p_name = tmp_path / "v3_1_arm_mapping_key.json"
-    p_name.write_text(json.dumps({"candidates": [c0]}), encoding="utf-8")
+    p_name.write_text(json.dumps({"schema": qs, "candidates": [c0]}), encoding="utf-8")
     with pytest.raises(ValueError, match="mapping_key"):
         audit_mod.load_and_validate_blind_queue(p_name)
+    p_sym = tmp_path / "safe_name.json"
+    p_sym.symlink_to(p_name)
+    with pytest.raises(ValueError, match="mapping_key"):
+        audit_mod.load_and_validate_blind_queue(p_sym)
+
+    # 1b. Non-queue schema rejected
+    p_bad_sch = tmp_path / "world_c_arm.json"
+    p_bad_sch.write_text(json.dumps({"schema": "rxnrlvr-v3-1-world-c-arm/v1", "candidates": [c0]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="schema"):
+        audit_mod.load_and_validate_blind_queue(p_bad_sch)
 
     # 2. Forbidden top-level key uuid_to_members
     p_top = tmp_path / "innocent_queue.json"
-    p_top.write_text(json.dumps({"candidates": [c0], "uuid_to_members": {}}), encoding="utf-8")
+    p_top.write_text(json.dumps({"schema": qs, "candidates": [c0], "uuid_to_members": {}}), encoding="utf-8")
     with pytest.raises(ValueError, match="uuid_to_members"):
         audit_mod.load_and_validate_blind_queue(p_top)
 
-    # 3. Forbidden candidate key arm
-    c_bad = dict(c0, arm="D1")
-    p_cand = tmp_path / "bad_cand.json"
-    p_cand.write_text(json.dumps({"candidates": [c_bad]}), encoding="utf-8")
-    with pytest.raises(ValueError, match="arm"):
-        audit_mod.load_and_validate_blind_queue(p_cand)
+    # 3. Forbidden candidate keys (arm, source_arm, arm_label, k_index, parent_rank, method, discovered_by)
+    for bad_k in ("arm", "source_arm", "arm_label", "k_index", "parent_rank", "method", "discovered_by"):
+        p_cand = tmp_path / f"bad_{bad_k}.json"
+        p_cand.write_text(json.dumps({"schema": qs, "candidates": [dict(c0, **{bad_k: "x"})]}), encoding="utf-8")
+        with pytest.raises(ValueError, match="forbidden"):
+            audit_mod.load_and_validate_blind_queue(p_cand)
 
-    # 4. Missing explicit charge / uhf
-    c_noq = {k: v for k, v in c0.items() if k != "charge"}
-    p_noq = tmp_path / "noq.json"
-    p_noq.write_text(json.dumps({"candidates": [c_noq]}), encoding="utf-8")
-    with pytest.raises(ValueError, match="charge"):
-        audit_mod.load_and_validate_blind_queue(p_noq)
+    # 4. Missing / invalid charge or uhf
+    for bad_fields in ({"charge": None}, {"charge": "nan_str"}, {"uhf": None}, {"uhf": 1.5}, {"uhf": -1}, {"uhf": True}):
+        c_inv = dict(c0, **bad_fields)
+        p_inv = tmp_path / f"inv_{next(iter(bad_fields))}.json"
+        p_inv.write_text(json.dumps({"schema": qs, "candidates": [c_inv]}), encoding="utf-8")
+        with pytest.raises(ValueError, match="charge|uhf"):
+            audit_mod.load_and_validate_blind_queue(p_inv)
 
     # 5. Duplicate candidate_uuid
     p_dup = tmp_path / "dup.json"
-    p_dup.write_text(json.dumps({"candidates": [c0, dict(c0)]}), encoding="utf-8")
+    p_dup.write_text(json.dumps({"schema": qs, "candidates": [c0, dict(c0)]}), encoding="utf-8")
     with pytest.raises(ValueError, match="Duplicate"):
         audit_mod.load_and_validate_blind_queue(p_dup)
 
@@ -942,3 +955,160 @@ def test_decode_end_to_end_and_cross_engine_concordance(tmp_path: Path) -> None:
     )
     _, ct = decode_mod.load_world_c_and_train_info(ev_path, None, None)
     assert ct["D1"] == 44500 and ct["D1_offline"] == 0
+
+
+def test_review_130_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regressions for all bugs caught in read-only review #130."""
+    from rxnrlvr.geometry import canonicalize_mode_sign
+
+    # #4: _canonicalize_mode_sign matches geometry.canonicalize_mode_sign (argmax(abs) >= 0)
+    v = np.array([0.05, -0.99, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    got = np.asarray(audit_mod._canonicalize_mode_sign(v, 2), dtype=np.float64).ravel()
+    ref = canonicalize_mode_sign((v / np.linalg.norm(v)).reshape(2, 3)).ravel()
+    assert float(np.dot(got, ref)) == pytest.approx(1.0, abs=1e-12)
+
+    # #1 & #5 & #8: JSONL resume truncation, 0-byte file, accounting preservation, max_candidates fingerprint
+    rec, ora0, c1 = _make_queue_candidate("00000000-0000-4000-8000-000000000201", seed=0, k_min=1)
+    _, _, c2 = _make_queue_candidate("00000000-0000-4000-8000-000000000202", seed=0, k_min=2)
+    q_path = tmp_path / "q2.json"
+    q_sha = _write_json_with_sha(
+        q_path, {"schema": "blind-quantum-audit-queue/v1", "candidates": [c1, c2]}, with_sidecar=False
+    )
+
+    # 0-byte JSONL file on --resume writes meta header and succeeds on subsequent --resume
+    out_z = tmp_path / "zero.json"
+    jsonl_z = out_z.with_suffix(".jsonl")
+    jsonl_z.write_bytes(b"")
+    m_z1 = _TrackMockOracle(ora0, track="gpu4pyscf")
+    audit_mod.run_audit(["--track", "gpu4pyscf", "--queue-json", str(q_path), "--out-json", str(out_z), "--resume"], oracle_override=m_z1)
+    rep_z1 = json.loads(out_z.read_text(encoding="utf-8"))
+    assert rep_z1["accounting"]["n_hessian_calls"] > 0
+    assert jsonl_z.read_text(encoding="utf-8").splitlines()[0].startswith('{"_type": "meta"')
+
+    # Second --resume preserves n_hessian_calls, n_cache_hits, and wall_sec with 0 new calls
+    m_z2 = _TrackMockOracle(ora0, track="gpu4pyscf")
+    audit_mod.run_audit(["--track", "gpu4pyscf", "--queue-json", str(q_path), "--out-json", str(out_z), "--resume"], oracle_override=m_z2)
+    rep_z2 = json.loads(out_z.read_text(encoding="utf-8"))
+    assert m_z2.total_calls == 0
+    assert rep_z2["accounting"]["n_hessian_calls"] == rep_z1["accounting"]["n_hessian_calls"]
+    assert rep_z2["wall_sec"] >= sum(float(v["wall_sec"]) for v in rep_z1["verdicts"])
+
+    # Truncated trailing partial line (no \n) is truncated cleanly and next resume succeeds
+    out_t = tmp_path / "trunc.json"
+    jsonl_t = out_t.with_suffix(".jsonl")
+    valid_lines = jsonl_z.read_text(encoding="utf-8").splitlines(keepends=True)
+    # Keep meta + c1 only, then append garbage partial line without trailing newline
+    jsonl_t.write_bytes(valid_lines[0].encode("utf-8") + valid_lines[1].encode("utf-8") + b'{"_type": "verdict", "broken')
+    m_t1 = _TrackMockOracle(ora0, track="gpu4pyscf")
+    audit_mod.run_audit(["--track", "gpu4pyscf", "--queue-json", str(q_path), "--out-json", str(out_t), "--resume"], oracle_override=m_t1)
+    assert json.loads(out_t.read_text(encoding="utf-8"))["n_verdicts"] == 2
+    # Must survive a SECOND --resume (no concatenated garbage line!)
+    m_t2 = _TrackMockOracle(ora0, track="gpu4pyscf")
+    audit_mod.run_audit(["--track", "gpu4pyscf", "--queue-json", str(q_path), "--out-json", str(out_t), "--resume"], oracle_override=m_t2)
+    assert m_t2.total_calls == 0
+
+    # #8: changing --max-candidates fails --resume fingerprint check
+    with pytest.raises(ValueError, match="fingerprint mismatch"):
+        audit_mod.run_audit(
+            ["--track", "gpu4pyscf", "--queue-json", str(q_path), "--max-candidates", "1", "--out-json", str(out_t), "--resume"],
+            oracle_override=_TrackMockOracle(ora0, track="gpu4pyscf"),
+        )
+
+    # #2: merge_shard_files rejects dry_run=True, cross_fallback_allowed=True, and mismatched thresholds
+    base_sh = json.loads(out_z.read_text(encoding="utf-8"))
+    base_sh["sharding"] = {"merged": False, "shard_idx": 0, "num_shards": 2}
+    base_sh["verdicts"] = [base_sh["verdicts"][0]]
+    sh1 = json.loads(json.dumps(base_sh))
+    sh1["sharding"] = {"merged": False, "shard_idx": 1, "num_shards": 2}
+    sh1["verdicts"] = [json.loads(out_z.read_text(encoding="utf-8"))["verdicts"][1]]
+    p_s0, p_s1 = tmp_path / "ms0.json", tmp_path / "ms1.json"
+    p_s0.write_text(json.dumps(base_sh), encoding="utf-8")
+
+    for bad_patch, match in (
+        ({"dry_run": True}, "dry_run"),
+        ({"cross_fallback_allowed": True}, "cross_fallback_allowed"),
+        ({"thresholds": {"ts_nu2_min_cm1": -999.0}}, "thresholds"),
+    ):
+        bad_s = json.loads(json.dumps(sh1))
+        bad_s.update(bad_patch)
+        p_s1.write_text(json.dumps(bad_s), encoding="utf-8")
+        with pytest.raises(ValueError, match=match):
+            audit_mod.merge_shard_files([p_s0, p_s1], tmp_path / "m_bad.json")
+
+    # Weighted warm_call_sec_mean across shards (10 calls @ 1.0s + 1 call @ 12.0s -> 2.0s, not 6.5s)
+    w_s0 = json.loads(json.dumps(base_sh))
+    w_s1 = json.loads(json.dumps(sh1))
+    w_s0["accounting"].update({"uncached_calls": 11, "n_hessian_calls": 0, "n_hvp_calls": 0, "cold_call_sec": 5.0, "warm_call_sec_mean": 1.0})
+    w_s1["accounting"].update({"uncached_calls": 2, "n_hessian_calls": 0, "n_hvp_calls": 0, "cold_call_sec": 5.0, "warm_call_sec_mean": 12.0})
+    p_s0.write_text(json.dumps(w_s0), encoding="utf-8")
+    p_s1.write_text(json.dumps(w_s1), encoding="utf-8")
+    merged_w = audit_mod.merge_shard_files([p_s0, p_s1], tmp_path / "m_ok.json")
+    assert merged_w["accounting"]["warm_call_sec_mean"] == pytest.approx(2.0)
+
+    # #5: mid-PRFO budget error records dft_calls_optts_hess >= dft_calls_uncached
+    tiny = _TrackMockOracle(ora0, track="gpu4pyscf", max_calls=1)
+    v_bud = audit_mod.audit_single_candidate(
+        tiny, c1, expected_track="gpu4pyscf", priority_rank=0, shard_idx=0, hessian_method="analytic"
+    )
+    assert v_bud["budget_exhausted"] is True and v_bud["dft_calls_optts_hess"] >= v_bud["dft_calls_uncached"] >= 1
+
+    # #6: bare --train-summary honors tag; missing --train-runs-dir raises FileNotFoundError
+    ts_on = tmp_path / "arm_D1_summary.json"
+    ts_off = tmp_path / "arm_D1_offline_summary.json"
+    ts_on.write_text(json.dumps({"arm": "D1", "oracle_calls_used": 45000}), encoding="utf-8")
+    ts_off.write_text(json.dumps({"arm": "D1", "tag": "offline", "oracle_calls_used": 0}), encoding="utf-8")
+    _, ct_bare = decode_mod.load_world_c_and_train_info(None, [str(ts_on), str(ts_off)], None)
+    assert ct_bare["D1"] == 45000 and ct_bare["D1_offline"] == 0
+    with pytest.raises(FileNotFoundError, match="train-runs-dir"):
+        decode_mod.load_world_c_and_train_info(None, None, tmp_path / "does_not_exist")
+
+    # #7: PIVOT_VERIFIER requires ci95[1] <= delta_eq (wide CI with delta=+0.08 -> INCONCLUSIVE)
+    n_p = 40
+    a_vec = [1] * 12 + [0] * 10 + [0] * 18
+    d_vec = [1] * 12 + [1] * 6 + [0] * 4 + [0] * 18  # delta=+0.15, or construct noisy delta=+0.05 with huge CI
+    a_noisy = [1] * 10 + [0] * 10 + [1] * 8 + [0] * 12
+    d_noisy = [1] * 10 + [1] * 10 + [0] * 8 + [0] * 12  # 10 only-D, 8 only-A -> delta=+0.05, CI95 spans ~[-0.15, +0.25]
+    r_pv = _run_synthetic_verdict(
+        {"A": a_noisy, "D1": d_noisy, "E": d_noisy, "C": a_noisy},
+        online_sig_arms=["D1"],
+        delta_eq=0.10,
+    )
+    assert r_pv["six_way_verdict"]["verdict"] == "INCONCLUSIVE"
+    assert "D_better_than_E" in r_pv["six_way_verdict"]["diagnostics"]
+
+    # Minor: duplicate UUID in queue.json rejected by verify_dual_lock_and_load; tampered mapping_key.sha256 rejected
+    q_dup = tmp_path / "q_dup.json"
+    _write_json_with_sha(q_dup, {"schema": "blind-quantum-audit-queue/v1", "candidates": [c1, dict(c1)]}, with_sidecar=False)
+    with pytest.raises(ValueError, match="Duplicate"):
+        decode_mod.verify_dual_lock_and_load(
+            queue_path=q_dup,
+            verdicts_a_path=tmp_path / "x.json",
+            verdicts_b_path=tmp_path / "y.json",
+            mapping_key_path=tmp_path / "k.json",
+        )
+
+    # Minor: device="cuda:0" triggers check_libcudart_available
+    called_cuda: list[bool] = []
+    monkeypatch.setattr(audit_mod, "check_libcudart_available", lambda: (_ for _ in ()).throw(RuntimeError("cuda0_guard")))
+    with pytest.raises(RuntimeError, match="cuda0_guard"):
+        audit_mod.run_audit(
+            ["--track", "generativeqc", "--device", "cuda:0", "--queue-json", str(q_path), "--out-json", str(tmp_path / "c0.json")],
+            oracle_override=_TrackMockOracle(ora0, track="generativeqc"),
+        )
+    assert not called_cuda
+
+    # Minor: online_sig_arms numeric K fallback (K=16 > K=2 > K=1)
+    verdict_numk = decode_mod.compute_six_way_verdict(
+        arm_blocks_primary=r_pv["arms"]["A"]["metrics_by_k"]["K=4"] and {a: r_pv["arms"][a]["metrics_by_k"]["K=4"] for a in r_pv["arms"]},
+        paired_primary=r_pv["paired_comparisons"]["K=4"],
+        world_c_summary={
+            "paired_vs_A": {
+                "D1": {
+                    "K=1": {"mcnemar_ge_1_channel": {"n_a_only": 0, "n_b_only": 20, "p_value": 1e-6}},
+                    "K=16": {"mcnemar_ge_1_channel": {"n_a_only": 0, "n_b_only": 0, "p_value": 1.0}},
+                }
+            }
+        },
+        delta_eq=0.10,
+    )
+    assert verdict_numk["diagnostics"]["online_gfn2_arms_sig_better_than_A"] == []
