@@ -949,3 +949,79 @@ def test_review_regressions_cascade_drop_workers1_and_covalent_scale(
     assert m_b["electronic_feature_precompute"]["r_failed"] == 1
 
 
+def test_freeze_exclude_family_and_extra_provenance_fail_closed(tmp_path: Path) -> None:
+    mod = _load_freeze_script_module()
+    ext_recs = [
+        _make_record("BH9_01_1TS", [6, 6, 9], family="bh9_01"),
+        _make_record("BH9_03_25TS", [6, 7], family="bh9_03"),       # excluded by --exclude-family
+        _make_record("EXT_B_SAME_FORM", [6, 7], family="fam_b"),    # shares formula with BH9_03_25TS -> MUST survive (pre-UF drop)
+        _make_record("EXT_C", [6, 16], family="fam_c"),
+    ]
+    ext_npz = tmp_path / "rdb7_rad.npz"
+    save_records_npz(ext_recs, ext_npz)
+    dev_f = tmp_path / "dev1.json"
+    dev_f.write_text(json.dumps(["BH9_01_1TS"]), encoding="utf-8")
+
+    # 1. Missing NAME in --extra-provenance-json (e.g. raw converter summary JSON) raises ValueError (no silent drop)
+    bad_prov = tmp_path / "bad_prov.json"
+    bad_prov.write_text(json.dumps({"schema": "rxnrlvr-rdb7-rad-convert/v1", "source": {}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing required top-level"):
+        mod.main(
+            [
+                "--dry-run", "--skip-world-a", "--bh9-source", "none",
+                "--bh9-frozen-dir", str(tmp_path / "nf"), "--refdata-root", str(tmp_path / "nr"),
+                "--v2-manifest", str(tmp_path / "nv2"),
+                "--extra-radical-npz", f"rdb7_rad={ext_npz}",
+                "--extra-provenance-json", str(bad_prov),
+                "--dev-ids-file", str(dev_f), "--expected-dev-count", "1",
+                "--out-manifest", str(tmp_path / "m_bad.json"),
+            ]
+        )
+
+    # 2. Conflicting --exclude-family and --force-world-c-family raises ValueError
+    with pytest.raises(ValueError, match="Conflicting --exclude-family"):
+        mod.main(
+            [
+                "--dry-run", "--skip-world-a", "--bh9-source", "none",
+                "--bh9-frozen-dir", str(tmp_path / "nf"), "--refdata-root", str(tmp_path / "nr"),
+                "--v2-manifest", str(tmp_path / "nv2"),
+                "--extra-radical-npz", f"rdb7_rad={ext_npz}",
+                "--dev-ids-file", str(dev_f), "--expected-dev-count", "1",
+                "--exclude-family", "BH9_03",
+                "--force-world-c-family", "bh9_03",
+                "--out-manifest", str(tmp_path / "m_conf.json"),
+            ]
+        )
+
+    # 3. --exclude-family drops pre-UF without cascading, logs excluded_family:bh9_03, and valid wrapped provenance is embedded
+    good_prov = tmp_path / "good_prov.json"
+    good_prov.write_text(
+        json.dumps({"rdb7_rad": {"source": {"doi": "10.5281/zenodo.8199849"}, "family_scheme": "test"}}),
+        encoding="utf-8",
+    )
+    out_m = tmp_path / "m_ok.json"
+    rc = mod.main(
+        [
+            "--dry-run", "--skip-world-a", "--bh9-source", "none",
+            "--bh9-frozen-dir", str(tmp_path / "nf"), "--refdata-root", str(tmp_path / "nr"),
+            "--v2-manifest", str(tmp_path / "nv2"),
+            "--extra-radical-npz", f"rdb7_rad={ext_npz}",
+            "--extra-provenance-json", str(good_prov),
+            "--dev-ids-file", str(dev_f), "--expected-dev-count", "1",
+            "--exclude-family", "BH9_03",
+            "--force-world-b-family", "fam_b",
+            "--force-world-c-family", "fam_c",
+            "--out-manifest", str(out_m),
+        ]
+    )
+    assert rc == 0
+    m = json.loads(out_m.with_suffix(".dry_run.json").read_text(encoding="utf-8"))
+    assert m["gate_v3_g0_data_pass"] is True
+    assert m["excluded_by_reason"]["excluded_family:bh9_03"] == ["BH9_03_25TS"]
+    assert m["split_reaction_ids"]["v3_radical_rl_pool"] == ["EXT_B_SAME_FORM"]
+    assert m["split_reaction_ids"]["v3_radical_blind_test"] == ["EXT_C"]
+    assert m["config"]["exclude_families"] == ["bh9_03"]
+    assert m["sources"]["extra::rdb7_rad"]["source"]["doi"] == "10.5281/zenodo.8199849"
+
+
+
