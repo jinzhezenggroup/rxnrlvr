@@ -514,8 +514,9 @@ def compute_hessian_mw_for_oracle(
             q_int = project_tr_rot_basis(pos_b, masses_au)
             p_int = q_int @ q_int.T
             p_sub = evec @ evec.T
-            # Conservatively damp un-probed internal complement (~700 cm^-1) for P-RFO stability.
-            h_approx = evec @ np.diag(ev) @ evec.T + 1.0e-5 * (p_int - p_sub)
+            # Conservatively damp un-probed internal complement at 700 cm^-1 in Eh/(bohr^2 * m_e).
+            complement_shift = float((700.0 / AU_TO_CM1) ** 2)
+            h_approx = evec @ np.diag(ev) @ evec.T + complement_shift * (p_int - p_sub)
         else:
             h_approx = np.zeros((3 * n, 3 * n))
         h_approx = 0.5 * (h_approx + h_approx.T)
@@ -827,6 +828,7 @@ def certify_step_full_dft(
     irc_steps: int = 26,
     connectivity_steps: int | None = None,
     verify_endpoint_hessians: bool = True,
+    always_verify_endpoint_hessians: bool = False,
     eps_bohr: float = 2.0e-3,
     trust_bohr_init: float = 0.10,
     recompute_hessian_every: int = 18,
@@ -1086,7 +1088,12 @@ def certify_step_full_dft(
     p_is_min = False
     hess_method_r = ""
     hess_method_p = ""
-    if verify_endpoint_hessians and conn_label == "one_R":
+    run_ep_hess = bool(
+        verify_endpoint_hessians
+        and conn_label == "one_R"
+        and (always_verify_endpoint_hessians or (connects_p and r_grad_conv and p_grad_conv))
+    )
+    if run_ep_hess:
         try:
             _, _, _, freqs_r, ok_hr, c_hr, hess_method_r, _ = compute_hessian_mw_for_oracle(
                 dft_oracle,

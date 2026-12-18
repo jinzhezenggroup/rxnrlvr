@@ -30,7 +30,7 @@ from rxnrlvr.crn.certify import (
 )
 from rxnrlvr.data import make_synthetic_dataset
 from rxnrlvr.generativeqc_oracle import GenerativeQCOracle, resolve_gqc_spin_methods
-from rxnrlvr.geometry import ANGSTROM_PER_BOHR, BOHR_PER_ANGSTROM
+from rxnrlvr.geometry import ANGSTROM_PER_BOHR, AU_TO_CM1, BOHR_PER_ANGSTROM
 from rxnrlvr.oracles import (
     CapabilityRoutedOracle,
     HarmonicSaddleMockOracle,
@@ -287,13 +287,28 @@ def test_certify_enforces_endpoint_gradient_and_product_connectivity_gates(
     mol_r = MoleculeInput(rec.atomic_numbers, rec.r_coords_ang, charge=0.0, uhf=0)
     mol_p = MoleculeInput(rec.atomic_numbers, rec.p_coords_ang, charge=0.0, uhf=0)
 
-    # Case A: R endpoint gradient 2.0 mEh/bohr > 1.5 mEh/bohr (even with minima & connects_p=True)
+    # Case A: R endpoint gradient 2.0 mEh/bohr > 1.5 mEh/bohr
+    # Default always_verify_endpoint_hessians=False skips wasted endpoint Hessians!
     monkeypatch.setattr(
         certify_mod,
         "bidirectional_endpoint_connectivity",
         lambda *a, **kw: ((mol_r, 0.0, 2.0e-3, 5), (mol_p, 0.0, 0.5e-3, 5)),
     )
-    c_r = certify_step_full_dft(oracle, step, max_prfo_steps=20, verify_endpoint_hessians=True)
+    c_r_skip = certify_step_full_dft(oracle, step, max_prfo_steps=20, verify_endpoint_hessians=True)
+    assert c_r_skip.passed_full_certification is False
+    assert c_r_skip.r_min_nu1_cm1 is None and c_r_skip.p_min_nu1_cm1 is None
+    assert c_r_skip.hessian_method_r == "" and c_r_skip.hessian_method_p == ""
+    assert c_r_skip.dft_calls_irc_minima == 10  # only the 5+5 connectivity calls; 0 endpoint Hessian calls
+    assert c_r_skip.failure_reason == "endpoint_r_grad_unconverged"
+
+    # With always_verify_endpoint_hessians=True, minima pass Hessian yet gradient gate still rejects
+    c_r = certify_step_full_dft(
+        oracle,
+        step,
+        max_prfo_steps=20,
+        verify_endpoint_hessians=True,
+        always_verify_endpoint_hessians=True,
+    )
     assert c_r.passed_full_certification is False
     assert c_r.r_is_minimum is True and c_r.p_is_minimum is True
     assert c_r.irc_connects_discovered_p is True
@@ -328,6 +343,7 @@ def test_certify_enforces_endpoint_gradient_and_product_connectivity_gates(
     assert c_bad_p.irc_connects_discovered_r is True
     assert c_bad_p.irc_connects_discovered_p is False
     assert c_bad_p.r_grad_converged is True and c_bad_p.p_grad_converged is True
+    assert c_bad_p.r_min_nu1_cm1 is None and c_bad_p.p_min_nu1_cm1 is None  # skipped wasted Hessians
     assert c_bad_p.passed_full_certification is False
     assert c_bad_p.failure_reason == "product_mismatch"
 
@@ -525,7 +541,9 @@ def test_generativeqc_bohr_units_spin_capabilities_batch_and_no_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert resolve_gqc_spin_methods("wb97x") == ("wb97x-rks", "wb97x-uks")
-    assert resolve_gqc_spin_methods("wb97m-v") == ("wb97m-v-rks", "wb97m-v-uks")
+    assert resolve_gqc_spin_methods("wb97m-v") == ("wb97m-v", "wb97m-v-uks")
+    assert resolve_gqc_spin_methods("wb97m-v-rks") == ("wb97m-v", "wb97m-v-uks")
+    assert resolve_gqc_spin_methods("wb97m-v-uks") == ("wb97m-v", "wb97m-v-uks")
     assert resolve_gqc_spin_methods("rhf") == ("rhf", "uhf")
     with pytest.raises(ValueError, match="restricted"):
         resolve_gqc_spin_methods("wb97x", uks_method="wb97x-rks")
@@ -1061,3 +1079,143 @@ def test_pilot_script_dry_run_cap_and_compare(tmp_path: Path) -> None:
     assert row["ts_kabsch_rmsd_ang"] < 1e-12
     assert row["abs_d_nu1_cm1"] == pytest.approx(2.5)
     assert row["speedup_a_over_b"] == pytest.approx(4.0)
+
+
+def test_review_regressions_none_energy_complement_shift_and_defaults(tmp_path: Path) -> None:
+    # 1. PreparedBatch & singlepoint energy=None must NOT abort valid items or double-count
+    class _MixedBatch:
+        def execute(self, coordinates=None, *, strict=False, properties=None):
+            return types.SimpleNamespace(
+                items=(
+                    _FakeBatchItem(0, True, True, -75.1, np.zeros((2, 3)), False),
+                    _FakeBatchItem(1, False, False, None, None, False, status_message="scf_fail"),  # type: ignore[arg-type]
+                    _FakeBatchItem(2, True, True, -75.2, np.ones((2, 3)), True),
+                )
+            )
+
+        def close(self) -> None:
+            pass
+
+    class _MixedCalc:
+        def __init__(self, **kw: Any) -> None:
+            self.method = kw["method"]
+            self.dev = kw["device"]
+            so = frozenset({"hvp"}) if self.method.endswith("-rks") else frozenset()
+            self._caps = _FakeCaps(method=self.method, supported_second_order=so)
+
+        @property
+        def capabilities(self) -> _FakeCaps:
+            return self._caps
+
+        def prepare_batch(self, systems, *, charges=None, multiplicities=None, warm_start=True):
+            return _MixedBatch()
+
+        def singlepoint(self, atoms, *, charge=0, multiplicity=1, properties=None):
+            return types.SimpleNamespace(energy=None, forces=None, converged=False, executed_backend="cuda")
+
+        def clear_cache(self) -> None:
+            pass
+
+    z = np.array([8, 1], np.int32)
+    m0 = MoleculeInput(z, np.array([[0.0, 0.0, 0.0], [0.97, 0.0, 0.0]]), charge=0.0, uhf=1)
+    m1 = MoleculeInput(z, np.array([[0.0, 0.0, 0.0], [1.05, 0.0, 0.0]]), charge=0.0, uhf=1)
+    m2 = MoleculeInput(z, np.array([[0.0, 0.0, 0.0], [1.10, 0.0, 0.0]]), charge=0.0, uhf=1)
+
+    ora_b = GenerativeQCOracle(
+        use_prepare_batch=True, calculator_factory=lambda **kw: _MixedCalc(**kw)
+    )
+    res_b = ora_b.evaluate_batch([m0, m1, m2], want_forces=True)
+    assert res_b.converged.tolist() == [True, False, True]
+    assert res_b.energies_eh[0] == pytest.approx(-75.1)
+    assert np.isnan(res_b.energies_eh[1])
+    assert res_b.energies_eh[2] == pytest.approx(-75.2)
+    assert res_b.errors == [None, "scf_fail", None]
+    assert ora_b.n_failures == 1
+    assert ora_b.n_cold_starts == 2 and ora_b.n_warm_starts == 1
+    assert len(ora_b.warm_call_secs) + (1 if ora_b.cold_call_sec is not None else 0) == 3
+
+    ora_sp = GenerativeQCOracle(
+        use_prepare_batch=False, calculator_factory=lambda **kw: _MixedCalc(**kw)
+    )
+    res_sp = ora_sp.evaluate_batch([m1], want_forces=True)
+    assert res_sp.converged.tolist() == [False]
+    assert np.isnan(res_sp.energies_eh[0])
+    assert ora_sp.n_failures == 1 and ora_sp.n_cold_starts == 1
+    assert len(ora_sp.warm_call_secs) == 0 and ora_sp.cold_call_sec is not None
+
+    # 2. Aggregate capabilities use all(...) over second_order_device entries (rks has hvp, uks does not)
+    ora_sp.probe_capabilities(("rks", "uks"))
+    assert ora_sp.capabilities.supports_analytic_hvp is False
+
+    # 3. Empty track lock in OracleDiskCache is rejected
+    bad_cache = tmp_path / "empty_lock"
+    bad_cache.mkdir()
+    (bad_cache / ".track_lock.json").write_text('{"track": ""}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="Cross-track cache"):
+        OracleDiskCache(bad_cache, track="gpu4pyscf", namespace="test")
+
+    # 4. Lanczos P-RFO complement damping equals exact 700 cm^-1 in Eh/(bohr^2 * m_e)
+    rec, base_ora, _ = _make_synthetic_step(seed=0)
+    mol_ts = MoleculeInput(rec.atomic_numbers, rec.ts_coords_ang, charge=0.0, uhf=0)
+    h_approx, _, _, _, ok_h, _, _, _ = compute_hessian_mw_for_oracle(
+        base_ora, mol_ts, hessian_method="lanczos", n_lanczos=2, eps_bohr=1e-4
+    )
+    assert ok_h
+    from rxnrlvr.qct.dynamics import atomic_masses_au, project_tr_rot_basis
+
+    q_int = project_tr_rot_basis(mol_ts.coords_ang * BOHR_PER_ANGSTROM, atomic_masses_au(mol_ts.atomic_numbers))
+    int_evals = np.linalg.eigvalsh(q_int.T @ h_approx @ q_int)
+    int_freqs = np.sign(int_evals) * np.sqrt(np.abs(int_evals)) * AU_TO_CM1
+    # 4 atoms -> d_int = 6; n_lanczos = 2 -> 4 complement modes pinned exactly at 700.0 cm^-1
+    n_at_700 = int(np.sum(np.isclose(int_freqs, 700.0, atol=1e-6)))
+    assert n_at_700 == 4
+
+    # 5. Track B default hessian_method is 'lanczos' on CUDA, 'auto' with --gqc-second-order-device cpu
+    repo_root = Path(__file__).resolve().parents[1]
+    script = repo_root / "scripts" / "v3_0_dft_pilot.py"
+    env = {**os.environ, "PYTHONPATH": str(repo_root / "src")}
+    d_cuda = json.loads(
+        subprocess.check_output(
+            [sys.executable, str(script), "--track", "generativeqc", "--dry-run"],
+            env=env,
+            cwd=tmp_path,
+            text=True,
+        )
+    )
+    assert d_cuda["hessian_method"] == "lanczos"
+    d_cpu_so = json.loads(
+        subprocess.check_output(
+            [
+                sys.executable,
+                str(script),
+                "--track",
+                "generativeqc",
+                "--gqc-second-order-device",
+                "cpu",
+                "--dry-run",
+            ],
+            env=env,
+            cwd=tmp_path,
+            text=True,
+        )
+    )
+    assert d_cpu_so["hessian_method"] == "auto"
+
+    # 6. Fail-fast libcudart.so.12 check (only assert exit on hosts without libcudart.so.12)
+    import ctypes
+
+    try:
+        ctypes.CDLL("libcudart.so.12")
+        has_cudart = True
+    except OSError:
+        has_cudart = False
+    if not has_cudart:
+        proc_no_cu = subprocess.run(
+            [sys.executable, str(script), "--track", "generativeqc", "--capabilities-only", "--no-cache"],
+            env=env,
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+        )
+        assert proc_no_cu.returncode != 0
+        assert "libcudart.so.12" in proc_no_cu.stderr and "LD_LIBRARY_PATH" in proc_no_cu.stderr

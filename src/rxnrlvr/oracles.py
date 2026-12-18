@@ -180,7 +180,7 @@ class OracleDiskCache:
         if lock_path.exists():
             info = json.loads(lock_path.read_text(encoding="utf-8"))
             prev_track = str(info.get("track", ""))
-            if prev_track and prev_track != self.track:
+            if prev_track != self.track:
                 raise ValueError(
                     f"Cross-track cache directory collision at {self.root}: "
                     f"locked to track={prev_track!r}, refusing track={self.track!r}."

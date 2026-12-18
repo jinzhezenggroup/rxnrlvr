@@ -62,6 +62,9 @@ _EXACT_SPIN_PAIRS: dict[str, tuple[str, str]] = {
     "r2scan-3c": ("r2scan-3c", "r2scan-3c-uks"),
     "r2scan-3c-rks": ("r2scan-3c", "r2scan-3c-uks"),
     "r2scan-3c-uks": ("r2scan-3c", "r2scan-3c-uks"),
+    "wb97m-v": ("wb97m-v", "wb97m-v-uks"),
+    "wb97m-v-rks": ("wb97m-v", "wb97m-v-uks"),
+    "wb97m-v-uks": ("wb97m-v", "wb97m-v-uks"),
     "gfn1-xtb": ("gfn1-xtb", "gfn1-xtb"),
     "gfn1": ("gfn1-xtb", "gfn1-xtb"),
     "gfn2-xtb": ("gfn2-xtb", "gfn2-xtb"),
@@ -377,8 +380,16 @@ class GenerativeQCOracle(QuantumOracle):
     def _refresh_aggregate_capabilities(self) -> None:
         if not self.capability_metadata:
             return
-        all_hess = any("hessian" in m.get("supported_second_order", []) for m in self.capability_metadata.values())
-        all_hvp = any("hvp" in m.get("supported_second_order", []) for m in self.capability_metadata.values())
+        so_dev = self.second_order_device or self.device
+        so_entries = [
+            m for m in self.capability_metadata.values() if m.get("device", self.device) == so_dev
+        ]
+        if not so_entries:
+            all_hess = False
+            all_hvp = False
+        else:
+            all_hess = all("hessian" in m.get("supported_second_order", []) for m in so_entries)
+            all_hvp = all("hvp" in m.get("supported_second_order", []) for m in so_entries)
         self.capabilities = replace(
             self.capabilities,
             supports_analytic_hessian=all_hess,
@@ -728,73 +739,93 @@ class GenerativeQCOracle(QuantumOracle):
 
                 if use_batch and pb is not None:
                     t0 = time.perf_counter()
+                    b_res: Any = None
+                    batch_err: str | None = None
                     try:
                         b_res = pb.execute(
                             coordinates=coords_list if reused else None,
                             strict=False,
                             properties=props,
                         )
-                        elapsed = time.perf_counter() - t0
-                        total_elapsed += elapsed
-                        self._record_sp_timing(elapsed, len(idxs))
-                        items = tuple(getattr(b_res, "items", ()))
-                        if len(items) != len(idxs):
-                            raise RuntimeError(
-                                f"PreparedBatch returned {len(items)} items for {len(idxs)} inputs."
-                            )
-                        for item, orig_i in zip(items, idxs, strict=True):
-                            mol = molecules[orig_i]
-                            backend = getattr(item, "executed_backend", None)
-                            if backend:
-                                self.executed_backends_seen.add(str(backend))
-                            if bool(getattr(item, "warm_start_used", False)):
-                                self.n_warm_starts += 1
-                            else:
-                                self.n_cold_starts += 1
-                            succeeded = bool(getattr(item, "succeeded", True))
-                            item_conv = bool(getattr(item, "converged", False))
-                            e_val = float(getattr(item, "energy", float("nan")))
-                            ok = succeeded and item_conv and bool(np.isfinite(e_val))
-                            if not ok:
-                                msg = str(getattr(item, "status_message", "") or "batch_item_failed")
-                                errors[orig_i] = msg
-                                self.n_failures += 1
-                                self.last_error = msg
-                                continue
-                            if want_forces and forces_out is not None:
-                                f_raw = getattr(item, "forces", None)
-                                if f_raw is None:
-                                    ok = False
-                                    errors[orig_i] = "missing_forces"
-                                else:
-                                    f_arr = _to_numpy_f64(f_raw).reshape(mol.n_atoms, 3)
-                                    if not bool(np.all(np.isfinite(f_arr))):
-                                        ok = False
-                                        errors[orig_i] = "nonfinite_forces"
-                                    else:
-                                        forces_out[orig_i] = f_arr
-                            if not ok:
-                                self.n_failures += 1
-                                self.last_error = errors[orig_i]
-                                continue
-                            energies[orig_i] = e_val
-                            conv[orig_i] = True
-                            s2[orig_i] = self._extract_s2(item, uhf=int(mol.uhf), spin_key=sk, ok=True)
                     except Exception as exc:
+                        batch_err = f"{type(exc).__name__}: {exc}"
+                    finally:
                         elapsed = time.perf_counter() - t0
                         total_elapsed += elapsed
                         self._record_sp_timing(elapsed, len(idxs))
-                        msg = f"{type(exc).__name__}: {exc}"
+
+                    if batch_err is not None:
                         for orig_i in idxs:
-                            errors[orig_i] = msg
+                            errors[orig_i] = batch_err
                             self.n_failures += 1
                             self.n_cold_starts += 1
-                        self.last_error = msg
+                        self.last_error = batch_err
+                    else:
+                        items = tuple(getattr(b_res, "items", ()))
+                        if len(items) != len(idxs):
+                            msg = f"PreparedBatch returned {len(items)} items for {len(idxs)} inputs."
+                            for orig_i in idxs:
+                                errors[orig_i] = msg
+                                self.n_failures += 1
+                                self.n_cold_starts += 1
+                            self.last_error = msg
+                        else:
+                            for item, orig_i in zip(items, idxs, strict=True):
+                                mol = molecules[orig_i]
+                                warm_counted = False
+                                try:
+                                    backend = getattr(item, "executed_backend", None)
+                                    if backend:
+                                        self.executed_backends_seen.add(str(backend))
+                                    if bool(getattr(item, "warm_start_used", False)):
+                                        self.n_warm_starts += 1
+                                    else:
+                                        self.n_cold_starts += 1
+                                    warm_counted = True
+                                    succeeded = bool(getattr(item, "succeeded", True))
+                                    item_conv = bool(getattr(item, "converged", False))
+                                    e_raw = getattr(item, "energy", None)
+                                    e_val = float(e_raw) if e_raw is not None else float("nan")
+                                    ok = succeeded and item_conv and bool(np.isfinite(e_val))
+                                    if not ok:
+                                        msg = str(getattr(item, "status_message", "") or "batch_item_failed")
+                                        errors[orig_i] = msg
+                                        self.n_failures += 1
+                                        self.last_error = msg
+                                        continue
+                                    if want_forces and forces_out is not None:
+                                        f_raw = getattr(item, "forces", None)
+                                        if f_raw is None:
+                                            ok = False
+                                            errors[orig_i] = "missing_forces"
+                                        else:
+                                            f_arr = _to_numpy_f64(f_raw).reshape(mol.n_atoms, 3)
+                                            if not bool(np.all(np.isfinite(f_arr))):
+                                                ok = False
+                                                errors[orig_i] = "nonfinite_forces"
+                                            else:
+                                                forces_out[orig_i] = f_arr
+                                    if not ok:
+                                        self.n_failures += 1
+                                        self.last_error = errors[orig_i]
+                                        continue
+                                    energies[orig_i] = e_val
+                                    conv[orig_i] = True
+                                    s2[orig_i] = self._extract_s2(item, uhf=int(mol.uhf), spin_key=sk, ok=True)
+                                except Exception as exc:
+                                    if not warm_counted:
+                                        self.n_cold_starts += 1
+                                    msg = f"{type(exc).__name__}: {exc}"
+                                    errors[orig_i] = msg
+                                    self.n_failures += 1
+                                    self.last_error = msg
                 else:
                     for orig_i in idxs:
                         mol = molecules[orig_i]
                         atoms, _, q_int, mult = converted[orig_i]
                         t0 = time.perf_counter()
+                        res: Any = None
+                        sp_err: str | None = None
                         try:
                             res = calc.singlepoint(
                                 atoms,
@@ -802,14 +833,25 @@ class GenerativeQCOracle(QuantumOracle):
                                 multiplicity=mult,
                                 properties=props,
                             )
+                        except Exception as exc:
+                            sp_err = f"{type(exc).__name__}: {exc}"
+                        finally:
                             elapsed = time.perf_counter() - t0
                             total_elapsed += elapsed
                             self._record_sp_timing(elapsed, 1)
+                            self.n_cold_starts += 1
+
+                        if sp_err is not None:
+                            errors[orig_i] = sp_err
+                            self.n_failures += 1
+                            self.last_error = sp_err
+                            continue
+                        try:
                             backend = getattr(res, "executed_backend", None)
                             if backend:
                                 self.executed_backends_seen.add(str(backend))
-                            self.n_cold_starts += 1
-                            e_val = float(getattr(res, "energy", float("nan")))
+                            e_raw = getattr(res, "energy", None)
+                            e_val = float(e_raw) if e_raw is not None else float("nan")
                             ok = bool(getattr(res, "converged", False)) and bool(np.isfinite(e_val))
                             if not ok:
                                 errors[orig_i] = "scf_not_converged"
@@ -836,13 +878,9 @@ class GenerativeQCOracle(QuantumOracle):
                             conv[orig_i] = True
                             s2[orig_i] = self._extract_s2(res, uhf=int(mol.uhf), spin_key=sk, ok=True)
                         except Exception as exc:
-                            elapsed = time.perf_counter() - t0
-                            total_elapsed += elapsed
-                            self._record_sp_timing(elapsed, 1)
                             msg = f"{type(exc).__name__}: {exc}"
                             errors[orig_i] = msg
                             self.n_failures += 1
-                            self.n_cold_starts += 1
                             self.last_error = msg
 
                 # Persist converged evaluations into Track B's isolated cache

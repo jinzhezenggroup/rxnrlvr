@@ -13,6 +13,7 @@ Torch-free (safe for both ``xtbflow-qc`` and ``rxnrlvr-gqc`` environments).
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import json
 import math
@@ -936,7 +937,13 @@ def main() -> int:
         )
 
     if args.hessian_method is None:
-        args.hessian_method = "analytic" if args.track == "gpu4pyscf" else "auto"
+        if args.track == "gpu4pyscf":
+            args.hessian_method = "analytic"
+        elif args.gqc_second_order_device is not None or args.cpu_only or args.device == "cpu":
+            args.hessian_method = "auto"
+        else:
+            # Prebuilt CUDA wheel lacks AOT Hessian; avoid 6N FD blowing the 430-call cap.
+            args.hessian_method = "lanczos"
 
     if args.out_json is None:
         args.out_json = repo_root / "docs" / "evidence" / f"v3_0_cost_pilot_{args.track}.json"
@@ -972,15 +979,15 @@ def main() -> int:
 
     if args.track == "generativeqc" and (not args.cpu_only) and args.device == "cuda":
         os.environ.setdefault("GENERATIVEQC_CUDA_AUTO_FETCH", "0")
-        ld_path = os.environ.get("LD_LIBRARY_PATH", "")
-        if "cuda" not in ld_path.lower():
-            print(
-                "WARNING: LD_LIBRARY_PATH does not mention a CUDA lib64 directory; "
-                "libgenerativeqc.so requires libcudart.so.12 on LD_LIBRARY_PATH "
-                "(e.g. /group/software/cuda-12.9.1/lib64 on n2).",
-                file=sys.stderr,
-                flush=True,
-            )
+        try:
+            ctypes.CDLL("libcudart.so.12")
+        except OSError as exc:
+            raise SystemExit(
+                f"ERROR: libcudart.so.12 could not be loaded ({exc}). "
+                "libgenerativeqc.so will SIGSEGV without it. Export "
+                "LD_LIBRARY_PATH=/group/software/cuda-12.9.1/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} "
+                "and retry."
+            ) from exc
 
     t_start = time.monotonic()
     oracle = _build_track_oracle(args, cache_dir)
