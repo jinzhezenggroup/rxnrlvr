@@ -1455,3 +1455,64 @@ def test_gqc_second_order_budgets_and_uks_first_fail_fast(
         check=True,
     )
     assert json.loads(ok.stdout)["fd_probes"][0] == "OH_doublet"
+
+    # PySCFDftOracle defaults hessian_grid_response=True (required on GPU4PySCF 1.8.1 wb97x)
+    assert PySCFDftOracle().hessian_grid_response is True
+    assert PySCFDftOracle(hessian_grid_response=False).hessian_grid_response is False
+
+    # max_nonlocal_pairs forwarded to composite; max_eri_primitives & max_map_terms only to native CPU
+    seen_caps: list[dict[str, Any]] = []
+
+    class _CapSpyCalc:
+        def __init__(self, native_cpu: bool) -> None:
+            self._native_cpu_second_order = native_cpu
+            self._caps = _FakeCaps(method="wb97m-v-uks")
+
+        @property
+        def capabilities(self) -> _FakeCaps:
+            return self._caps
+
+        def hessian(
+            self,
+            atoms,
+            *,
+            charge=0,
+            multiplicity=1,
+            cache=".artifacts",
+            max_nonlocal_pairs=None,
+            max_eri_primitives=None,
+            max_map_terms=None,
+            block_size=None,
+        ):
+            if (max_eri_primitives is not None or max_map_terms is not None) and not self._native_cpu_second_order:
+                raise NotImplementedError("requires linked native CPU Hessian owner")
+            seen_caps.append(
+                {
+                    "pairs": max_nonlocal_pairs,
+                    "eri": max_eri_primitives,
+                    "map": max_map_terms,
+                    "block": block_size,
+                }
+            )
+            return types.SimpleNamespace(matrix=np.eye(3 * len(atoms)))
+
+        def clear_cache(self) -> None:
+            pass
+
+    monkeypatch.setenv("RXNRLVR_GQC_MAX_NONLOCAL_PAIRS", "500000000")
+    o_c = GenerativeQCOracle(
+        max_eri_primitives=10**10,
+        max_map_terms=10**13,
+        block_size=4,
+        calculator_factory=lambda **kw: _CapSpyCalc(native_cpu=False),
+    )
+    assert o_c.compute_hessian_cart(mol_oh).converged is True
+    assert seen_caps[-1] == {"pairs": 500_000_000, "eri": None, "map": None, "block": 4}
+
+    o_n = GenerativeQCOracle(
+        max_eri_primitives=10**10,
+        max_map_terms=10**13,
+        calculator_factory=lambda **kw: _CapSpyCalc(native_cpu=True),
+    )
+    assert o_n.compute_hessian_cart(mol_oh).converged is True
+    assert seen_caps[-1] == {"pairs": 500_000_000, "eri": 10**10, "map": 10**13, "block": None}
