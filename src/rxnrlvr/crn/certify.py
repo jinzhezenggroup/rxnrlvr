@@ -749,8 +749,19 @@ def bidirectional_endpoint_connectivity_direction(
     n_steps: int = 24,
     max_step_ang: float = 0.07,
     grad_rms_tol_eh_bohr: float = 1.5e-3,
+    e_ts_eh: float | None = None,
+    min_steps: int = 4,
+    min_energy_drop_kcal: float = 0.5,
+    flat_grad_rms_tol_eh_bohr: float = 2.5e-4,
 ) -> tuple[MoleculeInput, float, float, int]:
     """One branch of short damped SD + L-BFGS ``bidirectional_endpoint_connectivity`` from TS ± delta * v1.
+
+    Includes a cache-preserving ridge-escape guard: ``init_disp_bohr`` and standard SD steps
+    (when ``rms_f >= 2.0e-3``) are unchanged so cached descending trajectories remain exact
+    hits, while early-stopping on ``rms_f <= grad_rms_tol_eh_bohr`` requires ``step >= min_steps``
+    and an energy drop of at least ``min_energy_drop_kcal`` below ``e_ts_eh`` (unless
+    ``rms_f <= flat_grad_rms_tol_eh_bohr`` at ``step >= max(min_steps, 6)`` for a genuinely
+    converged shallow/flat-shoulder minimum).
 
     Note: this is a local endpoint-connectivity check, NOT a full mass-weighted IRC integration.
     Returns ``(mol_min, energy_eh, grad_rms_eh_bohr, oracle_calls)``.
@@ -758,19 +769,92 @@ def bidirectional_endpoint_connectivity_direction(
     pos_start = mol_ts.coords_ang + direction * (init_disp_bohr / BOHR_PER_ANGSTROM) * mode_cart_unit
     calls = 0
     pos = pos_start.copy()
-    for _ in range(min(8, n_steps)):
-        _, f, ok, _ = oracle.evaluate_one(
+    sd_limit = min(8, n_steps)
+    min_sd = max(0, min(int(min_steps), sd_limit))
+    flat_stop_step = min(max(min_sd, 6), sd_limit)
+    flat_tol = float(flat_grad_rms_tol_eh_bohr)
+    e_ts_ref = (
+        float(e_ts_eh)
+        if (e_ts_eh is not None and np.isfinite(e_ts_eh) and n_steps > min_steps)
+        else None
+    )
+    drop_tol_kcal = float(min_energy_drop_kcal)
+
+    kick_unit = np.asarray(direction * mode_cart_unit, dtype=np.float64)
+    kick_max_atom = float(np.max(np.linalg.norm(kick_unit, axis=1))) if kick_unit.size else 0.0
+    kick_active = bool(kick_max_atom > 1.0e-12)
+    kick_step = (
+        kick_unit * (max_step_ang / max(kick_max_atom, 1.0e-12))
+        if kick_active
+        else np.zeros_like(pos)
+    )
+    kick_rejects = 0
+    last_was_kick = False
+    prev_pos: np.ndarray | None = None
+    prev_e = float("nan")
+    prev_f: np.ndarray | None = None
+
+    for step_idx in range(sd_limit):
+        e_cur, f, ok, _ = oracle.evaluate_one(
             MoleculeInput(mol_ts.atomic_numbers, pos, mol_ts.charge, mol_ts.uhf), want_forces=True
         )
         calls += 1
+        e_fin = float(e_cur) if (e_cur is not None and np.isfinite(e_cur)) else float("nan")
+        if last_was_kick and prev_pos is not None and prev_f is not None:
+            kick_failed = (
+                (not ok)
+                or f is None
+                or (not np.isfinite(e_fin))
+                or (np.isfinite(prev_e) and e_fin > prev_e + 1.0e-7)
+            )
+            if kick_failed:
+                kick_rejects += 1
+                kick_step = kick_step * 0.5
+                if kick_rejects >= 2:
+                    kick_active = False
+                if step_idx == sd_limit - 1:
+                    pos = prev_pos
+                    break
+                if kick_active:
+                    pos = prev_pos + kick_step
+                    last_was_kick = True
+                else:
+                    max_pf = float(np.max(np.linalg.norm(prev_f, axis=1)))
+                    pos = prev_pos + prev_f * min(max_step_ang / max(max_pf, 1.0e-12), 0.8)
+                    last_was_kick = False
+                continue
+        last_was_kick = False
         if (not ok) or f is None:
             break
         rms_f = float(np.sqrt(np.mean(f * f)))
+        e_drop_kcal = (
+            (e_ts_ref - e_fin) * HARTREE_TO_KCAL_MOL
+            if (e_ts_ref is not None and np.isfinite(e_fin))
+            else float("inf")
+        )
+        dropped_enough = bool(e_drop_kcal >= drop_tol_kcal)
+        on_ridge = bool(e_ts_ref is not None and not dropped_enough)
         if rms_f < 2.0e-3:
-            break
-        max_f = float(np.max(np.linalg.norm(f, axis=1)))
-        step = f * min(max_step_ang / max(max_f, 1.0e-12), 0.8)
-        pos = pos + step
+            if rms_f <= grad_rms_tol_eh_bohr:
+                can_stop = (step_idx >= min_sd) and (
+                    dropped_enough or (rms_f <= flat_tol and step_idx >= flat_stop_step)
+                )
+            else:
+                # rms_f > grad_rms_tol_eh_bohr: L-BFGS still descends; hand off directly to
+                # preserve cached paths (post-L-BFGS guard rescues early stop on a flat ridge).
+                can_stop = True
+            if can_stop:
+                break
+        prev_pos, prev_e, prev_f = pos, e_fin, f
+        if rms_f <= grad_rms_tol_eh_bohr and on_ridge and kick_active:
+            pos = pos + kick_step
+            last_was_kick = True
+        else:
+            max_f = float(np.max(np.linalg.norm(f, axis=1)))
+            step = f * min(max_step_ang / max(max_f, 1.0e-12), 0.8)
+            pos = pos + step
+            last_was_kick = False
+
     cur = MoleculeInput(mol_ts.atomic_numbers, pos, mol_ts.charge, mol_ts.uhf)
     rem = max(n_steps - 8, 8)
     mol_min, e_min, g_min, c_rel = relax_minimum_lbfgs(
@@ -780,7 +864,38 @@ def bidirectional_endpoint_connectivity_direction(
         grad_rms_tol=grad_rms_tol_eh_bohr,
         max_step_ang=max_step_ang,
     )
-    return mol_min, e_min, g_min, calls + c_rel
+    calls += c_rel
+    if e_ts_ref is not None and kick_active and np.isfinite(e_min):
+        rem_left = max(rem - c_rel, 0)
+        for _ in range(3):
+            if (
+                rem_left <= 0
+                or (not np.isfinite(e_min))
+                or (e_ts_ref - e_min) * HARTREE_TO_KCAL_MOL >= drop_tol_kcal
+                or g_min <= flat_tol
+            ):
+                break
+            mol_try = MoleculeInput(
+                mol_ts.atomic_numbers,
+                mol_min.coords_ang + kick_step,
+                charge=mol_ts.charge,
+                uhf=mol_ts.uhf,
+            )
+            e_try, f_try, ok_try, _ = oracle.evaluate_one(mol_try, want_forces=True)
+            calls += 1
+            if ok_try and f_try is not None and np.isfinite(e_try) and e_try <= e_min + 1.0e-7:
+                mol_min, e_min, g_min, c_extra = relax_minimum_lbfgs(
+                    oracle,
+                    mol_try,
+                    max_steps=rem_left,
+                    grad_rms_tol=grad_rms_tol_eh_bohr,
+                    max_step_ang=max_step_ang,
+                )
+                calls += c_extra
+                rem_left = max(rem_left - c_extra, 0)
+            else:
+                kick_step = kick_step * 0.5
+    return mol_min, e_min, g_min, calls
 
 
 def bidirectional_endpoint_connectivity(
@@ -792,6 +907,10 @@ def bidirectional_endpoint_connectivity(
     n_steps: int = 24,
     max_step_ang: float = 0.07,
     grad_rms_tol_eh_bohr: float = 1.5e-3,
+    e_ts_eh: float | None = None,
+    min_steps: int = 4,
+    min_energy_drop_kcal: float = 0.5,
+    flat_grad_rms_tol_eh_bohr: float = 2.5e-4,
 ) -> tuple[
     tuple[MoleculeInput, float, float, int],
     tuple[MoleculeInput, float, float, int],
@@ -806,6 +925,10 @@ def bidirectional_endpoint_connectivity(
         n_steps=n_steps,
         max_step_ang=max_step_ang,
         grad_rms_tol_eh_bohr=grad_rms_tol_eh_bohr,
+        e_ts_eh=e_ts_eh,
+        min_steps=min_steps,
+        min_energy_drop_kcal=min_energy_drop_kcal,
+        flat_grad_rms_tol_eh_bohr=flat_grad_rms_tol_eh_bohr,
     )
     branch_b = bidirectional_endpoint_connectivity_direction(
         oracle,
@@ -816,6 +939,10 @@ def bidirectional_endpoint_connectivity(
         n_steps=n_steps,
         max_step_ang=max_step_ang,
         grad_rms_tol_eh_bohr=grad_rms_tol_eh_bohr,
+        e_ts_eh=e_ts_eh,
+        min_steps=min_steps,
+        min_energy_drop_kcal=min_energy_drop_kcal,
+        flat_grad_rms_tol_eh_bohr=flat_grad_rms_tol_eh_bohr,
     )
     return branch_a, branch_b
 
@@ -878,6 +1005,7 @@ def certify_step_full_dft(
 
     def _budget_fail_cert(calls_optts: int, calls_conn: int, m_ts: str) -> DFTFullCertification:
         hc, hvpc, hsec, hvpsec, chits, total_delta = _acc_deltas()
+        m_cur, p_cur = _oracle_provenance(dft_oracle, track)
         return DFTFullCertification(
             step_id=step.step_id,
             passed_full_certification=False,
@@ -917,8 +1045,8 @@ def certify_step_full_dft(
             hessian_method_ts=m_ts,
             engine_track=track,
             engine_name=str(dft_oracle.name),
-            engine_method=engine_method,
-            engine_provenance=engine_prov,
+            engine_method=m_cur,
+            engine_provenance=p_cur,
             hessian_calls=hc,
             hvp_calls=hvpc,
             hessian_gpu_sec=hsec,
@@ -981,6 +1109,7 @@ def certify_step_full_dft(
         )
         fail_reason = "optts_non_converged" if (not prfo.converged) else "non_index1"
         hc, hvpc, hsec, hvpsec, chits, total_delta = _acc_deltas()
+        engine_method, engine_prov = _oracle_provenance(dft_oracle, track)
         return DFTFullCertification(
             step_id=step.step_id,
             passed_full_certification=False,
@@ -1046,6 +1175,7 @@ def certify_step_full_dft(
             v1_cart,
             n_steps=n_conn_steps,
             grad_rms_tol_eh_bohr=float(max_endpoint_grad_rms_meh) / 1000.0,
+            e_ts_eh=float(prfo.energy_eh),
         )
         calls_conn += int(c_a + c_b)
     except OracleBudgetExceededError:
@@ -1178,6 +1308,7 @@ def certify_step_full_dft(
             fail_reason = "non_positive_barrier"
 
     hc, hvpc, hsec, hvpsec, chits, total_delta = _acc_deltas()
+    engine_method, engine_prov = _oracle_provenance(dft_oracle, track)
     return DFTFullCertification(
         step_id=step.step_id,
         passed_full_certification=passed,
