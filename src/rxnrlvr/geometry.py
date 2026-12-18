@@ -856,7 +856,7 @@ def project_mode_tr_torch(
         if mask is not None
         else torch.ones(mode.shape[:-1], dtype=torch.bool, device=device)
     )
-    m_f = m_bool.to(dtype)[..., None]
+    m_bool_3 = m_bool[..., None]
 
     pos_src = coords.detach() if detach_frame else coords
     if masses is None:
@@ -868,7 +868,7 @@ def project_mode_tr_torch(
     def _build_frame(
         pos_in: Any, w_in: Any
     ) -> tuple[Any, Any, Any]:
-        pos64 = pos_in.to(torch.float64)
+        pos64 = torch.where(m_bool_3, pos_in.to(torch.float64), torch.zeros_like(pos_in, dtype=torch.float64))
         w_tot = w_in.sum(dim=-1, keepdim=True).clamp_min(1.0e-30)
         w_rel = torch.where(m_bool, w_in / w_tot, torch.zeros_like(w_in))
         sqrt_w = torch.where(
@@ -877,7 +877,7 @@ def project_mode_tr_torch(
             torch.zeros_like(w_rel),
         )
         r_com = (w_rel[..., None] * pos64).sum(dim=-2, keepdim=True)
-        r_rel = (pos64 - r_com) * m_bool.to(torch.float64)[..., None]
+        r_rel = torch.where(m_bool_3, pos64 - r_com, torch.zeros_like(pos64))
         r2 = (r_rel * r_rel).sum(dim=-1)
         eye3 = torch.eye(3, device=device, dtype=torch.float64)
         trace_part = (w_rel * r2).sum(dim=-1)[..., None, None] * eye3
@@ -897,21 +897,22 @@ def project_mode_tr_torch(
     else:
         sqrt_w, r_rel, inv_i = _build_frame(pos_src, w_src)
 
-    u = mode * m_f
+    zeros_u = torch.zeros_like(mode)
+    u = torch.where(m_bool_3, mode, zeros_u)
     for _ in range(2):
         t_coeff = (sqrt_w * u).sum(dim=-2, keepdim=True)
-        u = (u - sqrt_w * t_coeff) * m_f
+        u = torch.where(m_bool_3, u - sqrt_w * t_coeff, zeros_u)
         ang_mom = (sqrt_w * torch.cross(r_rel, u, dim=-1)).sum(dim=-2)
         omega = torch.einsum("...ij,...j->...i", inv_i, ang_mom)
         omega_exp = omega.unsqueeze(-2).expand_as(r_rel)
-        u = (u - sqrt_w * torch.cross(omega_exp, r_rel, dim=-1)) * m_f
+        u = torch.where(m_bool_3, u - sqrt_w * torch.cross(omega_exp, r_rel, dim=-1), zeros_u)
 
     if normalize:
         sq = (u * u).sum(dim=(-2, -1), keepdim=True)
         eps2 = float(eps) * float(eps)
         norm = torch.sqrt(sq + eps2)
-        u = torch.where(sq > eps2, u / norm, torch.zeros_like(u))
-    return u * m_f
+        u = torch.where(sq > eps2, u / norm, zeros_u)
+    return torch.where(m_bool_3, u, zeros_u)
 
 
 def mw_mode_to_cart_torch(
@@ -942,13 +943,15 @@ def mw_mode_to_cart_torch(
         return project_mode_tr_torch(
             v_cart, coords, masses=None, mask=mask, normalize=normalize, detach_frame=detach_frame, eps=eps
         )
-    v_cart = v_cart * m_bool.to(mode_mw.dtype)[..., None]
+    m_bool_3 = m_bool[..., None]
+    zeros_v = torch.zeros_like(v_cart)
+    v_cart = torch.where(m_bool_3, v_cart, zeros_v)
     if normalize:
         sq = (v_cart * v_cart).sum(dim=(-2, -1), keepdim=True)
         eps2 = float(eps) * float(eps)
         norm = torch.sqrt(sq + eps2)
-        v_cart = torch.where(sq > eps2, v_cart / norm, torch.zeros_like(v_cart))
-    return v_cart * m_bool.to(mode_mw.dtype)[..., None]
+        v_cart = torch.where(sq > eps2, v_cart / norm, zeros_v)
+    return torch.where(m_bool_3, v_cart, zeros_v)
 
 
 def cart_mode_to_mw_torch(
@@ -970,7 +973,8 @@ def cart_mode_to_mw_torch(
         else torch.ones(mode_cart.shape[:-1], dtype=torch.bool, device=mode_cart.device)
     )
     m_safe = torch.where(m_bool, masses.to(mode_cart.dtype).clamp_min(1.0e-30), torch.ones_like(masses, dtype=mode_cart.dtype))
-    u_mw = mode_cart * torch.sqrt(m_safe)[..., None]
+    mc_safe = torch.where(m_bool[..., None], mode_cart, torch.zeros_like(mode_cart))
+    u_mw = mc_safe * torch.sqrt(m_safe)[..., None]
     return project_mode_tr_torch(
         u_mw, coords, masses=masses, mask=mask, normalize=normalize, detach_frame=detach_frame, eps=eps
     )
@@ -1001,9 +1005,15 @@ def mode_alignment_loss_torch(
     p = u_pred
     t = u_target.to(device=u_pred.device, dtype=dtype)
     if mask is not None:
-        m_f = mask.to(device=u_pred.device, dtype=dtype)[..., None]
-        p = p * m_f
-        t = t * m_f
+        m_bool_3 = mask.to(device=u_pred.device, dtype=torch.bool)[..., None]
+        p = torch.where(m_bool_3, p, torch.zeros_like(p))
+        t = torch.where(m_bool_3, t, torch.zeros_like(t))
+    vm_bool: Any | None = None
+    if valid_mask is not None:
+        vm_bool = valid_mask.to(device=u_pred.device, dtype=torch.bool)
+        vm_3 = vm_bool[..., None, None]
+        p = torch.where(vm_3, p, torch.zeros_like(p))
+        t = torch.where(vm_3, t, torch.zeros_like(t))
     dot = (p * t).sum(dim=(-2, -1))
     if normalize:
         eps2 = float(eps) * float(eps)
@@ -1017,12 +1027,12 @@ def mode_alignment_loss_torch(
     cos = cos.clamp(-1.0, 1.0)
     per_item = (1.0 - cos * cos).clamp(0.0, 1.0)
 
-    if valid_mask is not None:
-        vm = valid_mask.to(device=u_pred.device, dtype=dtype)
+    if vm_bool is not None:
+        per_item = torch.where(vm_bool, per_item, torch.zeros_like(per_item))
         if reduction == "none":
-            return per_item * vm
-        denom_v = vm.sum()
-        return (per_item * vm).sum() / denom_v.clamp_min(1.0)
+            return per_item
+        denom_v = vm_bool.to(dtype).sum()
+        return per_item.sum() / denom_v.clamp_min(1.0)
 
     if reduction == "none":
         return per_item

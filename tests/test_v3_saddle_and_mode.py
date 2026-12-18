@@ -642,3 +642,89 @@ def test_torch_mode_helpers_parity_equivariance_and_nan_free_grads() -> None:
     assert float(l_empty.item()) == 0.0
     l_empty.backward()
     assert z_pred2.grad is not None and float(z_pred2.grad.abs().max().item()) == 0.0
+
+
+def test_nan_padded_torch_and_direct_nan_lanczos_seed_regression() -> None:
+    # Direct matrix_free_lowest_modes with NaN / inf seeds must fall back cleanly
+    z, r, ts, p = _asymmetric_h_transfer_system()
+    oracle = HarmonicSaddleMockOracle(r, ts, p, barrier_eh=0.04, k_perp_eh_bohr2=0.35)
+    mol_ts = MoleculeInput(z, ts, charge=0.0, uhf=1)
+    f_ex, _, ok_ex, _ = exact_numerical_hessian_modes(oracle, mol_ts)
+    assert ok_ex
+    for bad_val in (np.nan, np.inf):
+        bad_seed = np.full((4, 3), bad_val, dtype=np.float64)
+        f_mw, v_mw, ok_mw, _ = matrix_free_lowest_modes(oracle, mol_ts, seed_mode_mw=bad_seed, n_lanczos=6)
+        assert ok_mw and v_mw is not None and np.all(np.isfinite(f_mw)) and np.all(np.isfinite(v_mw))
+        assert abs(float(f_mw[0] - f_ex[0])) < 1.0
+        f_ca, v_ca, ok_ca, _ = matrix_free_lowest_modes(oracle, mol_ts, seed_cart_dir=bad_seed, n_lanczos=6)
+        assert ok_ca and v_ca is not None and np.all(np.isfinite(f_ca)) and np.all(np.isfinite(v_ca))
+
+    # Torch NaN-padded coords/mode/masses (~mask) and NaN u_target (~valid_mask)
+    torch = pytest.importorskip("torch")
+    from rxnrlvr.geometry import (
+        cart_mode_to_mw_torch,
+        mode_alignment_loss_torch,
+        mw_mode_to_cart_torch,
+        project_mode_tr_torch,
+    )
+
+    masses_np = atomic_masses_au(z)
+    rng = np.random.default_rng(77)
+    bsz, mmax = 2, 5
+    mask = torch.tensor([[True, True, True, True, False], [True, True, True, True, False]])
+    x_clean = torch.zeros((bsz, mmax, 3), dtype=torch.float64)
+    x_clean[:, :4] = torch.as_tensor(ts, dtype=torch.float64)
+    x_nan = x_clean.clone()
+    x_nan[~mask] = float("nan")
+
+    m_clean = torch.ones((bsz, mmax), dtype=torch.float64)
+    m_clean[:, :4] = torch.as_tensor(masses_np, dtype=torch.float64)
+    m_nan = m_clean.clone()
+    m_nan[~mask] = float("nan")
+
+    raw_base = torch.tensor(rng.normal(size=(bsz, mmax, 3)), dtype=torch.float64)
+    raw_clean = raw_base.clone().detach().requires_grad_(True)
+    raw_nan = raw_base.clone()
+    raw_nan[~mask] = float("nan")
+    raw_nan = raw_nan.detach().requires_grad_(True)
+
+    u_clean = project_mode_tr_torch(raw_clean, x_clean, masses=m_clean, mask=mask)
+    u_nan = project_mode_tr_torch(raw_nan, x_nan, masses=m_nan, mask=mask)
+    assert torch.all(torch.isfinite(u_nan))
+    assert float(u_nan[~mask].abs().max().item()) == 0.0
+    assert np.allclose(u_nan.detach().numpy(), u_clean.detach().numpy(), atol=1.0e-14)
+
+    for proj_cart in (True, False):
+        vc = mw_mode_to_cart_torch(u_nan, x_nan, m_nan, mask=mask, project_cart_tr=proj_cart)
+        assert torch.all(torch.isfinite(vc))
+        vc_nan = vc.detach().clone()
+        vc_nan[~mask] = float("nan")
+        back = cart_mode_to_mw_torch(vc_nan, x_nan, m_nan, mask=mask)
+        assert torch.all(torch.isfinite(back))
+        assert np.allclose(back.detach().numpy(), u_clean.detach().numpy(), atol=1.0e-13)
+
+    tgt_clean = project_mode_tr_torch(
+        torch.tensor(rng.normal(size=(bsz, mmax, 3)), dtype=torch.float64), x_clean, masses=m_clean, mask=mask
+    )
+    tgt_nan = tgt_clean.clone()
+    tgt_nan[~mask] = float("nan")
+    tgt_nan[1] = float("nan")  # entire invalid sample is NaN
+    valid_mask = torch.tensor([True, False])
+
+    l_clean = mode_alignment_loss_torch(u_clean, tgt_clean, mask, valid_mask=valid_mask, reduction="mean")
+    l_nan = mode_alignment_loss_torch(u_nan, tgt_nan, mask, valid_mask=valid_mask, reduction="mean")
+    assert torch.isfinite(l_nan)
+    assert abs(float(l_nan.item() - l_clean.item())) < 1.0e-14
+    l_nan.backward()
+    assert raw_nan.grad is not None and torch.all(torch.isfinite(raw_nan.grad))
+    assert float(raw_nan.grad[~mask].abs().max().item()) == 0.0
+    assert float(raw_nan.grad[1].abs().max().item()) == 0.0
+
+    # Also verify reduction="none" keeps invalid item strictly 0.0 with finite grad
+    p2 = raw_base.clone().detach().requires_grad_(True)
+    per = mode_alignment_loss_torch(p2, tgt_nan, mask, valid_mask=valid_mask, reduction="none")
+    assert torch.all(torch.isfinite(per)) and float(per[1].item()) == 0.0
+    per.sum().backward()
+    assert p2.grad is not None and torch.all(torch.isfinite(p2.grad))
+    assert float(p2.grad[1].abs().max().item()) == 0.0
+

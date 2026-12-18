@@ -228,7 +228,7 @@ def matrix_free_lowest_modes(
         rng = np.random.default_rng(42 + mol.n_atoms)
         v0 = rng.standard_normal(d_int)
     v0_norm = float(np.linalg.norm(v0))
-    if v0_norm < 1.0e-12:
+    if (not np.isfinite(v0_norm)) or v0_norm < 1.0e-12:
         v0 = np.zeros(d_int, dtype=np.float64)
         v0[0] = 1.0
     else:
