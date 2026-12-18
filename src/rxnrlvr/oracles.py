@@ -11,13 +11,16 @@ Scientific contracts:
 """
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import os
 import subprocess
 import sys
+import time
+import warnings
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +51,10 @@ AIMNET2_RXN_ELEMENTS: frozenset[int] = frozenset({1, 6, 7, 8})
 PERIODIC_TABLE_ELEMENTS: frozenset[int] = frozenset(range(1, 87))
 
 
+class OracleBudgetExceededError(RuntimeError):
+    """Raised fail-closed BEFORE an oracle call would exceed its independent budget cap."""
+
+
 @dataclass(frozen=True)
 class OracleCapabilities:
     """Explicit scientific capability & qualification contract for a QuantumOracle."""
@@ -60,6 +67,9 @@ class OracleCapabilities:
     variational_forces: bool
     fd_verified_max_err_eh_bohr: float | None = None
     is_non_circular_auditor: bool = False
+    supports_analytic_hessian: bool = False
+    supports_analytic_hvp: bool = False
+    engine_track: str = "unknown"
 
 
 @dataclass(frozen=True)
@@ -102,6 +112,152 @@ class OracleBatchResult:
     wiberg_val: list[np.ndarray] | None = None
     wiberg_mat: list[np.ndarray] | None = None
     calls_consumed: int = 0
+    exact_s2: np.ndarray | None = None
+    spin_contamination: np.ndarray | None = None
+    s2_warnings: list[str | None] | None = None
+    errors: list[str | None] | None = None
+    cache_hits: int = 0
+    gpu_sec: float = 0.0
+
+
+@dataclass
+class HessianResult:
+    """Cartesian second-derivative (Hessian) result in atomic units (``Eh / bohr^2``)."""
+
+    hessian_cart_eh_bohr2: np.ndarray | None  # (3N, 3N) symmetrized float64
+    converged: bool
+    method: str
+    calls_consumed: int = 0
+    hessian_calls_consumed: int = 0
+    gpu_sec: float = 0.0
+    from_cache: bool = False
+    raw_asymmetry_max: float = 0.0
+    energy_eh: float | None = None
+    s2_expectation: float | None = None
+    error: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class HVPResult:
+    """Cartesian Hessian-vector product ``H @ v`` in atomic units (``Eh / bohr^2`` * ``bohr``)."""
+
+    hvp_cart_eh_bohr2: np.ndarray | None  # (N, 3) float64
+    converged: bool
+    method: str
+    calls_consumed: int = 0
+    hvp_calls_consumed: int = 0
+    gpu_sec: float = 0.0
+    from_cache: bool = False
+    error: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+def _to_numpy_f64(arr: Any) -> np.ndarray:
+    """Convert NumPy or device array (e.g. CuPy with ``.get()``) to host float64 NumPy array."""
+    if hasattr(arr, "get") and callable(arr.get):
+        arr = arr.get()
+    return np.asarray(arr, dtype=np.float64)
+
+
+class OracleDiskCache:
+    """Track-isolated atomic disk deduplication cache for converged DFT evaluations.
+
+    Writes a ``.track_lock.json`` marker on first use and raises ``ValueError`` if a
+    different engine track (e.g. ``gpu4pyscf`` vs ``generativeqc``) ever attempts to
+    share the same directory.
+    """
+
+    def __init__(self, cache_dir: str | Path, *, track: str, namespace: str) -> None:
+        self.root = Path(cache_dir)
+        self.track = str(track)
+        self.namespace = str(namespace)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._verify_or_write_track_lock()
+
+    def _verify_or_write_track_lock(self) -> None:
+        lock_path = self.root / ".track_lock.json"
+        if lock_path.exists():
+            info = json.loads(lock_path.read_text(encoding="utf-8"))
+            prev_track = str(info.get("track", ""))
+            if prev_track and prev_track != self.track:
+                raise ValueError(
+                    f"Cross-track cache directory collision at {self.root}: "
+                    f"locked to track={prev_track!r}, refusing track={self.track!r}."
+                )
+        else:
+            payload = {"track": self.track, "namespace": self.namespace, "schema": "rxnrlvr-cache/v1"}
+            tmp = self.root / f".track_lock.{os.getpid()}.tmp"
+            tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, lock_path)
+
+    def make_key(
+        self,
+        kind: str,
+        method_sig: dict[str, Any],
+        mol: MoleculeInput,
+        *,
+        extra_vec_bohr: np.ndarray | None = None,
+    ) -> str:
+        coords_bohr = np.round(
+            np.asarray(mol.coords_ang, dtype=np.float64).reshape(-1, 3) * BOHR_PER_ANGSTROM,
+            10,
+        )
+        # Canonicalize -0.0 -> +0.0
+        coords_bohr = coords_bohr + 0.0
+        h = hashlib.sha256()
+        header = json.dumps(
+            {
+                "track": self.track,
+                "kind": kind,
+                "method_sig": method_sig,
+                "charge": round(float(mol.charge), 6),
+                "uhf": int(mol.uhf),
+                "z": [int(z) for z in mol.atomic_numbers],
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+        h.update(header)
+        h.update(b"\0")
+        h.update(np.ascontiguousarray(coords_bohr, dtype="<f8").tobytes())
+        if extra_vec_bohr is not None:
+            vec = np.round(np.asarray(extra_vec_bohr, dtype=np.float64).ravel(), 10) + 0.0
+            h.update(b"\0")
+            h.update(np.ascontiguousarray(vec, dtype="<f8").tobytes())
+        return h.hexdigest()
+
+    def _entry_path(self, key: str) -> Path:
+        return self.root / key[:2] / f"{key}.npz"
+
+    def get(self, key: str) -> tuple[dict[str, Any], dict[str, np.ndarray]] | None:
+        path = self._entry_path(key)
+        if not path.exists():
+            return None
+        try:
+            with np.load(path, allow_pickle=False) as data:
+                meta = json.loads(str(data["_meta_json"]))
+                if meta.get("track") != self.track:
+                    raise ValueError(
+                        f"Cross-track cache entry mismatch for {key}: "
+                        f"expected {self.track!r}, got {meta.get('track')!r}"
+                    )
+                arrays = {k: np.array(data[k], copy=True) for k in data.files if k != "_meta_json"}
+                return meta, arrays
+        except ValueError:
+            raise
+        except Exception:
+            return None
+
+    def put(self, key: str, meta: dict[str, Any], arrays: dict[str, np.ndarray] | None = None) -> None:
+        path = self._entry_path(key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        full_meta = {"track": self.track, **meta}
+        payload: dict[str, Any] = {"_meta_json": np.array(json.dumps(full_meta, sort_keys=True))}
+        if arrays:
+            payload.update(arrays)
+        tmp = path.with_name(f"{key}.{os.getpid()}.tmp.npz")
+        np.savez_compressed(tmp, **payload)
+        os.replace(tmp, path)
 
 
 class QuantumOracle(ABC):
@@ -230,6 +386,95 @@ def _extract_tblite_wiberg(bo_raw: np.ndarray, n_atoms: int) -> np.ndarray:
     return np.zeros((n_atoms, n_atoms), dtype=np.float64)
 
 
+def compute_s2_from_density_overlap(
+    p_alpha: np.ndarray,
+    p_beta: np.ndarray,
+    overlap: np.ndarray,
+) -> tuple[float, float, float]:
+    """Compute unrestricted ``<S^2> = S_z(S_z + 1) + N_beta - Tr(P_alpha S P_beta S)``.
+
+    Uses ``N_alpha = Tr(P_alpha S)``, ``N_beta = Tr(P_beta S)``, and
+    ``S_z = 0.5 * (N_alpha - N_beta)``, so the expression is strictly symmetric under
+    ``alpha <-> beta`` exchange and exact for arbitrary non-orthogonal AO overlaps ``S``.
+
+    Returns ``(s2, n_alpha, n_beta)``.
+    """
+    pa = np.asarray(p_alpha, dtype=np.float64)
+    pb = np.asarray(p_beta, dtype=np.float64)
+    s_mat = np.asarray(overlap, dtype=np.float64)
+    if (
+        pa.ndim != 2
+        or pb.ndim != 2
+        or s_mat.ndim != 2
+        or not (pa.shape == pb.shape == s_mat.shape)
+        or pa.shape[0] != pa.shape[1]
+    ):
+        raise ValueError(
+            f"Expected matching square (nao, nao) matrices, got "
+            f"P_alpha={pa.shape}, P_beta={pb.shape}, S={s_mat.shape}."
+        )
+    if not (np.all(np.isfinite(pa)) and np.all(np.isfinite(pb)) and np.all(np.isfinite(s_mat))):
+        raise ValueError("Non-finite values in density or overlap matrix.")
+    pa_s = pa @ s_mat
+    pb_s = pb @ s_mat
+    n_alpha = float(np.trace(pa_s))
+    n_beta = float(np.trace(pb_s))
+    sz = 0.5 * (n_alpha - n_beta)
+    tr_cross = float(np.einsum("ij,ji->", pa_s, pb_s))
+    s2 = sz * (sz + 1.0) + n_beta - tr_cross
+    return float(s2), n_alpha, n_beta
+
+
+def compute_tblite_s2(
+    res_dict: dict[str, Any],
+    uhf: int,
+) -> tuple[float | None, str | None]:
+    """Extract real ``<S^2>`` from ``tblite`` ``Result.dict()`` (verified on tblite 0.7.0).
+
+    In ``tblite`` with ``calc.set("save-integrals", 1)`` and ``calc.add("spin-polarization", 1.0)``,
+    ``res_dict["density-matrix"]`` has shape ``(2, nao, nao)`` with ``P[0] = P_alpha`` and
+    ``P[1] = P_beta``, and ``res_dict["overlap-matrix"]`` has shape ``(nao, nao)``.
+
+    NEVER silently substitutes ideal ``exact_s2`` on open-shell (``uhf > 0``) molecules:
+    returns ``(None, warning_message)`` if spin-resolved density or overlap is unavailable.
+    """
+    dm_raw = res_dict.get("density-matrix")
+    s_raw = res_dict.get("overlap-matrix")
+    dm = np.asarray(dm_raw, dtype=np.float64) if dm_raw is not None else None
+    s_mat = np.asarray(s_raw, dtype=np.float64) if s_raw is not None else None
+
+    if dm is not None and dm.ndim == 3 and dm.shape[0] == 2:
+        if s_mat is None or s_mat.ndim != 2 or s_mat.shape != dm.shape[1:]:
+            if int(uhf) == 0:
+                return 0.0, None
+            return None, (
+                "tblite result missing matching 'overlap-matrix' "
+                "(set calc.set('save-integrals', 1)); cannot compute real <S^2>."
+            )
+        try:
+            s2, n_alpha, n_beta = compute_s2_from_density_overlap(dm[0], dm[1], s_mat)
+        except ValueError as exc:
+            if int(uhf) == 0:
+                return 0.0, None
+            return None, f"tblite <S^2> computation failed: {exc}"
+        if not np.isfinite(s2):
+            return None, "tblite <S^2> evaluated to non-finite value."
+        warn: str | None = None
+        if abs((n_alpha - n_beta) - float(uhf)) > 1.0e-2:
+            warn = (
+                f"tblite electron spin-excess mismatch: Tr((P_a - P_b) S)={n_alpha - n_beta:.4f} "
+                f"vs expected uhf={int(uhf)} (N_a={n_alpha:.4f}, N_b={n_beta:.4f})."
+            )
+        return float(s2), warn
+
+    if int(uhf) == 0:
+        return 0.0, None
+    return None, (
+        "tblite open-shell result missing spin-resolved 'density-matrix' of shape (2, nao, nao) "
+        "(ensure spin-polarization is enabled); cannot compute real <S^2>."
+    )
+
+
 def _extract_tblite_spin_pop(
     atomic_numbers: np.ndarray,
     res_dict: dict[str, Any],
@@ -239,9 +484,11 @@ def _extract_tblite_spin_pop(
     n_at = len(atomic_numbers)
     if int(uhf) == 0:
         return np.zeros(n_at, dtype=np.float64)
-    dm = np.asarray(res_dict.get("density-matrix"), dtype=np.float64)
-    coeffs = np.asarray(res_dict.get("orbital-coefficients"), dtype=np.float64)
-    if dm.ndim != 3 or dm.shape[0] != 2 or coeffs.ndim != 3:
+    dm_raw = res_dict.get("density-matrix")
+    if dm_raw is None:
+        return np.full(n_at, float(uhf) / max(n_at, 1), dtype=np.float64)
+    dm = np.asarray(dm_raw, dtype=np.float64)
+    if dm.ndim != 3 or dm.shape[0] != 2:
         return np.full(n_at, float(uhf) / max(n_at, 1), dtype=np.float64)
 
     norb = dm.shape[1]
@@ -249,8 +496,18 @@ def _extract_tblite_spin_pop(
     if any(c < 0 for c in counts) or sum(counts) != norb:
         return np.full(n_at, float(uhf) / max(n_at, 1), dtype=np.float64)
     try:
-        gram = coeffs[0] @ coeffs[0].T
-        s_mat = np.linalg.pinv(gram, rcond=1.0e-10)
+        s_raw = res_dict.get("overlap-matrix")
+        if s_raw is not None:
+            s_mat = np.asarray(s_raw, dtype=np.float64)
+            if s_mat.shape != (norb, norb):
+                raise ValueError("overlap-matrix shape mismatch")
+        else:
+            coeffs_raw = res_dict.get("orbital-coefficients")
+            coeffs = np.asarray(coeffs_raw, dtype=np.float64)
+            if coeffs.ndim != 3:
+                return np.full(n_at, float(uhf) / max(n_at, 1), dtype=np.float64)
+            gram = coeffs[0] @ coeffs[0].T
+            s_mat = np.linalg.pinv(gram, rcond=1.0e-10)
         diag_spin = np.einsum("ij,ji->i", dm[0] - dm[1], s_mat)
         out = np.zeros(n_at, dtype=np.float64)
         cursor = 0
@@ -279,6 +536,7 @@ class TbliteGFN2Oracle(QuantumOracle):
         variational_forces=True,
         fd_verified_max_err_eh_bohr=1.0e-6,
         is_non_circular_auditor=False,
+        engine_track="semiempirical",
     )
 
     def __init__(
@@ -289,23 +547,37 @@ class TbliteGFN2Oracle(QuantumOracle):
         max_iter: int = 250,
         spin_polarization: bool = True,
         electronic_temperature_k: float = 300.0,
+        strict_s2: bool = False,
     ) -> None:
         self.method = str(method)
         self.accuracy = float(accuracy)
         self.max_iter = int(max_iter)
         self.spin_polarization = bool(spin_polarization)
         self.electronic_temperature_k = float(electronic_temperature_k)
+        self.strict_s2 = bool(strict_s2)
         self.total_calls = 0
 
     def _eval_one_raw(
         self, mol: MoleculeInput, want_forces: bool
-    ) -> tuple[float, np.ndarray | None, bool, float, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    ) -> tuple[
+        float,
+        np.ndarray | None,
+        bool,
+        float,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        str | None,
+        str | None,
+    ]:
         from tblite.interface import Calculator
 
         self.validate_molecule(mol)
         z = np.asarray(mol.atomic_numbers, dtype=np.int32)
         pos_b = np.asarray(mol.coords_ang, dtype=np.float64).reshape(-1, 3) * BOHR_PER_ANGSTROM
         n_at = mol.n_atoms
+        s2_strict_exc: RuntimeError | None = None
         try:
             calc = Calculator(
                 self.method,
@@ -319,8 +591,11 @@ class TbliteGFN2Oracle(QuantumOracle):
             calc.set("max-iter", self.max_iter)
             # tblite expects electronic temperature in Hartree (atomic units), not Kelvin.
             calc.set("temperature", self.electronic_temperature_k * 3.1668115634556e-6)
-            if self.spin_polarization and int(mol.uhf) > 0:
-                calc.add("spin-polarization", 1.0)
+            if int(mol.uhf) > 0:
+                # Required in tblite 0.7.0 so res.dict() exposes 'overlap-matrix' for real <S^2>.
+                calc.set("save-integrals", 1)
+                if self.spin_polarization:
+                    calc.add("spin-polarization", 1.0)
             res = calc.singlepoint()
             d = res.dict()
             e_val = float(d["energy"])
@@ -333,12 +608,43 @@ class TbliteGFN2Oracle(QuantumOracle):
             s_at = _extract_tblite_spin_pop(z, d, int(mol.uhf))
             w_mat = _extract_tblite_wiberg(d["bond-orders"], n_at)
             w_val = w_mat.sum(axis=1)
-            return e_val, forces, ok, mol.exact_s2, q_at, s_at, w_val, w_mat
-        except Exception:
+            s2_opt: float | None = None
+            s2_warn: str | None = None
+            if ok:
+                s2_opt, s2_warn = compute_tblite_s2(d, int(mol.uhf))
+                if s2_opt is None:
+                    msg = f"TbliteGFN2Oracle: {s2_warn} (recording s2=NaN; never substituting exact_s2)."
+                    warnings.warn(msg, RuntimeWarning, stacklevel=2)
+                    if self.strict_s2:
+                        s2_strict_exc = RuntimeError(msg)
+                    s2_val = float("nan")
+                else:
+                    if s2_warn is not None:
+                        warnings.warn(f"TbliteGFN2Oracle: {s2_warn}", RuntimeWarning, stacklevel=2)
+                    s2_val = float(s2_opt)
+            else:
+                s2_val = float("nan")
+            if s2_strict_exc is not None:
+                raise s2_strict_exc
+            return e_val, forces, ok, s2_val, q_at, s_at, w_val, w_mat, s2_warn, None
+        except Exception as exc:
+            if s2_strict_exc is not None and exc is s2_strict_exc:
+                raise
             nan_f = np.full((n_at, 3), np.nan, dtype=np.float64) if want_forces else None
             zeros_n = np.zeros(n_at, dtype=np.float64)
             zeros_nn = np.zeros((n_at, n_at), dtype=np.float64)
-            return float("nan"), nan_f, False, mol.exact_s2, zeros_n, zeros_n, zeros_n, zeros_nn
+            return (
+                float("nan"),
+                nan_f,
+                False,
+                float("nan"),
+                zeros_n,
+                zeros_n,
+                zeros_n,
+                zeros_nn,
+                None,
+                f"{type(exc).__name__}: {exc}",
+            )
 
     def evaluate_batch(
         self,
@@ -358,20 +664,30 @@ class TbliteGFN2Oracle(QuantumOracle):
                 wiberg_val=[],
                 wiberg_mat=[],
                 calls_consumed=0,
+                exact_s2=np.zeros(0, dtype=np.float64),
+                spin_contamination=np.zeros(0, dtype=np.float64),
+                s2_warnings=[],
+                errors=[],
             )
 
         rows = [self._eval_one_raw(m, want_forces) for m in molecules]
         self.total_calls += n
+        s2_arr = np.array([r[3] for r in rows], dtype=np.float64)
+        exact_arr = np.array([m.exact_s2 for m in molecules], dtype=np.float64)
         return OracleBatchResult(
             energies_eh=np.array([r[0] for r in rows], dtype=np.float64),
             forces_eh_bohr=[r[1] for r in rows] if want_forces else None,  # type: ignore[misc]
             converged=np.array([r[2] for r in rows], dtype=bool),
-            s2_expectation=np.array([r[3] for r in rows], dtype=np.float64),
+            s2_expectation=s2_arr,
             q_atomic=[r[4] for r in rows],
             s_atomic=[r[5] for r in rows],
             wiberg_val=[r[6] for r in rows],
             wiberg_mat=[r[7] for r in rows],
             calls_consumed=n,
+            exact_s2=exact_arr,
+            spin_contamination=s2_arr - exact_arr,
+            s2_warnings=[r[8] for r in rows],
+            errors=[r[9] for r in rows],
         )
 
 
@@ -400,6 +716,7 @@ class AIMNet2Oracle(QuantumOracle):
                 supports_electronic_features=True,
                 variational_forces=True,
                 is_non_circular_auditor=False,
+                engine_track="mlip",
             )
         elif variant == "aimnet2_wb97m_d3":
             self.capabilities = OracleCapabilities(
@@ -410,6 +727,7 @@ class AIMNet2Oracle(QuantumOracle):
                 supports_electronic_features=True,
                 variational_forces=True,
                 is_non_circular_auditor=False,
+                engine_track="mlip",
             )
         else:
             raise ValueError(
@@ -638,10 +956,14 @@ class AIMNet2Oracle(QuantumOracle):
 
 
 class PySCFDftOracle(QuantumOracle):
-    """Independent non-circular black-box hybrid-DFT auditor (PySCF / GPU4PySCF).
+    """Independent non-circular black-box hybrid-DFT auditor (Track A: PySCF / GPU4PySCF).
 
     NEVER permitted in RLVR training, hyperparameter selection, or early stopping.
+    Strictly isolated from Track B (``GenerativeQCOracle``) with its own deduplication
+    cache directory, fail-closed budget enforcement, and zero cross-engine fallback.
     """
+
+    engine_track: str = "gpu4pyscf"
 
     def __init__(
         self,
@@ -653,20 +975,46 @@ class PySCFDftOracle(QuantumOracle):
         conv_tol: float = 1.0e-8,
         max_cycle: int = 120,
         qc_python: str | Path | None = None,
+        cache_dir: str | Path | None = None,
+        max_calls: int | None = None,
+        max_hessian_calls: int | None = None,
+        hessian_call_weight: int = 1,
+        hessian_grid_response: bool = False,
+        density_fit: bool = False,
     ) -> None:
+        if max_calls is not None and int(max_calls) < 0:
+            raise ValueError(f"max_calls must be >= 0, got {max_calls}")
+        if max_hessian_calls is not None and int(max_hessian_calls) < 0:
+            raise ValueError(f"max_hessian_calls must be >= 0, got {max_hessian_calls}")
+        if int(hessian_call_weight) < 1:
+            raise ValueError(f"hessian_call_weight must be >= 1, got {hessian_call_weight}")
+
         self.xc = str(xc)
         self.basis = str(basis)
         self.grid_level = int(grid_level)
         self.use_gpu = bool(use_gpu)
         self.conv_tol = float(conv_tol)
         self.max_cycle = int(max_cycle)
+        self.max_calls = int(max_calls) if max_calls is not None else None
+        self.max_hessian_calls = int(max_hessian_calls) if max_hessian_calls is not None else None
+        self.hessian_call_weight = int(hessian_call_weight)
+        self.hessian_grid_response = bool(hessian_grid_response)
+        self.density_fit = bool(density_fit)
         env_py = os.environ.get("RXNRLVR_QC_PYTHON") or os.environ.get("XTBFLOW_QC_PYTHON")
         self.qc_python = (
             Path(qc_python)
             if qc_python is not None
             else (Path(env_py) if env_py else None)
         )
+        env_cache = os.environ.get("RXNRLVR_PYSCF_CACHE_DIR")
+        resolved_cache = cache_dir if cache_dir is not None else env_cache
+        self.cache_dir = Path(resolved_cache) if resolved_cache else None
         self.name = f"pyscf_{'gpu' if use_gpu else 'cpu'}_{xc}_{basis}"
+        self._cache: OracleDiskCache | None = (
+            OracleDiskCache(self.cache_dir, track=self.engine_track, namespace=self.name)
+            if self.cache_dir is not None
+            else None
+        )
         self.capabilities = OracleCapabilities(
             name=self.name,
             supported_elements=PERIODIC_TABLE_ELEMENTS,
@@ -675,8 +1023,129 @@ class PySCFDftOracle(QuantumOracle):
             supports_electronic_features=False,
             variational_forces=True,
             is_non_circular_auditor=True,
+            supports_analytic_hessian=True,
+            supports_analytic_hvp=False,
+            engine_track=self.engine_track,
         )
         self.total_calls = 0
+        self.n_energy_calls = 0
+        self.n_force_calls = 0
+        self.n_hessian_calls = 0
+        self.n_hvp_calls = 0
+        self.n_cache_hits = 0
+        self.n_failures = 0
+        self.sp_gpu_sec = 0.0
+        self.hessian_gpu_sec = 0.0
+        self.hvp_gpu_sec = 0.0
+        self.cold_call_sec: float | None = None
+        self.warm_call_secs: list[float] = []
+        self.last_error: str | None = None
+
+    def _method_signature(self, *, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        sig: dict[str, Any] = {
+            "engine": "pyscf_gpu4pyscf",
+            "xc": self.xc.lower(),
+            "basis": self.basis.lower(),
+            "grid_level": self.grid_level,
+            "use_gpu": self.use_gpu,
+            "conv_tol": self.conv_tol,
+            "max_cycle": self.max_cycle,
+            "density_fit": self.density_fit,
+        }
+        if extra:
+            sig.update(extra)
+        return sig
+
+    def _check_budget(self, add_calls: int, *, add_hessian: int = 0) -> None:
+        if self.max_calls is not None and self.total_calls + add_calls > self.max_calls:
+            raise OracleBudgetExceededError(
+                f"Track A ({self.name}) DFT call budget exceeded: "
+                f"used={self.total_calls}, requested={add_calls}, cap={self.max_calls}."
+            )
+        if (
+            self.max_hessian_calls is not None
+            and add_hessian > 0
+            and self.n_hessian_calls + add_hessian > self.max_hessian_calls
+        ):
+            raise OracleBudgetExceededError(
+                f"Track A ({self.name}) analytic Hessian budget exceeded: "
+                f"used={self.n_hessian_calls}, requested={add_hessian}, cap={self.max_hessian_calls}."
+            )
+
+    def _sync_cuda_if_needed(self) -> None:
+        if not self.use_gpu:
+            return
+        cupy_mod = sys.modules.get("cupy")
+        if cupy_mod is not None:
+            try:
+                cupy_mod.cuda.Stream.null.synchronize()
+            except Exception:
+                pass
+
+    def _record_sp_timing(self, elapsed: float, n_items: int) -> None:
+        self.sp_gpu_sec += float(elapsed)
+        if n_items <= 0:
+            return
+        per_item = float(elapsed) / float(n_items)
+        if self.cold_call_sec is None:
+            self.cold_call_sec = per_item
+            if n_items > 1:
+                self.warm_call_secs.extend([per_item] * (n_items - 1))
+        else:
+            self.warm_call_secs.extend([per_item] * n_items)
+
+    def get_accounting(self) -> dict[str, Any]:
+        return {
+            "engine_track": self.engine_track,
+            "engine_name": self.name,
+            "total_calls": int(self.total_calls),
+            "n_energy_calls": int(self.n_energy_calls),
+            "n_force_calls": int(self.n_force_calls),
+            "n_hessian_calls": int(self.n_hessian_calls),
+            "n_hvp_calls": int(self.n_hvp_calls),
+            "hessian_call_weight": int(self.hessian_call_weight),
+            "n_cache_hits": int(self.n_cache_hits),
+            "n_failures": int(self.n_failures),
+            "sp_gpu_sec": round(float(self.sp_gpu_sec), 6),
+            "hessian_gpu_sec": round(float(self.hessian_gpu_sec), 6),
+            "hvp_gpu_sec": round(float(self.hvp_gpu_sec), 6),
+            "total_gpu_sec": round(float(self.sp_gpu_sec + self.hessian_gpu_sec + self.hvp_gpu_sec), 6),
+            "cold_call_sec": round(float(self.cold_call_sec), 6) if self.cold_call_sec is not None else None,
+            "warm_call_sec_mean": (
+                round(float(np.mean(self.warm_call_secs)), 6) if self.warm_call_secs else None
+            ),
+            "max_calls": self.max_calls,
+            "max_hessian_calls": self.max_hessian_calls,
+            "remaining_calls": (self.max_calls - self.total_calls) if self.max_calls is not None else None,
+        }
+
+    def get_provenance(self) -> dict[str, Any]:
+        versions: dict[str, str | None] = {"pyscf": None, "gpu4pyscf": None, "cupy": None}
+        for pkg in ("pyscf", "gpu4pyscf", "cupy"):
+            mod = sys.modules.get(pkg)
+            if mod is None and self._can_run_in_process():
+                try:
+                    mod = importlib.import_module(pkg)
+                except Exception:
+                    mod = None
+            if mod is not None:
+                versions[pkg] = str(getattr(mod, "__version__", "unknown"))
+        return {
+            "engine_track": self.engine_track,
+            "engine_name": self.name,
+            "method": f"{self.xc}/{self.basis}",
+            "xc": self.xc,
+            "basis": self.basis,
+            "grid_level": self.grid_level,
+            "use_gpu": self.use_gpu,
+            "conv_tol": self.conv_tol,
+            "max_cycle": self.max_cycle,
+            "density_fit": self.density_fit,
+            "hessian_grid_response": self.hessian_grid_response,
+            "cache_dir": str(self.cache_dir) if self.cache_dir is not None else None,
+            "versions": versions,
+            "cross_fallback_allowed": False,
+        }
 
     def _can_run_in_process(self) -> bool:
         try:
@@ -703,16 +1172,116 @@ class PySCFDftOracle(QuantumOracle):
                 converged=np.zeros(0, dtype=bool),
                 s2_expectation=np.zeros(0, dtype=np.float64),
                 calls_consumed=0,
+                exact_s2=np.zeros(0, dtype=np.float64),
+                spin_contamination=np.zeros(0, dtype=np.float64),
+                errors=[],
+                cache_hits=0,
+                gpu_sec=0.0,
             )
-        self.total_calls += n
-        if self._can_run_in_process():
-            return self._eval_in_process(molecules, want_forces=want_forces)
-        if self.qc_python is None or not self.qc_python.exists():
-            raise RuntimeError(
-                "PySCF/GPU4PySCF not importable in current interpreter; set RXNRLVR_QC_PYTHON "
-                "or pass qc_python pointing to the QC environment."
-            )
-        return self._eval_subprocess(molecules, want_forces=want_forces)
+
+        energies = np.full(n, np.nan, dtype=np.float64)
+        conv = np.zeros(n, dtype=bool)
+        s2 = np.full(n, np.nan, dtype=np.float64)
+        exact_arr = np.array([m.exact_s2 for m in molecules], dtype=np.float64)
+        forces_out: list[np.ndarray] | None = (
+            [np.full((m.n_atoms, 3), np.nan, dtype=np.float64) for m in molecules]
+            if want_forces
+            else None
+        )
+        errors: list[str | None] = [None] * n
+
+        sig = self._method_signature()
+        uncached_idxs: list[int] = []
+        cache_keys: dict[int, str] = {}
+        hits = 0
+        for i, mol in enumerate(molecules):
+            if self._cache is not None:
+                k_f = self._cache.make_key("sp_f", sig, mol)
+                k_e = self._cache.make_key("sp", sig, mol)
+                hit = self._cache.get(k_f)
+                if hit is None and not want_forces:
+                    hit = self._cache.get(k_e)
+                if hit is not None:
+                    meta, arrs = hit
+                    if (not want_forces) or ("forces" in arrs):
+                        energies[i] = float(meta["energy_eh"])
+                        s2_raw = meta.get("s2_expectation")
+                        s2[i] = float(s2_raw) if s2_raw is not None else float("nan")
+                        if want_forces and forces_out is not None:
+                            forces_out[i] = np.asarray(arrs["forces"], dtype=np.float64).reshape(
+                                mol.n_atoms, 3
+                            )
+                        conv[i] = True
+                        hits += 1
+                        continue
+                cache_keys[i] = k_f if want_forces else k_e
+            uncached_idxs.append(i)
+
+        self.n_cache_hits += hits
+        n_miss = len(uncached_idxs)
+        elapsed = 0.0
+        if n_miss > 0:
+            self._check_budget(n_miss)
+            miss_mols = [molecules[i] for i in uncached_idxs]
+            in_proc = self._can_run_in_process()
+            if (not in_proc) and (self.qc_python is None or not self.qc_python.exists()):
+                raise RuntimeError(
+                    "PySCF/GPU4PySCF not importable in current interpreter; set RXNRLVR_QC_PYTHON "
+                    "or pass qc_python pointing to the QC environment."
+                )
+            self.total_calls += n_miss
+            if want_forces:
+                self.n_force_calls += n_miss
+            else:
+                self.n_energy_calls += n_miss
+            t0 = time.perf_counter()
+            if in_proc:
+                sub = self._eval_in_process(miss_mols, want_forces=want_forces)
+                self._sync_cuda_if_needed()
+            else:
+                sub = self._eval_subprocess(miss_mols, want_forces=want_forces)
+            elapsed = time.perf_counter() - t0
+            self._record_sp_timing(elapsed, n_miss)
+
+            for k, orig_i in enumerate(uncached_idxs):
+                energies[orig_i] = float(sub.energies_eh[k])
+                ok_k = bool(sub.converged[k])
+                conv[orig_i] = ok_k
+                s2[orig_i] = float(sub.s2_expectation[k])
+                if sub.errors is not None:
+                    errors[orig_i] = sub.errors[k]
+                if want_forces and forces_out is not None and sub.forces_eh_bohr is not None:
+                    forces_out[orig_i] = sub.forces_eh_bohr[k]
+                if not ok_k:
+                    self.n_failures += 1
+                    if errors[orig_i]:
+                        self.last_error = errors[orig_i]
+                elif self._cache is not None and orig_i in cache_keys:
+                    arr_payload: dict[str, np.ndarray] = {}
+                    if want_forces and forces_out is not None:
+                        arr_payload["forces"] = forces_out[orig_i]
+                    self._cache.put(
+                        cache_keys[orig_i],
+                        {
+                            "energy_eh": float(energies[orig_i]),
+                            "s2_expectation": float(s2[orig_i]) if np.isfinite(s2[orig_i]) else None,
+                            "want_forces": want_forces,
+                        },
+                        arr_payload,
+                    )
+
+        return OracleBatchResult(
+            energies_eh=energies,
+            forces_eh_bohr=forces_out,
+            converged=conv,
+            s2_expectation=s2,
+            calls_consumed=n_miss,
+            exact_s2=exact_arr,
+            spin_contamination=s2 - exact_arr,
+            errors=errors,
+            cache_hits=hits,
+            gpu_sec=elapsed,
+        )
 
     def _eval_in_process(
         self, molecules: list[MoleculeInput], *, want_forces: bool
@@ -729,8 +1298,9 @@ class PySCFDftOracle(QuantumOracle):
 
         energies = np.full(len(molecules), np.nan, dtype=np.float64)
         conv = np.zeros(len(molecules), dtype=bool)
-        s2 = np.array([m.exact_s2 for m in molecules], dtype=np.float64)
+        s2 = np.array([0.0 if m.uhf == 0 else np.nan for m in molecules], dtype=np.float64)
         forces_out: list[np.ndarray] | None = [] if want_forces else None
+        errors: list[str | None] = [None] * len(molecules)
 
         for i, mol_in in enumerate(molecules):
             n_at = mol_in.n_atoms
@@ -751,27 +1321,36 @@ class PySCFDftOracle(QuantumOracle):
                 else:
                     mf = cpu_dft.UKS(mol) if mol_in.uhf > 0 else cpu_dft.RKS(mol)
                     mf.xc = self.xc
+                if self.density_fit:
+                    mf = mf.density_fit()
                 mf.grids.level = self.grid_level
                 mf.conv_tol = self.conv_tol
                 mf.max_cycle = self.max_cycle
-                e_val = float(mf.kernel())
+                e_val = float(_to_numpy_f64(mf.kernel()).item())
                 ok = bool(mf.converged) and bool(np.isfinite(e_val))
                 energies[i] = e_val
+                if not ok:
+                    errors[i] = "scf_not_converged"
                 if mol_in.uhf > 0 and ok:
-                    s2[i] = float(mf.spin_square()[0])
+                    s2_val = float(_to_numpy_f64(mf.spin_square()[0]).item())
+                    s2[i] = s2_val
+                elif not ok:
+                    s2[i] = float("nan")
                 if want_forces and forces_out is not None:
                     if ok:
-                        g_ha_b = np.asarray(mf.nuc_grad_method().kernel(), dtype=np.float64).reshape(
-                            n_at, 3
-                        )
+                        g_ha_b = _to_numpy_f64(mf.nuc_grad_method().kernel()).reshape(n_at, 3)
                         f_ha_b = -g_ha_b
                         ok = ok and bool(np.all(np.isfinite(f_ha_b)))
+                        if not ok:
+                            errors[i] = "nonfinite_gradient"
                         forces_out.append(f_ha_b)
                     else:
                         forces_out.append(np.full((n_at, 3), np.nan, dtype=np.float64))
                 conv[i] = ok
-            except Exception:
+            except Exception as exc:
                 conv[i] = False
+                s2[i] = float("nan")
+                errors[i] = f"{type(exc).__name__}: {exc}"
                 if want_forces and forces_out is not None:
                     forces_out.append(np.full((n_at, 3), np.nan, dtype=np.float64))
 
@@ -781,6 +1360,7 @@ class PySCFDftOracle(QuantumOracle):
             converged=conv,
             s2_expectation=s2,
             calls_consumed=len(molecules),
+            errors=errors,
         )
 
     def _eval_subprocess(
@@ -794,6 +1374,7 @@ class PySCFDftOracle(QuantumOracle):
             "use_gpu": self.use_gpu,
             "conv_tol": self.conv_tol,
             "max_cycle": self.max_cycle,
+            "density_fit": self.density_fit,
             "want_forces": want_forces,
             "molecules": [
                 {
@@ -801,7 +1382,6 @@ class PySCFDftOracle(QuantumOracle):
                     "coords_ang": np.asarray(m.coords_ang, dtype=np.float64).tolist(),
                     "charge": int(round(m.charge)),
                     "uhf": int(m.uhf),
-                    "exact_s2": m.exact_s2,
                 }
                 for m in molecules
             ],
@@ -809,6 +1389,8 @@ class PySCFDftOracle(QuantumOracle):
         worker = "\n".join(
             [
                 "import contextlib, json, sys, numpy as np",
+                "def _np(x):",
+                "    return np.asarray(x.get() if hasattr(x, 'get') else x, dtype=np.float64)",
                 "req = json.load(sys.stdin)",
                 "out = []",
                 "with contextlib.redirect_stdout(sys.stderr):",
@@ -825,18 +1407,26 @@ class PySCFDftOracle(QuantumOracle):
                 "            else:",
                 "                mf = cpu_dft.UKS(mol) if m['uhf'] > 0 else cpu_dft.RKS(mol)",
                 "                mf.xc = req['xc']",
+                "            if req.get('density_fit'):",
+                "                mf = mf.density_fit()",
                 "            mf.grids.level = req['grid_level']",
                 "            mf.conv_tol = req['conv_tol']",
                 "            mf.max_cycle = req['max_cycle']",
-                "            e = float(mf.kernel())",
+                "            e = float(_np(mf.kernel()).item())",
                 "            ok = bool(mf.converged) and bool(np.isfinite(e))",
-                "            s2 = float(mf.spin_square()[0]) if (ok and m['uhf'] > 0) else float(m['exact_s2'])",
+                "            err = None if ok else 'scf_not_converged'",
+                "            s2 = float(_np(mf.spin_square()[0]).item()) if (ok and m['uhf'] > 0) else (0.0 if ok else None)",
                 "            f = None",
                 "            if req['want_forces'] and ok:",
-                "                f = (-np.asarray(mf.nuc_grad_method().kernel(), dtype=np.float64)).tolist()",
-                "            out.append({'ok': ok, 'e': e, 's2': s2, 'f': f})",
-                "        except Exception:",
-                "            out.append({'ok': False, 'e': None, 's2': float(m['exact_s2']), 'f': None})",
+                "                g = _np(mf.nuc_grad_method().kernel())",
+                "                if np.all(np.isfinite(g)):",
+                "                    f = (-g).tolist()",
+                "                else:",
+                "                    ok = False",
+                "                    err = 'nonfinite_gradient'",
+                "            out.append({'ok': ok, 'e': e if ok else None, 's2': s2, 'f': f, 'err': err})",
+                "        except Exception as exc:",
+                "            out.append({'ok': False, 'e': None, 's2': None, 'f': None, 'err': f'{type(exc).__name__}: {exc}'})",
                 "json.dump(out, sys.stdout)",
             ]
         )
@@ -850,11 +1440,13 @@ class PySCFDftOracle(QuantumOracle):
         rows = json.loads(proc.stdout)
         energies = np.full(len(molecules), np.nan, dtype=np.float64)
         conv = np.zeros(len(molecules), dtype=bool)
-        s2 = np.array([m.exact_s2 for m in molecules], dtype=np.float64)
+        s2 = np.full(len(molecules), np.nan, dtype=np.float64)
         forces_out: list[np.ndarray] | None = [] if want_forces else None
+        errors: list[str | None] = [None] * len(molecules)
         for i, r in enumerate(rows):
             n_at = molecules[i].n_atoms
-            s2[i] = float(r["s2"])
+            errors[i] = r.get("err")
+            s2[i] = float(r["s2"]) if r.get("s2") is not None else float("nan")
             if r["ok"] and r["e"] is not None:
                 energies[i] = float(r["e"])
                 ok = True
@@ -872,6 +1464,285 @@ class PySCFDftOracle(QuantumOracle):
             converged=conv,
             s2_expectation=s2,
             calls_consumed=len(molecules),
+            errors=errors,
+        )
+
+    def compute_hessian_cart(
+        self,
+        molecule: MoleculeInput,
+        *,
+        grid_response: bool | None = None,
+    ) -> HessianResult:
+        """Compute analytic RKS/UKS Cartesian Hessian ``(3N, 3N)`` in ``Eh / bohr^2``.
+
+        Recorded independently in ``n_hessian_calls`` and ``hessian_gpu_sec`` and charged
+        against ``max_calls`` / ``max_hessian_calls`` fail-closed before execution.
+        Never falls back to Track B (``GenerativeQCOracle``) or another functional.
+        """
+        self.validate_molecule(molecule)
+        use_gr = self.hessian_grid_response if grid_response is None else bool(grid_response)
+        spin_tag = "uks" if int(molecule.uhf) > 0 else "rks"
+        backend_tag = "gpu4pyscf" if self.use_gpu else "pyscf_cpu"
+        method_label = f"analytic_{backend_tag}_{spin_tag}"
+
+        sig = self._method_signature(extra={"grid_response": use_gr})
+        cache_key: str | None = None
+        if self._cache is not None:
+            cache_key = self._cache.make_key("hess", sig, molecule)
+            hit = self._cache.get(cache_key)
+            if hit is not None:
+                meta, arrs = hit
+                if "hessian" in arrs:
+                    self.n_cache_hits += 1
+                    n3 = 3 * molecule.n_atoms
+                    return HessianResult(
+                        hessian_cart_eh_bohr2=np.asarray(arrs["hessian"], dtype=np.float64).reshape(n3, n3),
+                        converged=True,
+                        method=str(meta.get("method", method_label)),
+                        calls_consumed=0,
+                        hessian_calls_consumed=0,
+                        gpu_sec=0.0,
+                        from_cache=True,
+                        raw_asymmetry_max=float(meta.get("raw_asymmetry_max", 0.0)),
+                        energy_eh=meta.get("energy_eh"),
+                        s2_expectation=meta.get("s2_expectation"),
+                        metadata={"grid_response": use_gr, "cached": True},
+                    )
+
+        self._check_budget(self.hessian_call_weight, add_hessian=1)
+        in_proc = self._can_run_in_process()
+        if (not in_proc) and (self.qc_python is None or not self.qc_python.exists()):
+            raise RuntimeError(
+                "PySCF/GPU4PySCF not importable in current interpreter; set RXNRLVR_QC_PYTHON "
+                "or pass qc_python pointing to the QC environment."
+            )
+
+        self.total_calls += self.hessian_call_weight
+        self.n_hessian_calls += 1
+        t0 = time.perf_counter()
+        if in_proc:
+            res = self._hessian_in_process(molecule, grid_response=use_gr, method_label=method_label)
+            self._sync_cuda_if_needed()
+        else:
+            res = self._hessian_subprocess(molecule, grid_response=use_gr, method_label=method_label)
+        elapsed = time.perf_counter() - t0
+        self.hessian_gpu_sec += float(elapsed)
+        res.gpu_sec = float(elapsed)
+        res.calls_consumed = self.hessian_call_weight
+        res.hessian_calls_consumed = 1
+
+        if not res.converged or res.hessian_cart_eh_bohr2 is None:
+            self.n_failures += 1
+            if res.error:
+                self.last_error = res.error
+        elif self._cache is not None and cache_key is not None:
+            self._cache.put(
+                cache_key,
+                {
+                    "method": res.method,
+                    "raw_asymmetry_max": res.raw_asymmetry_max,
+                    "energy_eh": res.energy_eh,
+                    "s2_expectation": res.s2_expectation,
+                    "grid_response": use_gr,
+                },
+                {"hessian": res.hessian_cart_eh_bohr2},
+            )
+        return res
+
+    def _hessian_in_process(
+        self, mol_in: MoleculeInput, *, grid_response: bool, method_label: str
+    ) -> HessianResult:
+        from pyscf import dft as cpu_dft
+        from pyscf import gto
+
+        n_at = mol_in.n_atoms
+        try:
+            atom_spec = [
+                (Z_TO_SYMBOL[int(z)], tuple(float(v) for v in xyz))
+                for z, xyz in zip(mol_in.atomic_numbers, mol_in.coords_ang, strict=True)
+            ]
+            mol = gto.M(
+                atom=atom_spec,
+                basis=self.basis,
+                charge=int(round(mol_in.charge)),
+                spin=int(mol_in.uhf),
+                verbose=0,
+            )
+            if self.use_gpu:
+                from gpu4pyscf.dft import rks as gpu_rks_mod
+                from gpu4pyscf.dft import uks as gpu_uks_mod
+
+                # Explicitly import gpu4pyscf.hessian.{rks,uks} so UKS.Hessian/RKS.Hessian attach.
+                if int(mol_in.uhf) > 0:
+                    importlib.import_module("gpu4pyscf.hessian.uks")
+                    mf = gpu_uks_mod.UKS(mol, xc=self.xc)
+                else:
+                    importlib.import_module("gpu4pyscf.hessian.rks")
+                    mf = gpu_rks_mod.RKS(mol, xc=self.xc)
+            else:
+                mf = cpu_dft.UKS(mol) if int(mol_in.uhf) > 0 else cpu_dft.RKS(mol)
+                mf.xc = self.xc
+            if self.density_fit:
+                mf = mf.density_fit()
+            mf.grids.level = self.grid_level
+            mf.conv_tol = self.conv_tol
+            mf.max_cycle = self.max_cycle
+            e_val = float(_to_numpy_f64(mf.kernel()).item())
+            if (not bool(mf.converged)) or (not np.isfinite(e_val)):
+                return HessianResult(
+                    hessian_cart_eh_bohr2=None,
+                    converged=False,
+                    method=method_label,
+                    energy_eh=e_val if np.isfinite(e_val) else None,
+                    error="scf_not_converged",
+                    metadata={"grid_response": grid_response},
+                )
+            s2_val: float | None = (
+                float(_to_numpy_f64(mf.spin_square()[0]).item()) if int(mol_in.uhf) > 0 else 0.0
+            )
+            hobj = mf.Hessian()
+            if hasattr(hobj, "grid_response"):
+                hobj.grid_response = bool(grid_response)
+            h_raw = _to_numpy_f64(hobj.kernel())
+            if h_raw.ndim == 4 and h_raw.shape == (n_at, n_at, 3, 3):
+                h_cart = h_raw.transpose(0, 2, 1, 3).reshape(3 * n_at, 3 * n_at)
+            elif h_raw.shape == (3 * n_at, 3 * n_at):
+                h_cart = h_raw.copy()
+            else:
+                return HessianResult(
+                    hessian_cart_eh_bohr2=None,
+                    converged=False,
+                    method=method_label,
+                    energy_eh=e_val,
+                    s2_expectation=s2_val,
+                    error=f"unexpected_hessian_shape:{h_raw.shape}",
+                    metadata={"grid_response": grid_response},
+                )
+            if not bool(np.all(np.isfinite(h_cart))):
+                return HessianResult(
+                    hessian_cart_eh_bohr2=None,
+                    converged=False,
+                    method=method_label,
+                    energy_eh=e_val,
+                    s2_expectation=s2_val,
+                    error="nonfinite_hessian",
+                    metadata={"grid_response": grid_response},
+                )
+            asym = float(np.max(np.abs(h_cart - h_cart.T)))
+            h_sym = 0.5 * (h_cart + h_cart.T)
+            return HessianResult(
+                hessian_cart_eh_bohr2=h_sym,
+                converged=True,
+                method=method_label,
+                raw_asymmetry_max=asym,
+                energy_eh=e_val,
+                s2_expectation=s2_val,
+                metadata={"grid_response": grid_response},
+            )
+        except Exception as exc:
+            return HessianResult(
+                hessian_cart_eh_bohr2=None,
+                converged=False,
+                method=method_label,
+                error=f"{type(exc).__name__}: {exc}",
+                metadata={"grid_response": grid_response},
+            )
+
+    def _hessian_subprocess(
+        self, mol_in: MoleculeInput, *, grid_response: bool, method_label: str
+    ) -> HessianResult:
+        assert self.qc_python is not None
+        payload = {
+            "xc": self.xc,
+            "basis": self.basis,
+            "grid_level": self.grid_level,
+            "use_gpu": self.use_gpu,
+            "conv_tol": self.conv_tol,
+            "max_cycle": self.max_cycle,
+            "density_fit": self.density_fit,
+            "grid_response": bool(grid_response),
+            "symbols": [Z_TO_SYMBOL[int(z)] for z in mol_in.atomic_numbers],
+            "coords_ang": np.asarray(mol_in.coords_ang, dtype=np.float64).tolist(),
+            "charge": int(round(mol_in.charge)),
+            "uhf": int(mol_in.uhf),
+        }
+        worker = "\n".join(
+            [
+                "import contextlib, importlib, json, sys, numpy as np",
+                "def _np(x):",
+                "    return np.asarray(x.get() if hasattr(x, 'get') else x, dtype=np.float64)",
+                "req = json.load(sys.stdin)",
+                "out = {'ok': False, 'err': 'unknown'}",
+                "with contextlib.redirect_stdout(sys.stderr):",
+                "    try:",
+                "        from pyscf import gto, dft as cpu_dft",
+                "        spec = [(s, tuple(c)) for s, c in zip(req['symbols'], req['coords_ang'])]",
+                "        mol = gto.M(atom=spec, basis=req['basis'], charge=req['charge'], spin=req['uhf'], verbose=0)",
+                "        if req['use_gpu']:",
+                "            from gpu4pyscf.dft import rks as grks, uks as guks",
+                "            if req['uhf'] > 0:",
+                "                importlib.import_module('gpu4pyscf.hessian.uks')",
+                "                mf = guks.UKS(mol, xc=req['xc'])",
+                "            else:",
+                "                importlib.import_module('gpu4pyscf.hessian.rks')",
+                "                mf = grks.RKS(mol, xc=req['xc'])",
+                "        else:",
+                "            mf = cpu_dft.UKS(mol) if req['uhf'] > 0 else cpu_dft.RKS(mol)",
+                "            mf.xc = req['xc']",
+                "        if req.get('density_fit'):",
+                "            mf = mf.density_fit()",
+                "        mf.grids.level = req['grid_level']",
+                "        mf.conv_tol = req['conv_tol']",
+                "        mf.max_cycle = req['max_cycle']",
+                "        e = float(_np(mf.kernel()).item())",
+                "        if (not bool(mf.converged)) or (not np.isfinite(e)):",
+                "            out = {'ok': False, 'e': e if np.isfinite(e) else None, 'err': 'scf_not_converged'}",
+                "        else:",
+                "            s2 = float(_np(mf.spin_square()[0]).item()) if req['uhf'] > 0 else 0.0",
+                "            hobj = mf.Hessian()",
+                "            if hasattr(hobj, 'grid_response'):",
+                "                hobj.grid_response = bool(req['grid_response'])",
+                "            h = _np(hobj.kernel())",
+                "            n = len(req['symbols'])",
+                "            if h.ndim == 4 and h.shape == (n, n, 3, 3):",
+                "                h = h.transpose(0, 2, 1, 3).reshape(3 * n, 3 * n)",
+                "            if h.shape == (3 * n, 3 * n) and np.all(np.isfinite(h)):",
+                "                asym = float(np.max(np.abs(h - h.T)))",
+                "                out = {'ok': True, 'e': e, 's2': s2, 'asym': asym, 'h': (0.5 * (h + h.T)).tolist(), 'err': None}",
+                "            else:",
+                "                out = {'ok': False, 'e': e, 's2': s2, 'err': f'invalid_hessian_shape_or_nan:{list(h.shape)}'}",
+                "    except Exception as exc:",
+                "        out = {'ok': False, 'err': f'{type(exc).__name__}: {exc}'}",
+                "json.dump(out, sys.stdout)",
+            ]
+        )
+        proc = subprocess.run(
+            [str(self.qc_python), "-c", worker],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        r = json.loads(proc.stdout)
+        if not r.get("ok"):
+            return HessianResult(
+                hessian_cart_eh_bohr2=None,
+                converged=False,
+                method=method_label,
+                energy_eh=r.get("e"),
+                s2_expectation=r.get("s2"),
+                error=str(r.get("err", "subprocess_hessian_failed")),
+                metadata={"grid_response": grid_response},
+            )
+        n3 = 3 * mol_in.n_atoms
+        return HessianResult(
+            hessian_cart_eh_bohr2=np.asarray(r["h"], dtype=np.float64).reshape(n3, n3),
+            converged=True,
+            method=method_label,
+            raw_asymmetry_max=float(r.get("asym", 0.0)),
+            energy_eh=r.get("e"),
+            s2_expectation=r.get("s2"),
+            metadata={"grid_response": grid_response},
         )
 
 
@@ -888,6 +1759,7 @@ class HarmonicSaddleMockOracle(QuantumOracle):
         variational_forces=True,
         fd_verified_max_err_eh_bohr=1.0e-7,
         is_non_circular_auditor=False,
+        engine_track="mock",
     )
 
     def __init__(
@@ -978,6 +1850,11 @@ class CapabilityRoutedOracle(QuantumOracle):
     """
 
     def __init__(self, primary: QuantumOracle, fallback: QuantumOracle) -> None:
+        if primary.capabilities.is_non_circular_auditor or fallback.capabilities.is_non_circular_auditor:
+            raise ValueError(
+                "Cross-engine routing/fallback is strictly forbidden for non-circular DFT auditors "
+                f"(got primary={primary.name!r}, fallback={fallback.name!r})."
+            )
         self.primary = primary
         self.fallback = fallback
         self.name = f"routed_{primary.name}_or_{fallback.name}"
@@ -1071,8 +1948,10 @@ def build_oracle(name: str, **kwargs: Any) -> QuantumOracle:
         )
         fallback = TbliteGFN2Oracle()
         return CapabilityRoutedOracle(primary, fallback)
-    if key in ("pyscf", "gpu4pyscf", "pyscf_dft", "hybrid_dft"):
+    if key in ("pyscf", "gpu4pyscf", "pyscf_dft", "hybrid_dft", "track_a"):
         return PySCFDftOracle(**kwargs)
+    if key in ("generativeqc", "gqc", "track_b"):
+        return GenerativeQCOracle(**kwargs)
     if key in ("sc_rxn_xtb", "sc_rxn_xtb_cc", "gqc_rxn_3c"):
         env_hint = (
             "RXNRLVR_RXNSQM_SRC / RXNRLVR_XTBLOOM_LIB / RXNRLVR_SC_CKPT"
@@ -1084,3 +1963,7 @@ def build_oracle(name: str, **kwargs: Any) -> QuantumOracle:
             f"Configure {env_hint} once the engine is synced to n2."
         )
     raise ValueError(f"Unknown oracle name: {name!r}")
+
+
+# Torch-free re-export of Track B (GenerativeQCOracle); imported lazily after base classes are bound.
+from rxnrlvr.generativeqc_oracle import GenerativeQCOracle  # noqa: E402, F401
