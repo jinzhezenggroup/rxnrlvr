@@ -276,7 +276,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--extra-provenance-json",
         type=Path,
         default=None,
-        help="Optional JSON mapping extra dataset NAME -> {url, doi, license, notes}.",
+        help=(
+            "Optional JSON mapping each extra dataset NAME -> {url/doi/license/source/...} "
+            "(fail-closed: every NAME passed via --extra-radical-npz must be a top-level dict key)."
+        ),
     )
     ap.add_argument(
         "--v2-manifest",
@@ -318,6 +321,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help="Force a normalized reaction family into World C (repeatable).",
+    )
+    ap.add_argument(
+        "--exclude-family",
+        action="append",
+        default=[],
+        help=(
+            "Exclude a normalized reaction family before union-find clustering (repeatable; "
+            "recorded under excluded_family:<fam>; conflicts with --force-world-{b,c}-family fail closed)."
+        ),
     )
     ap.add_argument("--world-b-fraction", type=float, default=0.50)
     ap.add_argument("--seed", type=int, default=20261218)
@@ -478,11 +490,24 @@ def _ingest_sources(args: argparse.Namespace) -> tuple[
                 }
 
     # 3. Extra standardized external radical NPZs
+    extra_specs = _parse_extra_npz_specs(args.extra_radical_npz)
     extra_prov: dict[str, Any] = {}
     if args.extra_provenance_json is not None:
-        extra_prov = json.loads(args.extra_provenance_json.read_text(encoding="utf-8"))
+        loaded_prov = json.loads(args.extra_provenance_json.read_text(encoding="utf-8"))
+        if not isinstance(loaded_prov, dict):
+            raise ValueError(
+                f"--extra-provenance-json {args.extra_provenance_json} must be a JSON object mapping NAME -> dict"
+            )
+        extra_prov = loaded_prov
+        for name, _path in extra_specs:
+            if name not in extra_prov or not isinstance(extra_prov[name], dict):
+                raise ValueError(
+                    f"--extra-provenance-json {args.extra_provenance_json} is missing required top-level "
+                    f"object key {name!r} for --extra-radical-npz (present keys: {sorted(extra_prov.keys())}; "
+                    f"expected schema: {{{name!r}: {{...}}}})"
+                )
 
-    for name, path in _parse_extra_npz_specs(args.extra_radical_npz):
+    for name, path in extra_specs:
         if not path.exists():
             raise FileNotFoundError(f"Extra radical NPZ {name!r} not found at {path}")
         recs = load_records_npz(path)
@@ -500,7 +525,7 @@ def _ingest_sources(args: argparse.Namespace) -> tuple[
                     taxonomy=args.family_taxonomy,
                 )
             _add_candidate(r)
-        prov = dict(extra_prov.get(name, {}))
+        prov = dict(extra_prov[name]) if name in extra_prov else {}
         sources_meta[f"extra::{name}"] = {
             **prov,
             "path": str(path),
@@ -572,8 +597,48 @@ def run_freeze(args: argparse.Namespace) -> dict[str, Any]:
             )
         )
 
+    excluded_fams = {
+        normalize_reaction_family(f, taxonomy=args.family_taxonomy)
+        for f in args.exclude_family
+        if str(f).strip()
+    }
+    force_b_norm = {
+        normalize_reaction_family(f, taxonomy=args.family_taxonomy)
+        for f in args.force_world_b_family
+        if str(f).strip()
+    }
+    force_c_norm = {
+        normalize_reaction_family(f, taxonomy=args.family_taxonomy)
+        for f in args.force_world_c_family
+        if str(f).strip()
+    }
+    excl_conflict = sorted(excluded_fams & (force_b_norm | force_c_norm))
+    if excl_conflict:
+        raise ValueError(
+            f"Conflicting --exclude-family and --force-world-{{b,c}}-family assignment: {excl_conflict}"
+        )
+
+    pre_excluded: dict[str, list[str]] = {}
+    if excluded_fams:
+        filtered_candidates: list[ReactionRecord] = []
+        for r in remaining_candidates:
+            fam = normalize_reaction_family(
+                r.reaction_family,
+                mechanism_class=r.mechanism_class,
+                reaction_id=r.reaction_id,
+                dataset=r.dataset,
+                formula=canonical_parent_formula(r.atomic_numbers),
+                taxonomy=args.family_taxonomy,
+            )
+            if fam and fam in excluded_fams:
+                pre_excluded.setdefault(f"excluded_family:{fam}", []).append(r.reaction_id.strip())
+            else:
+                filtered_candidates.append(r)
+    else:
+        filtered_candidates = remaining_candidates
+
     world_b_raw, world_c_raw, excluded_by_reason = split_radical_worlds(
-        remaining_candidates,
+        filtered_candidates,
         world_a=world_a,
         dev_radicals=dev_se,
         world_b_fraction=args.world_b_fraction,
@@ -586,6 +651,11 @@ def run_freeze(args: argparse.Namespace) -> dict[str, Any]:
         force_world_b_families=set(args.force_world_b_family),
         force_world_c_families=set(args.force_world_c_family),
     )
+    if pre_excluded:
+        merged_excl = dict(excluded_by_reason)
+        for k, vals in pre_excluded.items():
+            merged_excl[k] = sorted(merged_excl.get(k, []) + vals)
+        excluded_by_reason = dict(sorted(merged_excl.items()))
 
     world_b_se = [
         r.strip_targets_for_single_ended(require_unimolecular=True, covalent_scale=args.covalent_scale)
@@ -792,6 +862,7 @@ def run_freeze(args: argparse.Namespace) -> dict[str, Any]:
             "drop_v2_rl_pool": bool(args.drop_v2_rl_pool),
             "force_world_b_families": list(args.force_world_b_family),
             "force_world_c_families": list(args.force_world_c_family),
+            "exclude_families": sorted(excluded_fams),
             "skip_world_a": bool(args.skip_world_a),
             "bh9_source": args.bh9_source,
         },

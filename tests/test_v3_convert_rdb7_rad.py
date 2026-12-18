@@ -158,12 +158,28 @@ def test_parse_qchem_reactant_log_valid_and_fail_closed() -> None:
     with pytest.raises(ValueError, match="OPTIMIZATION CONVERGED"):
         mod.parse_qchem_reactant_log(_format_qchem_log(conv, converged=False))
 
-    # --allow-other-states permits explicit (-1, 3) -> uhf=2
+    # --allow-other-states permits explicit (-1, 3) -> uhf=2 (C2N: sum(Z)=19, 19-(-1)=20 even, uhf=2 even)
     _, _, q_alt, uhf_alt = mod.parse_qchem_reactant_log(
         _format_qchem_log(conv, state_line="-1 3", second_state_line="-1 3"),
         allow_other_states=True,
     )
     assert q_alt == -1.0 and uhf_alt == 2
+
+    # Electron-spin parity mismatch fails closed (CO: sum(Z)=14 even, charge=0, mult=2 -> uhf=1 odd)
+    co = [("C", 0.0, 0.0, 0.0), ("O", 1.13, 0.0, 0.0)]
+    with pytest.raises(ValueError, match="parity mismatch"):
+        mod.parse_qchem_reactant_log(_format_qchem_log(co, state_line="0 2", second_state_line="0 2"))
+
+    # Malformed pre-convergence SNO block is ignored when post-convergence Coordinates block is valid
+    malformed_pre = (
+        "$molecule\n0 2\nC 0 0 0\nF 1.35 0 0\n$end\n"
+        "Standard Nuclear Orientation (Angstroms)\n   GARBAGE_NOT_A_TABLE\n"
+        "  **  OPTIMIZATION CONVERGED  **\n"
+        "  Coordinates (Angstroms)\n     ATOM X Y Z\n"
+        "     1  C  0.0 0.0 0.0\n     2  F  1.35 0.0 0.0\n"
+    )
+    z_ok, _, _, _ = mod.parse_qchem_reactant_log(malformed_pre)
+    assert z_ok.tolist() == [6, 9]
 
 
 def test_convert_rdb7_rad_end_to_end_streaming_dedup_and_firewall(
@@ -329,11 +345,21 @@ def test_convert_rdb7_rad_end_to_end_streaming_dedup_and_firewall(
     assert summary["stats"]["n_ts_or_p_logs_opened"] == 0
     assert summary["source"]["provenance_verification"]["verified"] is True
 
-    # Determinism check
+    # Determinism check + --out-extra-prov-json wrapper
     out_npz2 = tmp_path / "rdb7_rad_2.npz"
-    rc2 = mod.main(["--csv", str(csv_p), "--tar", str(tar_p), "--out-npz", str(out_npz2)])
+    out_ep = tmp_path / "rdb7_rad.extra_prov.json"
+    rc2 = mod.main(
+        [
+            "--csv", str(csv_p),
+            "--tar", str(tar_p),
+            "--out-npz", str(out_npz2),
+            "--out-extra-prov-json", str(out_ep),
+        ]
+    )
     assert rc2 == 0
     assert hashlib.sha256(out_npz.read_bytes()).hexdigest() == hashlib.sha256(out_npz2.read_bytes()).hexdigest()
+    ep = json.loads(out_ep.read_text(encoding="utf-8"))
+    assert "rdb7_rad" in ep and ep["rdb7_rad"]["family_scheme"] == "per_formula_lowest_dE0_named_rmg_family"
 
 
 def test_convert_rdb7_rad_rejects_bad_inputs_and_is_torch_free(tmp_path: Path) -> None:

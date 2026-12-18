@@ -281,15 +281,17 @@ def parse_qchem_reactant_log(
     if coord_header_idx is not None:
         z_conv, x_conv = _parse_coord_table(lines, coord_header_idx + 1)
 
-    # 4. Find last Standard Nuclear Orientation (Angstroms) block for verification / fallback
+    # 4. Find last Standard Nuclear Orientation (Angstroms) block AFTER last OPTIMIZATION CONVERGED
     sno_idxs = [idx for idx, ln in enumerate(lines) if "Standard Nuclear Orientation (Angstroms)" in ln]
     z_sno: np.ndarray | None = None
     x_sno: np.ndarray | None = None
-    if sno_idxs:
+    if sno_idxs and sno_idxs[-1] > last_conv:
         z_sno, x_sno = _parse_coord_table(lines, sno_idxs[-1] + 1)
 
+    z_out: np.ndarray | None = None
+    x_out: np.ndarray | None = None
     if z_conv is not None and x_conv is not None:
-        if z_sno is not None and x_sno is not None and sno_idxs[-1] > last_conv:
+        if z_sno is not None and x_sno is not None:
             if not np.array_equal(z_conv, z_sno):
                 raise ValueError(f"{label}: post-convergence SNO atom ordering/elements differ from Coordinates block")
             mae = distance_matrix_mae(x_conv, x_sno)
@@ -297,13 +299,18 @@ def parse_qchem_reactant_log(
                 raise ValueError(
                     f"{label}: post-convergence SNO geometry differs from Coordinates block (dist MAE={mae:.6f} Å)"
                 )
-        return z_conv, x_conv, float(chg_i), uhf_i
+        z_out, x_out = z_conv, x_conv
+    elif z_sno is not None and x_sno is not None:
+        z_out, x_out = z_sno, x_sno
+    else:
+        raise ValueError(f"{label}: no converged Coordinates (Angstroms) or post-convergence SNO block found")
 
-    # Fallback: only accept last SNO if it occurred AFTER last OPTIMIZATION CONVERGED
-    if z_sno is not None and x_sno is not None and sno_idxs[-1] > last_conv:
-        return z_sno, x_sno, float(chg_i), uhf_i
-
-    raise ValueError(f"{label}: no converged Coordinates (Angstroms) or post-convergence SNO block found")
+    if (int(np.sum(z_out)) - int(chg_i)) % 2 != int(uhf_i) % 2:
+        raise ValueError(
+            f"{label}: electron-spin parity mismatch: sum(Z)={int(np.sum(z_out))}, "
+            f"charge={chg_i}, uhf={uhf_i}"
+        )
+    return z_out, x_out, float(chg_i), uhf_i
 
 
 def _assert_reactant_log_member(member_name: str) -> str:
@@ -334,7 +341,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--out-summary",
         type=Path,
         default=None,
-        help="Optional output JSON summary path (default: <out-npz>.summary.json).",
+        help="Optional output JSON summary path (default: <out-npz stem>.summary.json, via with_suffix).",
+    )
+    ap.add_argument(
+        "--out-extra-prov-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional output JSON wrapped as {'rdb7_rad': {...}} ready for "
+            "scripts/v3_0_freeze_splits.py --extra-provenance-json."
+        ),
     )
     ap.add_argument(
         "--provenance-json",
@@ -681,6 +697,19 @@ def convert_rdb7_rad(args: argparse.Namespace) -> dict[str, Any]:
     out_summary.parent.mkdir(parents=True, exist_ok=True)
     out_summary.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     summary["_written_summary_path"] = str(out_summary)
+    if args.out_extra_prov_json is not None:
+        wrapped = {
+            "rdb7_rad": {
+                "source": summary["source"],
+                "family_scheme": FAMILY_SCHEME,
+                "summary_schema": summary["schema"],
+                "summary_path": str(out_summary),
+                "npz_sha256": out_sha,
+            }
+        }
+        args.out_extra_prov_json.parent.mkdir(parents=True, exist_ok=True)
+        args.out_extra_prov_json.write_text(json.dumps(wrapped, indent=2) + "\n", encoding="utf-8")
+        summary["_written_extra_prov_path"] = str(args.out_extra_prov_json)
     return summary
 
 
