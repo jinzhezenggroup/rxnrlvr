@@ -177,9 +177,24 @@ def _parse_int_env(name: str, default: int) -> int:
     return int(raw) if raw is not None and raw.strip() != "" else int(default)
 
 
+def _parse_opt_int_env(name: str) -> int | None:
+    raw = os.environ.get(name)
+    return int(raw) if raw is not None and raw.strip() != "" else None
+
+
 def _parse_opt_float_env(name: str) -> float | None:
     raw = os.environ.get(name)
     return float(raw) if raw is not None and raw.strip() != "" else None
+
+
+_NATIVE_CPU_ONLY_SECOND_ORDER_KWARGS: frozenset[str] = frozenset(
+    {
+        "numeric_budget_bytes",
+        "response_budget_bytes",
+        "max_eri_primitives",
+        "max_map_terms",
+    }
+)
 
 
 def _filter_second_order_kwargs(
@@ -187,12 +202,13 @@ def _filter_second_order_kwargs(
     calc: Any,
     budget_kwargs: dict[str, int | None],
 ) -> dict[str, Any]:
-    """Filter second-order memory-budget kwargs to those accepted by ``fn`` and ``calc``.
+    """Filter second-order memory/work-budget kwargs to those accepted by ``fn`` and ``calc``.
 
     GenerativeQC's ``Calculator.hessian`` / ``hessian_vector_product`` reject
-    ``numeric_budget_bytes`` and ``response_budget_bytes`` with ``NotImplementedError``
-    unless ``calc._native_cpu_second_order`` is ``True`` (e.g. Python composite CPU
-    Hessians such as ``wb97m-v`` or CUDA paths do not accept those two kwargs).
+    ``numeric_budget_bytes``, ``response_budget_bytes``, ``max_eri_primitives``, and
+    ``max_map_terms`` with ``NotImplementedError`` unless ``calc._native_cpu_second_order``
+    is ``True`` (e.g. Python composite CPU Hessians such as ``wb97m-v`` or CUDA paths do
+    not accept those four kwargs).
     """
     allow_native_cpu_budgets = (
         bool(getattr(calc, "_native_cpu_second_order"))
@@ -210,7 +226,7 @@ def _filter_second_order_kwargs(
     for key, val in budget_kwargs.items():
         if val is None:
             continue
-        if key in ("numeric_budget_bytes", "response_budget_bytes") and not allow_native_cpu_budgets:
+        if key in _NATIVE_CPU_ONLY_SECOND_ORDER_KWARGS and not allow_native_cpu_budgets:
             continue
         if sig is not None and (not accepts_var_kw) and key not in sig.parameters:
             continue
@@ -260,6 +276,10 @@ class GenerativeQCOracle(QuantumOracle):
         output_budget_bytes: int | None = None,
         response_budget_bytes: int | None = None,
         numeric_budget_bytes: int | None = None,
+        max_nonlocal_pairs: int | None = None,
+        max_eri_primitives: int | None = None,
+        max_map_terms: int | None = None,
+        block_size: int | None = None,
         gqc_python: str | Path | None = None,
         calculator_factory: Callable[..., Any] | None = None,
     ) -> None:
@@ -361,6 +381,34 @@ class GenerativeQCOracle(QuantumOracle):
                 f"response_budget_bytes ({self.response_budget_bytes}) must be <= "
                 f"numeric_budget_bytes ({self.numeric_budget_bytes})."
             )
+        self.max_nonlocal_pairs = (
+            int(max_nonlocal_pairs)
+            if max_nonlocal_pairs is not None
+            else _parse_opt_int_env("RXNRLVR_GQC_MAX_NONLOCAL_PAIRS")
+        )
+        self.max_eri_primitives = (
+            int(max_eri_primitives)
+            if max_eri_primitives is not None
+            else _parse_opt_int_env("RXNRLVR_GQC_MAX_ERI_PRIMITIVES")
+        )
+        self.max_map_terms = (
+            int(max_map_terms)
+            if max_map_terms is not None
+            else _parse_opt_int_env("RXNRLVR_GQC_MAX_MAP_TERMS")
+        )
+        self.block_size = (
+            int(block_size)
+            if block_size is not None
+            else _parse_opt_int_env("RXNRLVR_GQC_BLOCK_SIZE")
+        )
+        for cname, cval in (
+            ("max_nonlocal_pairs", self.max_nonlocal_pairs),
+            ("max_eri_primitives", self.max_eri_primitives),
+            ("max_map_terms", self.max_map_terms),
+            ("block_size", self.block_size),
+        ):
+            if cval is not None and cval < 1:
+                raise ValueError(f"{cname} must be >= 1, got {cval}")
         env_py = os.environ.get("RXNRLVR_GQC_PYTHON")
         self.gqc_python = Path(gqc_python) if gqc_python is not None else (Path(env_py) if env_py else None)
         self._calculator_factory = calculator_factory
@@ -643,6 +691,10 @@ class GenerativeQCOracle(QuantumOracle):
                 "output_budget_bytes": self.output_budget_bytes,
                 "response_budget_bytes": self.response_budget_bytes,
                 "numeric_budget_bytes": self.numeric_budget_bytes,
+                "max_nonlocal_pairs": self.max_nonlocal_pairs,
+                "max_eri_primitives": self.max_eri_primitives,
+                "max_map_terms": self.max_map_terms,
+                "block_size": self.block_size,
             },
             "version": version,
             "executed_backends_seen": sorted(self.executed_backends_seen),
@@ -1074,6 +1126,10 @@ class GenerativeQCOracle(QuantumOracle):
                     "output_budget_bytes": self.output_budget_bytes,
                     "response_budget_bytes": self.response_budget_bytes,
                     "numeric_budget_bytes": self.numeric_budget_bytes,
+                    "max_nonlocal_pairs": self.max_nonlocal_pairs,
+                    "max_eri_primitives": self.max_eri_primitives,
+                    "max_map_terms": self.max_map_terms,
+                    "block_size": self.block_size,
                 },
             )
             h_res = calc.hessian(
@@ -1227,6 +1283,9 @@ class GenerativeQCOracle(QuantumOracle):
                     "integral_budget_bytes": self.integral_budget_bytes,
                     "response_budget_bytes": self.response_budget_bytes,
                     "numeric_budget_bytes": self.numeric_budget_bytes,
+                    "max_nonlocal_pairs": self.max_nonlocal_pairs,
+                    "max_eri_primitives": self.max_eri_primitives,
+                    "max_map_terms": self.max_map_terms,
                 },
             )
             r_obj = calc.hessian_vector_product(

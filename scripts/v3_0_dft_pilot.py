@@ -888,6 +888,9 @@ def _build_track_oracle(args: argparse.Namespace, cache_dir: Path | None) -> Qua
     if args.track == "generativeqc":
         from rxnrlvr.generativeqc_oracle import GenerativeQCOracle
 
+        def _gib(val: float | None) -> int | None:
+            return int(round(float(val) * (1024**3))) if val is not None else None
+
         return GenerativeQCOracle(
             method=args.gqc_method,
             rks_method=args.gqc_rks_method,
@@ -907,11 +910,15 @@ def _build_track_oracle(args: argparse.Namespace, cache_dir: Path | None) -> Qua
             max_calls=args.max_calls,
             max_hessian_calls=args.max_hessian_calls,
             max_hvp_calls=args.max_hvp_calls,
-            grid_budget_bytes=int(round(float(args.gqc_grid_budget_gib) * (1024**3))),
-            integral_budget_bytes=int(round(float(args.gqc_integral_budget_gib) * (1024**3))),
-            output_budget_bytes=int(round(float(args.gqc_output_budget_gib) * (1024**3))),
-            response_budget_bytes=int(round(float(args.gqc_response_budget_gib) * (1024**3))),
-            numeric_budget_bytes=int(round(float(args.gqc_numeric_budget_gib) * (1024**3))),
+            grid_budget_bytes=_gib(args.gqc_grid_budget_gib),
+            integral_budget_bytes=_gib(args.gqc_integral_budget_gib),
+            output_budget_bytes=_gib(args.gqc_output_budget_gib),
+            response_budget_bytes=_gib(args.gqc_response_budget_gib),
+            numeric_budget_bytes=_gib(args.gqc_numeric_budget_gib),
+            max_nonlocal_pairs=args.gqc_max_nonlocal_pairs,
+            max_eri_primitives=args.gqc_max_eri_primitives,
+            max_map_terms=args.gqc_max_map_terms,
+            block_size=args.gqc_block_size,
         )
     raise ValueError(f"Unsupported track: {args.track!r}")
 
@@ -949,7 +956,19 @@ def main() -> int:
     # Track A (PySCF / GPU4PySCF) settings
     ap.add_argument("--xc", type=str, default="wb97x")
     ap.add_argument("--grid-level", type=int, default=2)
-    ap.add_argument("--grid-response", action="store_true", help="Enable DFT grid response in GPU4PySCF Hessian.")
+    ap.add_argument(
+        "--grid-response",
+        dest="grid_response",
+        action="store_true",
+        default=True,
+        help="Enable DFT grid response in GPU4PySCF Hessian (default True; required for UKS/RKS < 2 cm^-1).",
+    )
+    ap.add_argument(
+        "--no-grid-response",
+        dest="grid_response",
+        action="store_false",
+        help="Disable DFT grid response in GPU4PySCF Hessian (diagnostic opt-out only).",
+    )
     ap.add_argument("--compare-grid-response", action="store_true", help="In hessian stage, test grid_response False & True.")
     ap.add_argument("--density-fit", action="store_true")
 
@@ -970,11 +989,15 @@ def main() -> int:
     ap.add_argument("--precision", type=str, default="fp64")
     ap.add_argument("--force-uks", action="store_true")
     ap.add_argument("--no-prepare-batch", action="store_true")
-    ap.add_argument("--gqc-grid-budget-gib", type=float, default=8.0)
-    ap.add_argument("--gqc-integral-budget-gib", type=float, default=4.0)
-    ap.add_argument("--gqc-output-budget-gib", type=float, default=1.0)
-    ap.add_argument("--gqc-response-budget-gib", type=float, default=4.0)
-    ap.add_argument("--gqc-numeric-budget-gib", type=float, default=4.0)
+    ap.add_argument("--gqc-grid-budget-gib", type=float, default=None)
+    ap.add_argument("--gqc-integral-budget-gib", type=float, default=None)
+    ap.add_argument("--gqc-output-budget-gib", type=float, default=None)
+    ap.add_argument("--gqc-response-budget-gib", type=float, default=None)
+    ap.add_argument("--gqc-numeric-budget-gib", type=float, default=None)
+    ap.add_argument("--gqc-max-nonlocal-pairs", type=int, default=None)
+    ap.add_argument("--gqc-max-eri-primitives", type=int, default=None)
+    ap.add_argument("--gqc-max-map-terms", type=int, default=None)
+    ap.add_argument("--gqc-block-size", type=int, default=None)
 
     # FD & Hessian stage settings
     ap.add_argument("--fd-delta-bohr", type=float, default=1.0e-3)

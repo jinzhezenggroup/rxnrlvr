@@ -979,7 +979,7 @@ class PySCFDftOracle(QuantumOracle):
         max_calls: int | None = None,
         max_hessian_calls: int | None = None,
         hessian_call_weight: int = 1,
-        hessian_grid_response: bool = False,
+        hessian_grid_response: bool = True,
         density_fit: bool = False,
     ) -> None:
         if max_calls is not None and int(max_calls) < 0:
