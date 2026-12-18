@@ -361,6 +361,7 @@ class ReactionRecord:
         *,
         allow_quarantined: bool = False,
         require_unimolecular: bool = False,
+        covalent_scale: float = 1.25,
     ) -> ReactionRecord:
         """Firewall copy removing all product, TS, barrier, and product-electronic fields.
 
@@ -368,7 +369,7 @@ class ReactionRecord:
         product-aligned reactant synthesis) unless ``allow_quarantined=True``, or if
         ``require_unimolecular=True`` and reactant ``R`` does not have exactly 1 connected component.
         """
-        self.ensure_reactant_metadata()
+        self.ensure_reactant_metadata(covalent_scale=covalent_scale)
         if not allow_quarantined:
             bad_q, reason_q = _is_explicitly_quarantined_or_bimol_tagged(self)
             if bad_q:
@@ -376,7 +377,9 @@ class ReactionRecord:
                     f"Refusing to expose quarantined record {self.reaction_id!r} to single-ended track: {reason_q}"
                 )
         if require_unimolecular:
-            n_comp = reactant_molecularity(self.atomic_numbers, self.r_coords_ang)
+            n_comp = reactant_molecularity(
+                self.atomic_numbers, self.r_coords_ang, covalent_scale=covalent_scale
+            )
             if n_comp != 1:
                 raise ValueError(
                     f"Refusing non-unimolecular record {self.reaction_id!r} (n_components_r={n_comp}) "
@@ -1476,15 +1479,19 @@ def split_radical_worlds(
 ) -> tuple[list[ReactionRecord], list[ReactionRecord], dict[str, list[str]]]:
     """Deterministically partition unimolecular open-shell radicals into ``(world_b, world_c)``.
 
-    Uses union-find equivalence clusters across ``(reaction_id, topology_key, state_graph_key,
-    stored_graph_key, parent_formula, reaction_family)`` so no record pair sharing any of those
-    keys can ever be split across World B and World C. Any candidate cluster colliding with
-    ``world_a`` or ``dev_radicals`` on any of those keys is excluded and logged (never silently
-    relaxed). Clusters containing any ID in ``forbidden_world_c_ids`` (e.g. ``v2``
-    ``bh9_rl_pool``) are constrained to World B (or dropped if ``drop_forbidden_world_c=True``).
+    First filters out per-record collisions with ``world_a`` or ``dev_radicals`` (and, when
+    ``drop_forbidden_world_c=True``, IDs in ``forbidden_world_c_ids``) so a single formula-colliding
+    or dropped record does not transitively wipe out clean same-family siblings. Then builds
+    union-find equivalence clusters across ``(reaction_id, topology_key, state_graph_key,
+    stored_graph_key, parent_formula, reaction_family)`` over the surviving candidates so no
+    surviving pair sharing any key can ever be split across World B and World C (guaranteeing
+    strict 4-way zero overlap). When ``drop_forbidden_world_c=False``, any surviving cluster
+    containing an ID in ``forbidden_world_c_ids`` (e.g. ``v2`` ``bh9_rl_pool``) is constrained to
+    World B (or excluded if forced into World C).
     """
     excluded: dict[str, list[str]] = defaultdict(list)
     dev_id_set = {r.reaction_id.strip() for r in dev_radicals}
+    forbid_c_set = {str(x).strip() for x in forbidden_world_c_ids if str(x).strip()}
 
     def _collect_blocked(recs: list[ReactionRecord]) -> dict[str, set[str]]:
         out: dict[str, set[str]] = {
@@ -1512,6 +1519,22 @@ def split_radical_worlds(
 
     blocked_a = _collect_blocked(world_a)
     blocked_dev = _collect_blocked(dev_radicals)
+
+    def _collides(info: dict[str, Any], blocked: dict[str, set[str]]) -> list[str]:
+        hits: list[str] = []
+        if info["reaction_id"] in blocked["ids"]:
+            hits.append("id")
+        if info["topology_key"] in blocked["topology"]:
+            hits.append("topology")
+        if info["state_graph_key"] in blocked["state_graph"]:
+            hits.append("state_graph")
+        if info["stored_graph_key"] and info["stored_graph_key"] in blocked["stored_graph"]:
+            hits.append("stored_graph")
+        if info["parent_formula"] in blocked["formula"]:
+            hits.append("formula")
+        if info["family"] in blocked["family"]:
+            hits.append("family")
+        return hits
 
     seen_ids: set[str] = set()
     kept_items: list[tuple[ReactionRecord, dict[str, Any]]] = []
@@ -1547,6 +1570,17 @@ def split_radical_worlds(
         )
         if not info["family"]:
             excluded["missing_reaction_family"].append(rid)
+            continue
+        hit_a = sorted(_collides(info, blocked_a))
+        if hit_a:
+            excluded[f"overlap_world_a:{'+'.join(hit_a)}"].append(rid)
+            continue
+        hit_dev = sorted(_collides(info, blocked_dev))
+        if hit_dev:
+            excluded[f"overlap_dev:{'+'.join(hit_dev)}"].append(rid)
+            continue
+        if drop_forbidden_world_c and rid in forbid_c_set:
+            excluded["forbidden_world_c_dropped"].append(rid)
             continue
         kept_items.append((rec, info))
 
@@ -1589,22 +1623,6 @@ def split_radical_worlds(
     for idx in range(n_kept):
         clusters_map[_find(idx)].append(idx)
 
-    def _collides(info: dict[str, Any], blocked: dict[str, set[str]]) -> list[str]:
-        hits: list[str] = []
-        if info["reaction_id"] in blocked["ids"]:
-            hits.append("id")
-        if info["topology_key"] in blocked["topology"]:
-            hits.append("topology")
-        if info["state_graph_key"] in blocked["state_graph"]:
-            hits.append("state_graph")
-        if info["stored_graph_key"] and info["stored_graph_key"] in blocked["stored_graph"]:
-            hits.append("stored_graph")
-        if info["parent_formula"] in blocked["formula"]:
-            hits.append("formula")
-        if info["family"] in blocked["family"]:
-            hits.append("family")
-        return hits
-
     force_b_norm = {
         normalize_reaction_family(f, taxonomy=family_taxonomy) for f in force_world_b_families if f.strip()
     }
@@ -1622,21 +1640,11 @@ def split_radical_worlds(
 
     for root_idx in sorted(clusters_map.keys()):
         idxs = clusters_map[root_idx]
-        hit_a = sorted({h for i in idxs for h in _collides(kept_items[i][1], blocked_a)})
-        if hit_a:
-            for i in idxs:
-                excluded[f"overlap_world_a:{'+'.join(hit_a)}"].append(kept_items[i][1]["reaction_id"])
-            continue
-        hit_dev = sorted({h for i in idxs for h in _collides(kept_items[i][1], blocked_dev)})
-        if hit_dev:
-            for i in idxs:
-                excluded[f"overlap_dev:{'+'.join(hit_dev)}"].append(kept_items[i][1]["reaction_id"])
-            continue
         recs_c = [kept_items[i][0] for i in idxs]
         ids_c = [kept_items[i][1]["reaction_id"] for i in idxs]
         fams_c = {kept_items[i][1]["family"] for i in idxs}
         cluster_key = min(ids_c)
-        has_forbid_c = any(rid in forbidden_world_c_ids for rid in ids_c)
+        has_forbid_c = any(rid in forbid_c_set for rid in ids_c)
         in_force_b = bool(fams_c & force_b_norm)
         in_force_c = bool(fams_c & force_c_norm)
         if in_force_b and in_force_c:
@@ -1645,10 +1653,7 @@ def split_radical_worlds(
                 f"families: {sorted(fams_c)}"
             )
         if has_forbid_c:
-            if drop_forbidden_world_c:
-                for rid in ids_c:
-                    excluded["forbidden_world_c_dropped"].append(rid)
-            elif in_force_c:
+            if in_force_c:
                 for rid in ids_c:
                     excluded["forbidden_world_c_conflicts_with_forced_world_c"].append(rid)
             else:
@@ -1830,7 +1835,10 @@ def precompute_reactant_electronic_features(
     oracle_worker_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, int]:
     """Populate 4D per-atom electronic features ``[tanh(q/2), tanh(s/2), tanh(W/4), q_glob]`` and cached energies."""
+    resolved_oracle = oracle
+
     def _run_mols(items: list[tuple[np.ndarray, np.ndarray, float, int]]) -> list[tuple[bool, float | None, np.ndarray]]:
+        nonlocal resolved_oracle
         if n_workers > 1 and oracle_worker_name:
             chunks = [items[i : i + batch_size] for i in range(0, len(items), batch_size)]
             ctx = mp.get_context("spawn")
@@ -1842,12 +1850,14 @@ def precompute_reactant_electronic_features(
             ) as ex:
                 nested = list(ex.map(_eval_elec_chunk, chunks))
             return [row for sub in nested for row in sub]
-        if oracle is None:
-            raise ValueError("Either oracle or (n_workers > 1 and oracle_worker_name) must be provided")
+        if resolved_oracle is None and oracle_worker_name:
+            resolved_oracle = build_oracle(oracle_worker_name, **dict(oracle_worker_kwargs or {}))
+        if resolved_oracle is None:
+            raise ValueError("Either oracle or oracle_worker_name must be provided")
         out: list[tuple[bool, float | None, np.ndarray]] = []
         for start in range(0, len(items), batch_size):
             sub = items[start : start + batch_size]
-            res = oracle.evaluate_batch([MoleculeInput(z, x, q, u) for z, x, q, u in sub], want_forces=False)
+            res = resolved_oracle.evaluate_batch([MoleculeInput(z, x, q, u) for z, x, q, u in sub], want_forces=False)
             for j, (z, _x, q, u) in enumerate(sub):
                 ok = bool(res.converged[j])
                 n_at = len(z)
@@ -1887,7 +1897,12 @@ def precompute_reactant_electronic_features(
             if e_val is not None:
                 records[rec_i].p_energy_eh = e_val
 
-    return {"n_records": len(records), "r_converged": conv_r, "p_converged": conv_p}
+    return {
+        "n_records": len(records),
+        "r_converged": conv_r,
+        "r_failed": len(records) - conv_r,
+        "p_converged": conv_p,
+    }
 
 
 def save_records_npz(
@@ -1897,6 +1912,7 @@ def save_records_npz(
     single_ended_only: bool = False,
     require_unimolecular: bool = False,
     allow_quarantined: bool = False,
+    covalent_scale: float = 1.25,
 ) -> str:
     """Serialize ReactionRecord list to compressed NPZ and return its SHA-256.
 
@@ -1911,7 +1927,7 @@ def save_records_npz(
     path = Path(npz_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     for r in records:
-        r.ensure_reactant_metadata()
+        r.ensure_reactant_metadata(covalent_scale=covalent_scale)
         if single_ended_only:
             for attr in (
                 "p_coords_ang",

@@ -29,6 +29,7 @@ from rxnrlvr.data import (
     load_cyclo70_refdata,
     load_records_npz,
     normalize_reaction_family,
+    precompute_reactant_electronic_features,
     reactant_molecularity,
     read_refdata_xyz,
     save_records_npz,
@@ -670,9 +671,10 @@ def test_freeze_script_end_to_end_and_fail_closed(tmp_path: Path) -> None:
     dm = json.loads(diag.read_text(encoding="utf-8"))
     assert dm["gate_v3_g0_data_pass"] is False
 
-    # Dry-run writes manifest but creates zero NPZ files
+    # Dry-run writes .dry_run.json, creates zero NPZ files, and never overwrites canonical manifest
     dry_dir = tmp_path / "frozen_v3_dry"
     dry_manifest = tmp_path / "v3_manifest_dry.json"
+    dry_manifest.write_text('{"sentinel": true}\n', encoding="utf-8")
     rc_dry = mod.main(
         [
             "--out-dir", str(dry_dir),
@@ -689,7 +691,10 @@ def test_freeze_script_end_to_end_and_fail_closed(tmp_path: Path) -> None:
         ]
     )
     assert rc_dry == 0
-    assert dry_manifest.exists()
+    assert json.loads(dry_manifest.read_text(encoding="utf-8")) == {"sentinel": True}
+    dry_written = dry_manifest.with_suffix(".dry_run.json")
+    assert dry_written.exists()
+    assert json.loads(dry_written.read_text(encoding="utf-8"))["dry_run"] is True
     assert not dry_dir.exists()
 
     # Disk-cap enforcement fails closed without leaving staged NPZs or canonical manifest
@@ -795,4 +800,152 @@ def test_every_target_field_and_homodimer_and_evidence_contract(tmp_path: Path) 
     proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
     assert "TORCH_FREE_OK" in proc.stdout
+
+
+def test_review_regressions_cascade_drop_workers1_and_covalent_scale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rxnrlvr.data as data_mod
+    from rxnrlvr.oracles import OracleBatchResult
+
+    # 1. Per-record pre-filtering: RDB7-Rad-style dev/World-A formula collision must NOT cascade to clean siblings
+    wa = [_make_record("T1x::train::0", [6, 8], dataset="Transition1x_train", charge=0.0, uhf=0, family="t1x_closed_shell_formula:co")]
+    dev = [_make_record("DEV1", [6, 7], family="bh9_01")]
+    cands = [
+        _make_record("R1_CN", [6, 7], family="intra_h_migration"),         # collides with DEV1 formula only
+        _make_record("R2_CF", [6, 9], family="intra_h_migration"),         # clean sibling in same family -> MUST survive
+        _make_record("R3_CO_PLUS", [6, 8], charge=1.0, uhf=1, family="ring_open"),  # collides with World A formula
+        _make_record("R4_CS", [6, 16], family="ring_open"),                # clean sibling in same family -> MUST survive
+        _make_record("R5_DEV_FAM", [6, 17], family="bh9_01"),              # directly shares dev family -> MUST drop
+    ]
+    wb, wc, excl = split_radical_worlds(cands, world_a=wa, dev_radicals=dev, world_b_fraction=0.5, seed=0)
+    surviving = {r.reaction_id for r in wb + wc}
+    assert surviving == {"R2_CF", "R4_CS"}
+    assert "R1_CN" in [rid for k, v in excl.items() if k.startswith("overlap_dev:") for rid in v]
+    assert "R3_CO_PLUS" in [rid for k, v in excl.items() if k.startswith("overlap_world_a:") for rid in v]
+    assert "R5_DEV_FAM" in excl["overlap_dev:family"]
+    assert audit_four_way_zero_overlap(wa, wb, wc, dev)["zero_leakage_pass"] is True
+
+    # 2. drop_forbidden_world_c=True drops only the forbidden IDs, preserving unseen same-family siblings
+    bh9_04_cands = [
+        _make_record("BH9_04_old", [6, 6, 7], family="bh9_04"),
+        _make_record("BH9_04_new", [6, 6, 9], family="bh9_04"),
+        _make_record("EXT_B", [6, 16], family="ext_fam_b"),
+    ]
+    wb_d, wc_d, excl_d = split_radical_worlds(
+        bh9_04_cands,
+        world_a=wa,
+        dev_radicals=dev,
+        forbidden_world_c_ids={"BH9_04_old"},
+        drop_forbidden_world_c=True,
+        force_world_c_families={"bh9_04"},
+    )
+    assert excl_d["forbidden_world_c_dropped"] == ["BH9_04_old"]
+    assert [r.reaction_id for r in wc_d] == ["BH9_04_new"]
+    assert [r.reaction_id for r in wb_d] == ["EXT_B"]
+    assert audit_four_way_zero_overlap(wa, wb_d, wc_d, dev)["zero_leakage_pass"] is True
+
+    # When drop_forbidden_world_c=False, the whole cluster is constrained out of World C
+    wb_k, wc_k, excl_k = split_radical_worlds(
+        bh9_04_cands,
+        world_a=wa,
+        dev_radicals=dev,
+        forbidden_world_c_ids={"BH9_04_old"},
+        drop_forbidden_world_c=False,
+        force_world_b_families={"ext_fam_b"},
+        force_world_c_families={"bh9_04"},
+    )
+    assert wc_k == []
+    assert [r.reaction_id for r in wb_k] == ["EXT_B"]
+    assert sorted(excl_k["forbidden_world_c_conflicts_with_forced_world_c"]) == ["BH9_04_new", "BH9_04_old"]
+
+    wb_b, wc_b, excl_b = split_radical_worlds(
+        bh9_04_cands,
+        world_a=wa,
+        dev_radicals=dev,
+        forbidden_world_c_ids={"BH9_04_old"},
+        drop_forbidden_world_c=False,
+    )
+    assert sorted(r.reaction_id for r in wb_b) == ["BH9_04_new", "BH9_04_old"]
+    assert [r.reaction_id for r in wc_b] == ["EXT_B"]
+    assert "forbidden_world_c_dropped" not in excl_b
+
+    # 3. precompute_reactant_electronic_features(..., n_workers=1, oracle_worker_name=...) + r_failed accounting
+    build_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _StubOracle:
+        def evaluate_batch(self, mols: list[Any], *, want_forces: bool = False) -> OracleBatchResult:
+            n_m = len(mols)
+            conv = np.array([i % 2 == 0 for i in range(n_m)], dtype=bool)
+            e = np.array([-1.0 if ok else np.nan for ok in conv], dtype=np.float64)
+            return OracleBatchResult(
+                energies_eh=e,
+                forces_eh_bohr=None,
+                converged=conv,
+                s2_expectation=np.zeros(n_m, dtype=np.float64),
+                q_atomic=[np.zeros(m.n_atoms) for m in mols],
+                s_atomic=[np.zeros(m.n_atoms) for m in mols],
+                wiberg_val=[np.ones(m.n_atoms) for m in mols],
+            )
+
+    def _fake_build(name: str, **kwargs: Any) -> _StubOracle:
+        build_calls.append((name, kwargs))
+        return _StubOracle()
+
+    monkeypatch.setattr(data_mod, "build_oracle", _fake_build)
+    r_pair = [_make_record("E1", [6, 7], family="f1"), _make_record("E2", [6, 9], family="f2")]
+    st = precompute_reactant_electronic_features(
+        r_pair, n_workers=1, oracle_worker_name="tblite_gfn2_xtb", include_product=False
+    )
+    assert len(build_calls) == 1 and build_calls[0][0] == "tblite_gfn2_xtb"
+    assert st["n_records"] == 2 and st["r_converged"] == 1 and st["r_failed"] == 1
+    assert r_pair[0].r_energy_eh == -1.0 and r_pair[1].r_energy_eh is None
+
+    # 4. Non-default covalent_scale=1.35 threaded through strip, save, and CLI (C-C=1.95 Å: dimol@1.25, unimol@1.35)
+    c_border = np.array([[0.0, 0.0, 0.0], [1.95, 0.0, 0.0], [3.41, 0.0, 0.0]])
+    rec_border = _make_record("BORD_1", [6, 6, 7], coords=c_border, family="fam_b", with_targets=True)
+    with pytest.raises(ValueError, match="non-unimolecular"):
+        rec_border.strip_targets_for_single_ended(require_unimolecular=True, covalent_scale=1.25)
+    stripped_b = rec_border.strip_targets_for_single_ended(require_unimolecular=True, covalent_scale=1.35)
+    assert stripped_b.n_components_r == 1
+    p_bord = tmp_path / "bord.npz"
+    save_records_npz([stripped_b], p_bord, single_ended_only=True, require_unimolecular=True, covalent_scale=1.35)
+
+    # End-to-end CLI with --covalent-scale 1.35 and --precompute-elec --workers 1
+    mod = _load_freeze_script_module()
+    ext_recs = [
+        _make_record("BH9_01_1TS", [6, 6, 9], family="bh9_01", with_targets=True),
+        rec_border,
+        _make_record("C_OK", [6, 16], family="fam_c", with_targets=True),
+    ]
+    ext_npz = tmp_path / "ext_bord.npz"
+    save_records_npz(ext_recs, ext_npz)
+    dev_f = tmp_path / "dev1.json"
+    dev_f.write_text(json.dumps(["BH9_01_1TS"]), encoding="utf-8")
+    out_dir = tmp_path / "frozen_bord"
+    out_man = tmp_path / "man_bord.json"
+    rc = mod.main(
+        [
+            "--out-dir", str(out_dir),
+            "--out-manifest", str(out_man),
+            "--skip-world-a",
+            "--bh9-source", "none",
+            "--bh9-frozen-dir", str(tmp_path / "none_f"),
+            "--refdata-root", str(tmp_path / "none_r"),
+            "--extra-radical-npz", f"ext={ext_npz}",
+            "--v2-manifest", str(tmp_path / "none_v2.json"),
+            "--dev-ids-file", str(dev_f),
+            "--expected-dev-count", "1",
+            "--covalent-scale", "1.35",
+            "--precompute-elec",
+            "--workers", "1",
+        ]
+    )
+    assert rc == 0
+    m_b = json.loads(out_man.read_text(encoding="utf-8"))
+    assert m_b["gate_v3_g0_data_pass"] is True
+    assert m_b["electronic_feature_precompute"]["n_computed"] == 3
+    assert m_b["electronic_feature_precompute"]["r_converged"] == 2
+    assert m_b["electronic_feature_precompute"]["r_failed"] == 1
+
 

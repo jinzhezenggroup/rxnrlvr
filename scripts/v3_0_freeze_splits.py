@@ -346,7 +346,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--dry-run",
         action="store_true",
-        help="Run ingestion, splitting, and 4-way audit without writing NPZ files.",
+        help="Run ingestion, splitting, and 4-way audit without writing NPZ files (writes *.dry_run.json on pass or *.failed.json on fail; never overwrites --out-manifest).",
     )
     return ap
 
@@ -398,7 +398,14 @@ def _ingest_sources(args: argparse.Namespace) -> tuple[
                     for r in recs:
                         if r.uhf > 0:
                             bad_q, _ = is_quarantined_record(r, covalent_scale=args.covalent_scale)
-                            r_clean = r if bad_q else r.strip_targets_for_single_ended(require_unimolecular=True)
+                            r_clean = (
+                                r
+                                if bad_q
+                                else r.strip_targets_for_single_ended(
+                                    require_unimolecular=True,
+                                    covalent_scale=args.covalent_scale,
+                                )
+                            )
                             r_clean.reaction_family = normalize_reaction_family(
                                 "",
                                 mechanism_class=r_clean.mechanism_class,
@@ -463,7 +470,9 @@ def _ingest_sources(args: argparse.Namespace) -> tuple[
                 quarantine_summary["frozen_cyclo70"][fname] = {
                     "sha256": _sha256_file(p),
                     "n_total": len(recs),
-                    "n_quarantined": sum(1 for r in recs if is_quarantined_record(r)[0]),
+                    "n_quarantined": sum(
+                        1 for r in recs if is_quarantined_record(r, covalent_scale=args.covalent_scale)[0]
+                    ),
                     "n_open_shell": sum(1 for r in recs if r.uhf > 0),
                     "admitted_to_v3_radicals": 0,
                 }
@@ -556,7 +565,12 @@ def run_freeze(args: argparse.Namespace) -> dict[str, Any]:
         if r.uhf <= 0:
             dev_errors.append(f"dev radical {r.reaction_id!r} is closed-shell (uhf={r.uhf})")
             continue
-        dev_se.append(r.strip_targets_for_single_ended(require_unimolecular=True))
+        dev_se.append(
+            r.strip_targets_for_single_ended(
+                require_unimolecular=True,
+                covalent_scale=args.covalent_scale,
+            )
+        )
 
     world_b_raw, world_c_raw, excluded_by_reason = split_radical_worlds(
         remaining_candidates,
@@ -573,8 +587,14 @@ def run_freeze(args: argparse.Namespace) -> dict[str, Any]:
         force_world_c_families=set(args.force_world_c_family),
     )
 
-    world_b_se = [r.strip_targets_for_single_ended(require_unimolecular=True) for r in world_b_raw]
-    world_c_se = [r.strip_targets_for_single_ended(require_unimolecular=True) for r in world_c_raw]
+    world_b_se = [
+        r.strip_targets_for_single_ended(require_unimolecular=True, covalent_scale=args.covalent_scale)
+        for r in world_b_raw
+    ]
+    world_c_se = [
+        r.strip_targets_for_single_ended(require_unimolecular=True, covalent_scale=args.covalent_scale)
+        for r in world_c_raw
+    ]
 
     # Hard 4-way zero-overlap audit
     four_way = audit_four_way_zero_overlap(
@@ -598,7 +618,7 @@ def run_freeze(args: argparse.Namespace) -> dict[str, Any]:
         gate_failures.append(f"world_b_count={len(world_b_se)} < min_world_b={int(args.min_world_b)}")
     if len(world_c_se) < int(args.min_world_c):
         gate_failures.append(f"world_c_count={len(world_c_se)} < min_world_c={int(args.min_world_c)}")
-    world_c_forbid_hit = sorted({r.reaction_id for r in world_c_se} & forbidden_world_c_ids)
+    world_c_forbid_hit = sorted({r.reaction_id.strip() for r in world_c_se} & forbidden_world_c_ids)
     if world_c_forbid_hit:
         gate_failures.append(f"world_c_contains_v2_rl_pool_ids={world_c_forbid_hit}")
     if not four_way["zero_leakage_pass"]:
@@ -623,9 +643,23 @@ def run_freeze(args: argparse.Namespace) -> dict[str, Any]:
                 oracle_worker_name="tblite_gfn2_xtb",
             )
             ef_calls_consumed = len(need_elec)
-            elec_stats = {"skipped": False, **st, "n_reused": len(all_targets) - len(need_elec)}
+            elec_stats = {
+                "skipped": False,
+                "n_computed": len(need_elec),
+                **st,
+                "r_failed": int(st["n_records"]) - int(st["r_converged"]),
+                "n_reused": len(all_targets) - len(need_elec),
+            }
         else:
-            elec_stats = {"skipped": False, "n_computed": 0, "n_reused": len(all_targets)}
+            elec_stats = {
+                "skipped": False,
+                "n_computed": 0,
+                "n_records": 0,
+                "r_converged": 0,
+                "r_failed": 0,
+                "p_converged": 0,
+                "n_reused": len(all_targets),
+            }
 
     splits_meta: dict[str, Any] = {}
     total_output_bytes = 0
@@ -652,6 +686,7 @@ def run_freeze(args: argparse.Namespace) -> dict[str, Any]:
                     single_ended_only=True,
                     require_unimolecular=True,
                     allow_quarantined=False,
+                    covalent_scale=args.covalent_scale,
                 )
                 fw = audit_single_ended_npz(
                     stage_p,
@@ -692,6 +727,7 @@ def run_freeze(args: argparse.Namespace) -> dict[str, Any]:
                     single_ended_only=False,
                     require_unimolecular=False,
                     allow_quarantined=True,
+                    covalent_scale=args.covalent_scale,
                 )
                 q_sz = q_stage.stat().st_size
                 total_output_bytes += q_sz
@@ -802,7 +838,12 @@ def run_freeze(args: argparse.Namespace) -> dict[str, Any]:
         "gate_v3_g0_data_pass": passed,
     }
 
-    target_manifest = args.out_manifest if passed else args.out_manifest.with_suffix(".failed.json")
+    if not passed:
+        target_manifest = args.out_manifest.with_suffix(".failed.json")
+    elif args.dry_run:
+        target_manifest = args.out_manifest.with_suffix(".dry_run.json")
+    else:
+        target_manifest = args.out_manifest
     target_manifest.parent.mkdir(parents=True, exist_ok=True)
     target_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     manifest["_written_manifest_path"] = str(target_manifest)
