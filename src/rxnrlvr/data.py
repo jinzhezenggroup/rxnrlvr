@@ -36,6 +36,238 @@ from rxnrlvr.geometry import (
 from rxnrlvr.oracles import MoleculeInput, QuantumOracle, build_oracle
 
 
+QUARANTINE_BIMOL_CYCLO70: str = "bimolecular_cyclo70_quarantined"
+QUARANTINE_BIMOL_PRODUCT_ALIGNED: str = "bimolecular_product_aligned_orientation_leakage"
+QUARANTINE_NON_UNIMOLECULAR_REACTANT: str = "non_unimolecular_reactant_graph"
+
+# Keys that MUST NOT be present in strict single-ended NPZ bundles (Milestone v3 firewall).
+FORBIDDEN_SINGLE_ENDED_NPZ_KEYS: frozenset[str] = frozenset(
+    {
+        "p_coords_ang",
+        "ts_coords_ang",
+        "b_p",
+        "mid_coords_ang",
+        "p_elec_cond",
+        "p_energies_eh",
+        "bar_fwd",
+        "bar_rev",
+        "has_p",
+        "has_ts",
+        "has_bp",
+        "has_pe",
+    }
+)
+
+# Exact 15 v2-evaluated / audited open-shell BH9 radicals (14 bh9_blind_radicals + Flagship A BH9_01_1TS).
+# Provenance: docs/evidence/v2_2_gate_g2_mvp_20261214.json (10-item subset),
+# v2_3a_gate_g3_20261214.json (14 bh9_blind_radicals), v2_3b_blackbox_dft_audit_20261215.json (14),
+# and v2_4_flagship_a_crn_dft_20261217.json (BH9_01_1TS).
+V2_DEV_HYPOTHESIS_RADICAL_IDS: tuple[str, ...] = (
+    "BH9_01_1TS",
+    "BH9_01_2TS",
+    "BH9_01_4TS",
+    "BH9_01_5TS",
+    "BH9_01_6TS",
+    "BH9_01_12TS",
+    "BH9_01_15TS",
+    "BH9_01_20TS",
+    "BH9_01_22TS",
+    "BH9_01_23TS",
+    "BH9_01_24TS",
+    "BH9_01_25TS",
+    "BH9_01_27TS",
+    "BH9_01_28TS",
+    "BH9_01_35TS",
+)
+
+_TARGET_METADATA_PREFIXES: tuple[str, ...] = (
+    "p_",
+    "ts_",
+    "mid_",
+    "ref_",
+    "product",
+    "barrier",
+    "_adj_p",
+    "_adj_ts",
+    "b_p",
+)
+
+
+def _validate_explicit_electronic_state(
+    charge: Any,
+    uhf: Any,
+    *,
+    context: str = "ReactionRecord",
+) -> tuple[float, int]:
+    """Validate explicit finite charge and non-negative integer uhf; never silently default."""
+    if charge is None or isinstance(charge, (bool, np.bool_)):
+        raise ValueError(f"{context}: explicit finite charge is required, got {charge!r}")
+    try:
+        chg_f = float(charge)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{context}: invalid charge {charge!r}") from exc
+    if not np.isfinite(chg_f):
+        raise ValueError(f"{context}: charge must be finite, got {charge!r}")
+
+    if uhf is None or isinstance(uhf, (bool, np.bool_)):
+        raise ValueError(f"{context}: explicit non-negative integer uhf is required, got {uhf!r}")
+    if isinstance(uhf, (float, np.floating)):
+        if not np.isfinite(uhf) or not float(uhf).is_integer():
+            raise ValueError(f"{context}: uhf must be a non-negative integer, got {uhf!r}")
+        uhf_i = int(uhf)
+    elif isinstance(uhf, str):
+        s = uhf.strip()
+        if not re.fullmatch(r"[+-]?\d+", s):
+            raise ValueError(f"{context}: uhf must be a non-negative integer, got {uhf!r}")
+        uhf_i = int(s)
+    else:
+        try:
+            uhf_i = int(uhf)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{context}: invalid uhf {uhf!r}") from exc
+    if uhf_i < 0:
+        raise ValueError(f"{context}: uhf must be >= 0, got {uhf_i}")
+    return chg_f, uhf_i
+
+
+def count_connected_components(adj: np.ndarray) -> int:
+    """Count connected components in a symmetric boolean/numeric adjacency matrix."""
+    a = np.asarray(adj)
+    if a.ndim != 2 or a.shape[0] != a.shape[1]:
+        raise ValueError(f"Adjacency matrix must be square 2D, got shape {a.shape}")
+    n = int(a.shape[0])
+    if n == 0:
+        return 0
+    mask = (a > 0) | (a.T > 0)
+    visited = np.zeros(n, dtype=bool)
+    n_comp = 0
+    for start in range(n):
+        if visited[start]:
+            continue
+        n_comp += 1
+        stack = [start]
+        visited[start] = True
+        while stack:
+            u = stack.pop()
+            nbrs = np.flatnonzero(mask[u] & ~visited)
+            if nbrs.size:
+                visited[nbrs] = True
+                stack.extend(int(v) for v in nbrs)
+    return n_comp
+
+
+def reactant_molecularity(
+    atomic_numbers: np.ndarray,
+    r_coords_ang: np.ndarray,
+    *,
+    covalent_scale: float = 1.25,
+) -> int:
+    """Compute reactant molecularity (connected components) strictly from reactant R."""
+    z = np.asarray(atomic_numbers, dtype=np.int32)
+    coords = np.asarray(r_coords_ang, dtype=np.float64)
+    if z.ndim != 1 or coords.ndim != 2 or coords.shape[1] != 3 or len(z) != coords.shape[0]:
+        raise ValueError(f"Mismatched reactant shapes: z={z.shape}, r_coords_ang={coords.shape}")
+    if len(z) == 0:
+        return 0
+    adj_r = covalent_adjacency(z, coords, scale=covalent_scale)
+    return count_connected_components(adj_r)
+
+
+def canonical_reactant_topology_key(
+    z: np.ndarray,
+    adj: np.ndarray,
+    *,
+    n_iter: int = 4,
+) -> str:
+    """Deterministic, RDKit-independent, charge/spin-agnostic WL-k hash of reactant ``(Z, adj_R)``.
+
+    Computed strictly from reactant atomic numbers and covalent connectivity so cross-environment
+    (RDKit vs non-RDKit) and cross-electronic-state reactant-graph leaks cannot slip through.
+    """
+    z_arr = np.asarray(z, dtype=np.int32)
+    n = int(len(z_arr))
+    a = (np.asarray(adj) > 0).astype(np.int8)
+    if a.shape != (n, n):
+        raise ValueError(f"Adjacency shape {a.shape} does not match len(z)={n}")
+    a = np.maximum(a, a.T)
+    np.fill_diagonal(a, 0)
+    colors = [f"{int(z_arr[i])}:{int(a[i].sum())}" for i in range(n)]
+    for _ in range(int(n_iter)):
+        next_colors: list[str] = []
+        for i in range(n):
+            nbrs = sorted(colors[j] for j in range(n) if a[i, j] > 0)
+            h = hashlib.sha256(f"{colors[i]}|{','.join(nbrs)}".encode("utf-8")).hexdigest()[:16]
+            next_colors.append(h)
+        colors = next_colors
+    raw = f"WL{int(n_iter)}|n={n}|{','.join(sorted(colors))}"
+    return "rtopo_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+
+
+def _slugify_label(text: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", "_", text.strip().lower()).strip("_")
+    return cleaned
+
+
+def normalize_reaction_family(
+    reaction_family: str = "",
+    *,
+    mechanism_class: str = "",
+    reaction_id: str = "",
+    dataset: str = "",
+    formula: str = "",
+    taxonomy: str = "default",
+) -> str:
+    """Normalize a reaction family label into a canonical lowercase identifier.
+
+    Returns ``""`` when no family label can be extracted; strict 4-way zero-overlap audits
+    MUST reject missing families rather than silently skipping them.
+    """
+    tax = taxonomy.strip().lower()
+    if tax not in ("default", "coarse", "bh9_sublabel"):
+        raise ValueError(f"Unknown reaction family taxonomy {taxonomy!r}")
+
+    explicit = reaction_family.strip()
+    if explicit:
+        if tax == "coarse":
+            m_bh9 = re.match(r"^(bh9_\d{2})\b", explicit, flags=re.IGNORECASE)
+            if m_bh9:
+                return m_bh9.group(1).lower()
+        return _slugify_label(explicit) if ":" not in explicit else ":".join(
+            _slugify_label(part) for part in explicit.split(":") if _slugify_label(part)
+        )
+
+    mech = mechanism_class.strip()
+    if mech:
+        m_bh9 = re.match(r"^(BH9_\d{2})(?:\s*:\s*(.*))?$", mech, flags=re.IGNORECASE)
+        if m_bh9:
+            coarse = m_bh9.group(1).lower()
+            sub = (m_bh9.group(2) or "").strip()
+            if tax == "bh9_sublabel" and sub:
+                sub_clean = re.sub(r"\b(forward|reverse|fwd|rev)\b", "", sub, flags=re.IGNORECASE)
+                sub_slug = _slugify_label(sub_clean)
+                if sub_slug:
+                    return f"{coarse}:{sub_slug}"
+            return coarse
+
+        ds_l = dataset.strip().lower()
+        if ds_l.startswith("transition1x") or reaction_id.startswith("T1x::"):
+            form_norm = formula.strip().lower()
+            if form_norm and mech.lower() == form_norm:
+                return f"t1x_closed_shell_formula:{form_norm}"
+            return _slugify_label(mech)
+
+        return _slugify_label(mech) if ":" not in mech else ":".join(
+            _slugify_label(part) for part in mech.split(":") if _slugify_label(part)
+        )
+
+    rid = reaction_id.strip()
+    if rid:
+        m_rid = re.match(r"^(BH9_\d{2})_", rid, flags=re.IGNORECASE)
+        if m_rid:
+            return m_rid.group(1).lower()
+    return ""
+
+
 @dataclass
 class ReactionRecord:
     """Single elementary reaction or reactant-only discovery task with explicit electronic state.
@@ -66,7 +298,16 @@ class ReactionRecord:
     p_elec_cond: np.ndarray | None = None  # (N, 4) float32 double-ended / train-symmetrization only
     r_energy_eh: float | None = None
     p_energy_eh: float | None = None
+    n_components_r: int = 0                # connected components computed strictly from reactant R
+    reaction_family: str = ""              # canonical normalized reaction family label
+    quarantined: bool = False              # True if excluded from single-ended unimolecular track
+    quarantine_reason: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.charge, self.uhf = _validate_explicit_electronic_state(
+            self.charge, self.uhf, context=f"ReactionRecord({self.reaction_id!r})"
+        )
 
     @property
     def n_atoms(self) -> int:
@@ -80,15 +321,26 @@ class ReactionRecord:
     def reactant_mol(self) -> MoleculeInput:
         return MoleculeInput(self.atomic_numbers, self.r_coords_ang, self.charge, self.uhf)
 
-    def ensure_reactant_metadata(self) -> None:
+    def ensure_reactant_metadata(self, *, covalent_scale: float = 1.25) -> None:
+        self.charge, self.uhf = _validate_explicit_electronic_state(
+            self.charge, self.uhf, context=f"ReactionRecord({self.reaction_id!r})"
+        )
         if not self.formula:
             self.formula = molecular_formula(self.atomic_numbers)
         if not self.parent_group:
             self.parent_group = self.formula
-        adj_r = covalent_adjacency(self.atomic_numbers, self.r_coords_ang)
+        adj_r = covalent_adjacency(self.atomic_numbers, self.r_coords_ang, scale=covalent_scale)
+        self.n_components_r = count_connected_components(adj_r)
         if not self.reactant_graph_key:
             self.reactant_graph_key, _ = canonical_graph_key(
                 self.atomic_numbers, adj_r, charge=self.charge, uhf=self.uhf
+            )
+        if not self.reaction_family:
+            self.reaction_family = normalize_reaction_family(
+                mechanism_class=self.mechanism_class,
+                reaction_id=self.reaction_id,
+                dataset=self.dataset,
+                formula=self.formula,
             )
         if self.b_r is None:
             self.b_r = approximate_be_from_graph(
@@ -104,9 +356,37 @@ class ReactionRecord:
         self.mid_coords_ang = idpp_midpoint(self.r_coords_ang, self.p_coords_ang)
         return self.mid_coords_ang
 
-    def strip_targets_for_single_ended(self) -> ReactionRecord:
-        """Firewall copy removing all product, TS, barrier, and product-electronic fields."""
+    def strip_targets_for_single_ended(
+        self,
+        *,
+        allow_quarantined: bool = False,
+        require_unimolecular: bool = False,
+    ) -> ReactionRecord:
+        """Firewall copy removing all product, TS, barrier, and product-electronic fields.
+
+        Raises ``ValueError`` if the record is quarantined (e.g. bimolecular CYCLO70 or
+        product-aligned reactant synthesis) unless ``allow_quarantined=True``, or if
+        ``require_unimolecular=True`` and reactant ``R`` does not have exactly 1 connected component.
+        """
         self.ensure_reactant_metadata()
+        if not allow_quarantined:
+            bad_q, reason_q = _is_explicitly_quarantined_or_bimol_tagged(self)
+            if bad_q:
+                raise ValueError(
+                    f"Refusing to expose quarantined record {self.reaction_id!r} to single-ended track: {reason_q}"
+                )
+        if require_unimolecular:
+            n_comp = reactant_molecularity(self.atomic_numbers, self.r_coords_ang)
+            if n_comp != 1:
+                raise ValueError(
+                    f"Refusing non-unimolecular record {self.reaction_id!r} (n_components_r={n_comp}) "
+                    "in single-ended unimolecular track"
+                )
+        safe_meta = {
+            k: v
+            for k, v in self.metadata.items()
+            if not str(k).lower().startswith(_TARGET_METADATA_PREFIXES)
+        }
         return replace(
             self,
             p_coords_ang=None,
@@ -117,6 +397,7 @@ class ReactionRecord:
             ref_barrier_rev_kcal=None,
             p_elec_cond=None,
             p_energy_eh=None,
+            metadata=safe_meta,
         )
 
     def strip_ts_for_double_ended_rlvr(self) -> ReactionRecord:
@@ -128,6 +409,49 @@ class ReactionRecord:
             ref_barrier_fwd_kcal=None,
             ref_barrier_rev_kcal=None,
         )
+
+
+def canonical_parent_formula(atomic_numbers: np.ndarray) -> str:
+    """Charge- and spin-agnostic Hill-ordered parent molecular formula from reactant Z."""
+    return molecular_formula(atomic_numbers)
+
+
+def _is_explicitly_quarantined_or_bimol_tagged(rec: ReactionRecord) -> tuple[bool, str]:
+    """Check explicit quarantine flags, product-aligned synthesis tags, or bimolecular metadata."""
+    if rec.quarantined:
+        return True, rec.quarantine_reason or "explicitly_quarantined"
+    if bool(rec.metadata.get("quarantined", False)):
+        return True, str(rec.metadata.get("quarantine_reason", "metadata_quarantined"))
+    if bool(rec.metadata.get("product_aligned_reactant", False)):
+        return True, QUARANTINE_BIMOL_PRODUCT_ALIGNED
+    mech_l = rec.mechanism_class.lower()
+    if "bimol" in mech_l:
+        if rec.dataset.upper().startswith("CYCLO70") or rec.reaction_id.upper().startswith("CYCLO70"):
+            return True, QUARANTINE_BIMOL_PRODUCT_ALIGNED
+        return True, "bimolecular_mechanism_class"
+    stoich_nr = rec.metadata.get("stoich_n_reactants")
+    if stoich_nr is not None and int(stoich_nr) != 1:
+        return True, f"bimolecular_stoichiometry_n_reactants={int(stoich_nr)}"
+    return False, ""
+
+
+def is_quarantined_record(
+    rec: ReactionRecord,
+    *,
+    covalent_scale: float = 1.25,
+) -> tuple[bool, str]:
+    """Return ``(True, reason)`` if ``rec`` must be excluded from the single-ended unimolecular track.
+
+    Molecularity is always recomputed strictly from reactant ``(atomic_numbers, r_coords_ang)``
+    with zero access to product or TS coordinates.
+    """
+    bad, reason = _is_explicitly_quarantined_or_bimol_tagged(rec)
+    if bad:
+        return True, reason
+    n_comp = reactant_molecularity(rec.atomic_numbers, rec.r_coords_ang, covalent_scale=covalent_scale)
+    if n_comp != 1:
+        return True, f"{QUARANTINE_NON_UNIMOLECULAR_REACTANT}={n_comp}"
+    return False, ""
 
 
 def molecular_formula(atomic_numbers: np.ndarray) -> str:
@@ -185,6 +509,19 @@ def read_refdata_xyz(path: Path) -> tuple[np.ndarray, np.ndarray, float, int]:
     if len(z_list) != n_at:
         raise ValueError(f"Expected {n_at} atoms in {path}, parsed {len(z_list)}")
     return np.asarray(z_list, dtype=np.int32), np.asarray(coords, dtype=np.float64), charge, uhf
+
+
+def _expand_stoich_species(stoich: list[tuple[str, float]], *, sign: int) -> list[str] | None:
+    """Expand integer stoichiometric entries of given sign (+1 or -1); return None if non-integer."""
+    out: list[str] = []
+    for species, coef in stoich:
+        if (sign > 0 and coef > 0) or (sign < 0 and coef < 0):
+            mag = abs(float(coef))
+            k = int(round(mag))
+            if k < 1 or abs(mag - k) > 1e-6:
+                return None
+            out.extend([species] * k)
+    return out
 
 
 def parse_din_reactions(din_path: Path) -> list[dict[str, Any]]:
@@ -293,8 +630,18 @@ def load_bh9_refdata_unimolecular(
     *,
     max_atoms: int = 40,
     min_bond_overlap_f1: float = 0.75,
+    open_shell_only: bool = False,
+    covalent_scale: float = 1.25,
+    include_quarantined: bool = False,
+    quarantined_out: list[ReactionRecord] | None = None,
+    family_taxonomy: str = "default",
 ) -> tuple[list[ReactionRecord], dict[str, int]]:
-    """Parse unimolecular BH9 reactions from public ``aoterodelaroza/refdata``."""
+    """Parse unimolecular BH9 reactions from public ``aoterodelaroza/refdata``.
+
+    Reactant molecularity is always verified strictly from reactant ``R`` coordinates
+    (``n_components_r == 1``); non-unimolecular reactant complexes are quarantined rather
+    than admitted to the main single-ended track.
+    """
     root = Path(refdata_root)
     din_path = root / "10_din" / "bh9_bh.din"
     xyz_dir = root / "20_bh9"
@@ -307,9 +654,9 @@ def load_bh9_refdata_unimolecular(
 
     for row in din_rows:
         stoich = row["stoichiometry"]
-        ts_list = [s for s, c in stoich if c > 0]
-        end_list = [s for s, c in stoich if c < 0]
-        if len(ts_list) != 1 or len(end_list) != 1:
+        ts_list = _expand_stoich_species(stoich, sign=+1)
+        end_list = _expand_stoich_species(stoich, sign=-1)
+        if ts_list is None or end_list is None or len(ts_list) != 1 or len(end_list) != 1:
             stats["skipped_bimolecular"] += 1
             continue
         ts_name, end_name = ts_list[0], end_list[0]
@@ -338,6 +685,9 @@ def load_bh9_refdata_unimolecular(
         except ValueError:
             stats["quarantined_missing_state_or_elem"] += 1
             continue
+        if open_shell_only and uhf_r <= 0:
+            stats["skipped_closed_shell"] += 1
+            continue
         if len(zr) > max_atoms or sorted(zr.tolist()) != sorted(zp.tolist()):
             stats["skipped_size_or_formula"] += 1
             continue
@@ -348,13 +698,48 @@ def load_bh9_refdata_unimolecular(
             stats["skipped_clash"] += 1
             continue
 
+        parts = ts_name.split("_")
+        mech_class = "_".join(parts[:2]) if len(parts) >= 2 else "BH9"
+        mech_full = f"{mech_class}:{lbl_fwd}"
+        r_c = center_coords(pos_r)
+        adj_r = covalent_adjacency(zr, r_c, scale=covalent_scale)
+        n_comp_r = count_connected_components(adj_r)
+        if n_comp_r != 1:
+            stats["quarantined_non_unimolecular_reactant"] += 1
+            reason = f"{QUARANTINE_NON_UNIMOLECULAR_REACTANT}={n_comp_r}"
+            if quarantined_out is not None or include_quarantined:
+                q_rec = ReactionRecord(
+                    reaction_id=ts_name,
+                    dataset="BH9_refdata",
+                    atomic_numbers=zr,
+                    r_coords_ang=r_c,
+                    charge=chg_r,
+                    uhf=uhf_r,
+                    mechanism_class=mech_full,
+                    n_components_r=n_comp_r,
+                    reaction_family=normalize_reaction_family(
+                        mechanism_class=mech_full,
+                        reaction_id=ts_name,
+                        dataset="BH9_refdata",
+                        taxonomy=family_taxonomy,
+                    ),
+                    quarantined=True,
+                    quarantine_reason=reason,
+                    metadata={"quarantined": True, "quarantine_reason": reason, "stoich_n_reactants": 1},
+                )
+                q_rec.ensure_reactant_metadata(covalent_scale=covalent_scale)
+                if quarantined_out is not None:
+                    quarantined_out.append(q_rec)
+                if include_quarantined:
+                    records.append(q_rec)
+            continue
+
         mapped_p = map_endpoints_wl(zr, pos_r, zp, pos_p)
         if mapped_p is None or mapped_p[1] < min_bond_overlap_f1:
             stats["skipped_mapping_low_f1"] += 1
             continue
         p_mapped = pos_p[mapped_p[0]]
 
-        r_c = center_coords(pos_r)
         p_al = center_coords(kabsch_align(p_mapped, r_c))
         lin_mid = 0.5 * (r_c + p_al)
         mapped_ts = map_endpoints_wl(zr, lin_mid, zts, pos_ts)
@@ -364,10 +749,7 @@ def load_bh9_refdata_unimolecular(
             else None
         )
 
-        parts = ts_name.split("_")
-        mech_class = "_".join(parts[:2]) if len(parts) >= 2 else "BH9"
-        adj_r = covalent_adjacency(zr, r_c)
-        adj_p = covalent_adjacency(zr, p_al)
+        adj_p = covalent_adjacency(zr, p_al, scale=covalent_scale)
         b_r = approximate_be_from_graph(zr, adj_r, charge=chg_r, uhf=uhf_r).astype(np.float32)
         b_p = approximate_be_from_graph(zr, adj_p, charge=chg_r, uhf=uhf_r).astype(np.float32)
         rec = ReactionRecord(
@@ -383,9 +765,127 @@ def load_bh9_refdata_unimolecular(
             uhf=uhf_r,
             ref_barrier_fwd_kcal=bar_fwd,
             ref_barrier_rev_kcal=bar_rev,
-            mechanism_class=f"{mech_class}:{lbl_fwd}",
+            mechanism_class=mech_full,
+            n_components_r=n_comp_r,
+            reaction_family=normalize_reaction_family(
+                mechanism_class=mech_full,
+                reaction_id=ts_name,
+                dataset="BH9_refdata",
+                taxonomy=family_taxonomy,
+            ),
+            metadata={"stoich_n_reactants": 1},
         )
-        rec.ensure_reactant_metadata()
+        rec.ensure_reactant_metadata(covalent_scale=covalent_scale)
+        records.append(rec)
+        stats["kept"] += 1
+    return records, dict(stats)
+
+
+def load_bh9_refdata_reactants_single_ended(
+    refdata_root: str | Path,
+    *,
+    max_atoms: int | None = None,
+    open_shell_only: bool = True,
+    covalent_scale: float = 1.25,
+    quarantined_out: list[ReactionRecord] | None = None,
+    family_taxonomy: str = "default",
+) -> tuple[list[ReactionRecord], dict[str, int]]:
+    """Load strictly reactant-only unimolecular BH9 entries (never reads P or TS XYZ files).
+
+    Unlike :func:`load_bh9_refdata_unimolecular`, this does not perform product atom mapping or
+    inspect product/TS geometries or reference barriers, avoiding mapping-F1 drops and enforcing
+    the R-only single-ended firewall at ingestion time.
+    """
+    root = Path(refdata_root)
+    din_path = root / "10_din" / "bh9_bh.din"
+    xyz_dir = root / "20_bh9"
+    if not din_path.exists() or not xyz_dir.is_dir():
+        raise FileNotFoundError(f"BH9 refdata not found under {root}")
+
+    din_rows = parse_din_reactions(din_path)
+    fwd_by_ts: dict[str, tuple[str, str]] = {}
+    stats: dict[str, int] = Counter()
+
+    for row in din_rows:
+        lbl = row["label"].lower()
+        if "forward" not in lbl:
+            continue
+        stoich = row["stoichiometry"]
+        ts_list = _expand_stoich_species(stoich, sign=+1)
+        r_list = _expand_stoich_species(stoich, sign=-1)
+        if ts_list is None or r_list is None or len(ts_list) != 1 or len(r_list) != 1:
+            stats["quarantined_bimolecular_stoich"] += 1
+            continue
+        fwd_by_ts[ts_list[0]] = (r_list[0], row["label"])
+
+    records: list[ReactionRecord] = []
+    for ts_name in sorted(fwd_by_ts.keys()):
+        r_name, lbl_fwd = fwd_by_ts[ts_name]
+        r_p = xyz_dir / f"{r_name}.xyz"
+        if not r_p.exists():
+            stats["skipped_missing_xyz"] += 1
+            continue
+        try:
+            zr, pos_r, chg_r, uhf_r = read_refdata_xyz(r_p)
+        except ValueError:
+            stats["quarantined_missing_state_or_elem"] += 1
+            continue
+        if open_shell_only and uhf_r <= 0:
+            stats["skipped_closed_shell"] += 1
+            continue
+        if max_atoms is not None and len(zr) > max_atoms:
+            stats["skipped_size"] += 1
+            continue
+        if min_interatomic_distance(pos_r) < 0.60:
+            stats["skipped_clash"] += 1
+            continue
+
+        parts = ts_name.split("_")
+        mech_class = "_".join(parts[:2]) if len(parts) >= 2 else "BH9"
+        mech_full = f"{mech_class}:{lbl_fwd}"
+        r_c = center_coords(pos_r)
+        n_comp_r = reactant_molecularity(zr, r_c, covalent_scale=covalent_scale)
+        fam = normalize_reaction_family(
+            mechanism_class=mech_full,
+            reaction_id=ts_name,
+            dataset="BH9_refdata_single_ended",
+            taxonomy=family_taxonomy,
+        )
+        if n_comp_r != 1:
+            stats["quarantined_non_unimolecular_reactant"] += 1
+            if quarantined_out is not None:
+                reason = f"{QUARANTINE_NON_UNIMOLECULAR_REACTANT}={n_comp_r}"
+                q_rec = ReactionRecord(
+                    reaction_id=ts_name,
+                    dataset="BH9_refdata_single_ended",
+                    atomic_numbers=zr,
+                    r_coords_ang=r_c,
+                    charge=chg_r,
+                    uhf=uhf_r,
+                    mechanism_class=mech_full,
+                    n_components_r=n_comp_r,
+                    reaction_family=fam,
+                    quarantined=True,
+                    quarantine_reason=reason,
+                    metadata={"quarantined": True, "quarantine_reason": reason, "stoich_n_reactants": 1},
+                )
+                q_rec.ensure_reactant_metadata(covalent_scale=covalent_scale)
+                quarantined_out.append(q_rec)
+            continue
+
+        rec = ReactionRecord(
+            reaction_id=ts_name,
+            dataset="BH9_refdata_single_ended",
+            atomic_numbers=zr,
+            r_coords_ang=r_c,
+            charge=chg_r,
+            uhf=uhf_r,
+            mechanism_class=mech_full,
+            n_components_r=n_comp_r,
+            reaction_family=fam,
+            metadata={"stoich_n_reactants": 1, "reactant_xyz": f"{r_name}.xyz"},
+        )
+        rec.ensure_reactant_metadata(covalent_scale=covalent_scale)
         records.append(rec)
         stats["kept"] += 1
     return records, dict(stats)
@@ -396,8 +896,25 @@ def load_cyclo70_refdata(
     *,
     max_atoms: int = 60,
     min_bond_overlap_f1: float = 0.78,
+    include_bimolecular_quarantined: bool = False,
+    quarantined_out: list[ReactionRecord] | None = None,
+    covalent_scale: float = 1.25,
 ) -> tuple[list[ReactionRecord], dict[str, int]]:
-    """Parse CYCLO70 unimolecular and bimolecular cycloadditions from ``aoterodelaroza/refdata``."""
+    """Parse CYCLO70 reactions from ``aoterodelaroza/refdata`` with strict bimolecular quarantine.
+
+    Milestone v3 quarantine (Issue #6 c2 / #10 item 5):
+    - Bimolecular CYCLO70 entries (2 reactants) are **completely quarantined** out of the main
+      single-ended track and are NEVER synthesized by Kabsch-aligning reactant fragments onto the
+      product subgraph (which leaked product-implied relative orientation into ``r_coords_ang``).
+    - By default, bimolecular entries are excluded from the returned ``records`` list and counted
+      under ``stats["quarantined_bimolecular"]``. Passing ``quarantined_out`` captures them as
+      explicitly flagged ``quarantined=True`` records with separated, non-product-aligned fragments
+      (and ``p_coords_ang=ts_coords_ang=b_p=None``). Setting ``include_bimolecular_quarantined=True``
+      additionally appends those quarantined records to ``records`` (they remain rejected by
+      :meth:`ReactionRecord.strip_targets_for_single_ended` unless ``allow_quarantined=True``).
+    - Explicit ``(charge, multiplicity)`` headers are always required; missing states are
+      quarantined under ``stats["quarantined_missing_state_or_elem"]`` and never defaulted.
+    """
     root = Path(refdata_root)
     din_path = root / "10_din" / "cyclo70_bh.din"
     xyz_dir = root / "20_cyclo70"
@@ -409,9 +926,9 @@ def load_cyclo70_refdata(
     stats: dict[str, int] = Counter()
     for row in din_rows:
         stoich = row["stoichiometry"]
-        ts_list = [s for s, c in stoich if c > 0]
-        end_list = [s for s, c in stoich if c < 0]
-        if len(ts_list) != 1 or not end_list:
+        ts_list = _expand_stoich_species(stoich, sign=+1)
+        end_list = _expand_stoich_species(stoich, sign=-1)
+        if ts_list is None or end_list is None or len(ts_list) != 1 or not end_list:
             continue
         lbl = row["label"].lower()
         key = "fwd" if "forward" in lbl else ("rev" if "reverse" in lbl else None)
@@ -447,22 +964,7 @@ def load_cyclo70_refdata(
             stats["skipped_size_or_state"] += 1
             continue
 
-        if len(r_paths) == 1:
-            try:
-                zr0, pr0, chg_r, uhf_r = read_refdata_xyz(r_paths[0])
-            except ValueError:
-                stats["quarantined_missing_state_or_elem"] += 1
-                continue
-            if abs(chg_r - chg_ts) > 1e-6 or uhf_r != uhf_ts:
-                stats["skipped_state"] += 1
-                continue
-            mapped = map_endpoints_wl(zp, pp, zr0, pr0, n_refine=6)
-            if mapped is None or mapped[1] < min_bond_overlap_f1:
-                stats["skipped_mapping"] += 1
-                continue
-            r_complex = pr0[mapped[0]]
-            mech_cls = "cycloaddition_unimol"
-        else:
+        if len(r_paths) == 2:
             try:
                 zr0, pr0, chg0, uhf0 = read_refdata_xyz(r_paths[0])
                 zr1, pr1, chg1, uhf1 = read_refdata_xyz(r_paths[1])
@@ -472,33 +974,93 @@ def load_cyclo70_refdata(
             if abs((chg0 + chg1) - chg_ts) > 1e-6 or (uhf0 + uhf1) != uhf_ts:
                 stats["skipped_state"] += 1
                 continue
-            n0 = len(zr0)
             zr = np.concatenate([zr0, zr1])
-            pr_sep = np.concatenate(
-                [center_coords(pr0), center_coords(pr1) + np.array([[0.0, 0.0, 20.0]])], axis=0
-            )
-            mapped = map_endpoints_wl(zp, pp, zr, pr_sep, n_refine=6)
-            if mapped is None or mapped[1] < min_bond_overlap_f1:
+            if sorted(zr.tolist()) != sorted(zp.tolist()):
                 stats["skipped_mapping"] += 1
                 continue
-            perm = mapped[0]
-            inv0 = np.where(perm < n0)[0]
-            inv1 = np.where(perm >= n0)[0]
-            if len(inv0) != n0 or len(inv1) != len(zr1):
-                stats["skipped_mapping"] += 1
-                continue
-            r_complex = np.zeros_like(pp)
-            r_complex[inv0] = kabsch_align(pr0[perm[inv0]], pp[inv0])
-            r_complex[inv1] = kabsch_align(pr1[perm[inv1] - n0], pp[inv1])
-            axis = np.mean(r_complex[inv1], axis=0) - np.mean(r_complex[inv0], axis=0)
-            an = float(np.linalg.norm(axis))
-            axis = np.array([0.0, 0.0, 1.0]) if an < 1.0e-6 else axis / an
-            r_complex[inv0] -= 0.80 * axis[None, :]
-            r_complex[inv1] += 0.80 * axis[None, :]
-            if min_interatomic_distance(r_complex) < 0.70:
-                r_complex[inv0] -= 0.45 * axis[None, :]
-                r_complex[inv1] += 0.45 * axis[None, :]
-            mech_cls = "cycloaddition_bimol"
+            stats["quarantined_bimolecular"] += 1
+            if quarantined_out is not None or include_bimolecular_quarantined:
+                # Strictly NO product-subgraph Kabsch alignment: keep fragments rigidly separated.
+                pr_sep = center_coords(
+                    np.concatenate(
+                        [center_coords(pr0), center_coords(pr1) + np.array([[0.0, 0.0, 20.0]])],
+                        axis=0,
+                    )
+                )
+                n_comp_r = reactant_molecularity(zr, pr_sep, covalent_scale=covalent_scale)
+                q_rec = ReactionRecord(
+                    reaction_id=f"CYCLO70::{ts_name}",
+                    dataset="CYCLO70_refdata",
+                    atomic_numbers=zr,
+                    r_coords_ang=pr_sep,
+                    charge=chg_ts,
+                    uhf=uhf_ts,
+                    mechanism_class="cycloaddition_bimol",
+                    n_components_r=n_comp_r,
+                    reaction_family="cycloaddition_bimol",
+                    quarantined=True,
+                    quarantine_reason=QUARANTINE_BIMOL_CYCLO70,
+                    metadata={
+                        "quarantined": True,
+                        "quarantine_reason": QUARANTINE_BIMOL_CYCLO70,
+                        "stoich_n_reactants": 2,
+                        "product_aligned_reactant": False,
+                        "reactant_names": list(r_names),
+                        "product_names": list(p_names),
+                    },
+                )
+                q_rec.ensure_reactant_metadata(covalent_scale=covalent_scale)
+                if quarantined_out is not None:
+                    quarantined_out.append(q_rec)
+                if include_bimolecular_quarantined:
+                    records.append(q_rec)
+            continue
+
+        try:
+            zr0, pr0, chg_r, uhf_r = read_refdata_xyz(r_paths[0])
+        except ValueError:
+            stats["quarantined_missing_state_or_elem"] += 1
+            continue
+        if abs(chg_r - chg_ts) > 1e-6 or uhf_r != uhf_ts:
+            stats["skipped_state"] += 1
+            continue
+        n_comp_r = reactant_molecularity(zr0, pr0, covalent_scale=covalent_scale)
+        if n_comp_r != 1:
+            stats["quarantined_non_unimolecular_reactant"] += 1
+            if quarantined_out is not None or include_bimolecular_quarantined:
+                reason = f"{QUARANTINE_NON_UNIMOLECULAR_REACTANT}={n_comp_r}"
+                q_rec = ReactionRecord(
+                    reaction_id=f"CYCLO70::{ts_name}",
+                    dataset="CYCLO70_refdata",
+                    atomic_numbers=zr0,
+                    r_coords_ang=center_coords(pr0),
+                    charge=chg_r,
+                    uhf=uhf_r,
+                    mechanism_class="cycloaddition_unimol",
+                    n_components_r=n_comp_r,
+                    reaction_family="cycloaddition_unimol",
+                    quarantined=True,
+                    quarantine_reason=reason,
+                    metadata={
+                        "quarantined": True,
+                        "quarantine_reason": reason,
+                        "stoich_n_reactants": 1,
+                        "product_aligned_reactant": False,
+                    },
+                )
+                q_rec.ensure_reactant_metadata(covalent_scale=covalent_scale)
+                if quarantined_out is not None:
+                    quarantined_out.append(q_rec)
+                if include_bimolecular_quarantined:
+                    records.append(q_rec)
+            continue
+
+        mapped = map_endpoints_wl(zp, pp, zr0, pr0, n_refine=6)
+        if mapped is None or mapped[1] < min_bond_overlap_f1:
+            stats["skipped_mapping"] += 1
+            continue
+        r_complex = pr0[mapped[0]]
+        mech_cls = "cycloaddition_unimol"
 
         m_ts = map_endpoints_wl(zp, pp, zts, pts, n_refine=6)
         r_c = center_coords(r_complex)
@@ -508,8 +1070,8 @@ def load_cyclo70_refdata(
             if (m_ts is not None and m_ts[1] >= 0.70)
             else None
         )
-        adj_r = covalent_adjacency(zp, r_c)
-        adj_p = covalent_adjacency(zp, p_al)
+        adj_r = covalent_adjacency(zp, r_c, scale=covalent_scale)
+        adj_p = covalent_adjacency(zp, p_al, scale=covalent_scale)
         rec = ReactionRecord(
             reaction_id=f"CYCLO70::{ts_name}",
             dataset="CYCLO70_refdata",
@@ -524,8 +1086,11 @@ def load_cyclo70_refdata(
             ref_barrier_fwd_kcal=bar_fwd,
             ref_barrier_rev_kcal=bar_rev,
             mechanism_class=mech_cls,
+            n_components_r=count_connected_components(adj_r),
+            reaction_family=mech_cls,
+            metadata={"stoich_n_reactants": 1, "product_aligned_reactant": False},
         )
-        rec.ensure_reactant_metadata()
+        rec.ensure_reactant_metadata(covalent_scale=covalent_scale)
         records.append(rec)
         stats["kept"] += 1
     return records, dict(stats)
@@ -588,6 +1153,632 @@ def audit_zero_overlap(
         "formula_overlap": len(formula_overlap),
         "zero_leakage_pass": (len(id_overlap) == 0 and len(graph_overlap) == 0 and len(formula_overlap) == 0),
         "overlapping_formulas_sample": formula_overlap[:10],
+    }
+
+
+def _extract_reactant_audit_keys(
+    rec: ReactionRecord,
+    *,
+    family_taxonomy: str = "default",
+    covalent_scale: float = 1.25,
+) -> dict[str, Any]:
+    """Compute reactant-only audit keys (zero access to product, TS, or reference barriers)."""
+    rid = rec.reaction_id.strip()
+    adj_r = covalent_adjacency(rec.atomic_numbers, rec.r_coords_ang, scale=covalent_scale)
+    n_comp_r = count_connected_components(adj_r)
+    topo_key = canonical_reactant_topology_key(rec.atomic_numbers, adj_r)
+    state_graph_key, _ = canonical_graph_key(
+        rec.atomic_numbers, adj_r, charge=rec.charge, uhf=rec.uhf
+    )
+    stored_graph_key = rec.reactant_graph_key.strip()
+    parent_formula = canonical_parent_formula(rec.atomic_numbers)
+    stored_formula = rec.formula.strip()
+    formula_mismatch = bool(stored_formula and stored_formula != parent_formula)
+    family = normalize_reaction_family(
+        rec.reaction_family,
+        mechanism_class=rec.mechanism_class,
+        reaction_id=rid,
+        dataset=rec.dataset,
+        formula=parent_formula,
+        taxonomy=family_taxonomy,
+    )
+    explicit_q, explicit_reason = _is_explicitly_quarantined_or_bimol_tagged(rec)
+    is_bimol = bool(explicit_q and ("bimol" in explicit_reason or "stoichiometry" in explicit_reason)) or (n_comp_r != 1)
+    return {
+        "reaction_id": rid,
+        "n_atoms": int(len(rec.atomic_numbers)),
+        "elements": sorted({int(z) for z in rec.atomic_numbers}),
+        "charge": float(rec.charge),
+        "uhf": int(rec.uhf),
+        "n_components_r": n_comp_r,
+        "topology_key": topo_key,
+        "state_graph_key": state_graph_key,
+        "stored_graph_key": stored_graph_key,
+        "parent_formula": parent_formula,
+        "formula_mismatch": formula_mismatch,
+        "family": family,
+        "is_quarantined": bool(explicit_q),
+        "quarantine_reason": explicit_reason,
+        "is_bimolecular": bool(is_bimol),
+    }
+
+
+def audit_four_way_zero_overlap(
+    world_a: list[ReactionRecord],
+    world_b: list[ReactionRecord],
+    world_c: list[ReactionRecord],
+    dev_radicals: list[ReactionRecord],
+    *,
+    family_taxonomy: str = "default",
+    require_non_empty_splits: tuple[str, ...] = ("world_b", "world_c", "dev_hypothesis_radicals"),
+    require_unimolecular_splits: tuple[str, ...] = ("world_b", "world_c", "dev_hypothesis_radicals"),
+    require_open_shell_splits: tuple[str, ...] = ("world_b", "world_c", "dev_hypothesis_radicals"),
+    covalent_scale: float = 1.25,
+) -> dict[str, Any]:
+    """Hard 4-way zero-overlap audit across World A, World B, World C, and dev_hypothesis_radicals.
+
+    Checks all 6 unordered split pairs for strictly zero overlap on:
+    1. Reaction ID (``reaction_id``)
+    2. Canonical reactant graph (both RDKit-independent charge/spin-agnostic WL-4
+       ``canonical_reactant_topology_key`` recomputed strictly from ``(Z, adj_R)``,
+       state-aware ``canonical_graph_key``, and stored ``reactant_graph_key``)
+    3. Parent molecular formula (charge- and spin-agnostic Hill formula recomputed from ``Z``)
+    4. Reaction family (normalized via ``normalize_reaction_family``)
+    Plus:
+    5. Zero bimolecular (``n_components_r != 1`` or bimolecular-tagged) and zero quarantined
+       records in required splits, and 100% open-shell (``uhf > 0``) in required splits.
+    """
+    named_splits: list[tuple[str, list[ReactionRecord]]] = [
+        ("world_a", list(world_a)),
+        ("world_b", list(world_b)),
+        ("world_c", list(world_c)),
+        ("dev_hypothesis_radicals", list(dev_radicals)),
+    ]
+
+    extracted: dict[str, list[dict[str, Any]]] = {}
+    key_sets: dict[str, dict[str, set[str]]] = {}
+    split_summaries: dict[str, dict[str, Any]] = {}
+    invalid_state_total = 0
+
+    for name, recs in named_splits:
+        rows: list[dict[str, Any]] = []
+        id_counts: Counter[str] = Counter()
+        topo_set: set[str] = set()
+        state_g_set: set[str] = set()
+        stored_g_set: set[str] = set()
+        form_set: set[str] = set()
+        fam_counts: Counter[str] = Counter()
+        elems: set[int] = set()
+        n_open = 0
+        n_closed = 0
+        n_charged = 0
+        n_bimol = 0
+        n_quar = 0
+        n_missing_fam = 0
+        n_form_mismatch = 0
+        n_invalid_state = 0
+        n_empty_id = 0
+        n_atoms_list: list[int] = []
+
+        for rec in recs:
+            try:
+                _validate_explicit_electronic_state(rec.charge, rec.uhf, context=f"{name}:{rec.reaction_id!r}")
+            except ValueError:
+                n_invalid_state += 1
+                invalid_state_total += 1
+                continue
+            info = _extract_reactant_audit_keys(
+                rec, family_taxonomy=family_taxonomy, covalent_scale=covalent_scale
+            )
+            rows.append(info)
+            rid = info["reaction_id"]
+            if rid:
+                id_counts[rid] += 1
+            else:
+                n_empty_id += 1
+            topo_set.add(info["topology_key"])
+            state_g_set.add(info["state_graph_key"])
+            if info["stored_graph_key"]:
+                stored_g_set.add(info["stored_graph_key"])
+            form_set.add(info["parent_formula"])
+            if info["family"]:
+                fam_counts[info["family"]] += 1
+            else:
+                n_missing_fam += 1
+            if info["formula_mismatch"]:
+                n_form_mismatch += 1
+            if info["uhf"] > 0:
+                n_open += 1
+            else:
+                n_closed += 1
+            if abs(info["charge"]) > 0.5:
+                n_charged += 1
+            if info["is_bimolecular"]:
+                n_bimol += 1
+            if info["is_quarantined"]:
+                n_quar += 1
+            elems.update(info["elements"])
+            n_atoms_list.append(info["n_atoms"])
+
+        dup_ids = sorted(rid for rid, cnt in id_counts.items() if cnt > 1)
+        extracted[name] = rows
+        key_sets[name] = {
+            "ids": set(id_counts.keys()),
+            "topology": topo_set,
+            "state_graph": state_g_set,
+            "stored_graph": stored_g_set,
+            "formula": form_set,
+            "family": set(fam_counts.keys()),
+        }
+        fam_top = dict(sorted(fam_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:50])
+        split_summaries[name] = {
+            "n_records": len(recs),
+            "n_unique_ids": len(id_counts),
+            "duplicate_reaction_ids": len(dup_ids),
+            "duplicate_ids_sample": dup_ids[:10],
+            "n_empty_ids": n_empty_id,
+            "n_unique_topology_keys": len(topo_set),
+            "n_unique_parent_formulas": len(form_set),
+            "n_unique_families": len(fam_counts),
+            "n_open_shell": n_open,
+            "n_closed_shell": n_closed,
+            "n_charged": n_charged,
+            "n_bimolecular": n_bimol,
+            "n_quarantined": n_quar,
+            "n_missing_family": n_missing_fam,
+            "n_formula_mismatch": n_form_mismatch,
+            "n_invalid_state": n_invalid_state,
+            "n_atoms_range": [min(n_atoms_list), max(n_atoms_list)] if n_atoms_list else None,
+            "elements": sorted(elems),
+            "families_counts_top": fam_top,
+        }
+
+    pairwise: dict[str, dict[str, Any]] = {}
+    names = [n for n, _ in named_splits]
+    failures: list[str] = []
+    all_id_ok = True
+    all_graph_ok = True
+    all_form_ok = True
+    all_fam_ok = True
+
+    for i in range(len(names)):
+        for j in range(i + 1, len(names)):
+            na, nb = names[i], names[j]
+            ka, kb = key_sets[na], key_sets[nb]
+            id_ov = sorted(ka["ids"] & kb["ids"])
+            topo_ov = sorted(ka["topology"] & kb["topology"])
+            state_g_ov = sorted(ka["state_graph"] & kb["state_graph"])
+            stored_g_ov = sorted(ka["stored_graph"] & kb["stored_graph"])
+            graph_ov_count = max(len(topo_ov), len(state_g_ov), len(stored_g_ov))
+            form_ov = sorted(ka["formula"] & kb["formula"])
+            fam_ov = sorted(ka["family"] & kb["family"])
+            pair_ok = (len(id_ov) == 0 and graph_ov_count == 0 and len(form_ov) == 0 and len(fam_ov) == 0)
+            pair_key = f"{na}__vs__{nb}"
+            pairwise[pair_key] = {
+                "n_left": split_summaries[na]["n_records"],
+                "n_right": split_summaries[nb]["n_records"],
+                "reaction_id_overlap": len(id_ov),
+                "overlapping_ids_sample": id_ov[:10],
+                "reactant_topology_overlap": len(topo_ov),
+                "reactant_state_graph_overlap": len(state_g_ov),
+                "stored_reactant_graph_overlap": len(stored_g_ov),
+                "reactant_graph_overlap": graph_ov_count,
+                "overlapping_graph_keys_sample": (topo_ov or state_g_ov or stored_g_ov)[:10],
+                "parent_formula_overlap": len(form_ov),
+                "overlapping_formulas_sample": form_ov[:10],
+                "reaction_family_overlap": len(fam_ov),
+                "overlapping_families_sample": fam_ov[:10],
+                "zero_overlap_pass": pair_ok,
+            }
+            if id_ov:
+                all_id_ok = False
+                failures.append(f"{pair_key}: reaction_id_overlap={len(id_ov)} (e.g. {id_ov[:3]})")
+            if graph_ov_count > 0:
+                all_graph_ok = False
+                failures.append(
+                    f"{pair_key}: reactant_graph_overlap={graph_ov_count} "
+                    f"(topo={len(topo_ov)}, state={len(state_g_ov)}, stored={len(stored_g_ov)})"
+                )
+            if form_ov:
+                all_form_ok = False
+                failures.append(f"{pair_key}: parent_formula_overlap={len(form_ov)} (e.g. {form_ov[:3]})")
+            if fam_ov:
+                all_fam_ok = False
+                failures.append(f"{pair_key}: reaction_family_overlap={len(fam_ov)} (e.g. {fam_ov[:3]})")
+
+    zero_bimol_ok = True
+    zero_quar_ok = True
+    for s_name in require_unimolecular_splits:
+        ss = split_summaries[s_name]
+        if ss["n_bimolecular"] > 0:
+            zero_bimol_ok = False
+            failures.append(f"{s_name}: n_bimolecular={ss['n_bimolecular']}")
+        if ss["n_quarantined"] > 0:
+            zero_quar_ok = False
+            failures.append(f"{s_name}: n_quarantined={ss['n_quarantined']}")
+
+    all_open_ok = True
+    for s_name in require_open_shell_splits:
+        ss = split_summaries[s_name]
+        if ss["n_closed_shell"] > 0:
+            all_open_ok = False
+            failures.append(f"{s_name}: n_closed_shell={ss['n_closed_shell']} (expected uhf > 0)")
+
+    zero_dup_ok = True
+    zero_missing_fam_ok = True
+    zero_form_mismatch_ok = True
+    for s_name in names:
+        ss = split_summaries[s_name]
+        if ss["duplicate_reaction_ids"] > 0 or ss["n_empty_ids"] > 0:
+            zero_dup_ok = False
+            failures.append(
+                f"{s_name}: duplicate_ids={ss['duplicate_reaction_ids']}, empty_ids={ss['n_empty_ids']}"
+            )
+    for s_name in require_unimolecular_splits:
+        ss = split_summaries[s_name]
+        if ss["n_missing_family"] > 0:
+            zero_missing_fam_ok = False
+            failures.append(f"{s_name}: n_missing_family={ss['n_missing_family']}")
+        if ss["n_formula_mismatch"] > 0:
+            zero_form_mismatch_ok = False
+            failures.append(f"{s_name}: n_formula_mismatch={ss['n_formula_mismatch']}")
+
+    all_non_empty_ok = True
+    for s_name in require_non_empty_splits:
+        if split_summaries[s_name]["n_records"] == 0:
+            all_non_empty_ok = False
+            failures.append(f"{s_name}: empty split (n_records=0)")
+
+    zero_invalid_state_ok = invalid_state_total == 0
+    if not zero_invalid_state_ok:
+        failures.append(f"invalid_electronic_states={invalid_state_total}")
+
+    checks = {
+        "all_pairwise_zero_id_overlap": all_id_ok,
+        "all_pairwise_zero_graph_overlap": all_graph_ok,
+        "all_pairwise_zero_formula_overlap": all_form_ok,
+        "all_pairwise_zero_family_overlap": all_fam_ok,
+        "zero_bimolecular_in_required_splits": zero_bimol_ok,
+        "zero_quarantined_in_required_splits": zero_quar_ok,
+        "all_open_shell_in_required_splits": all_open_ok,
+        "zero_duplicate_ids_within_splits": zero_dup_ok,
+        "zero_missing_families_in_required_splits": zero_missing_fam_ok,
+        "zero_formula_mismatches_in_required_splits": zero_form_mismatch_ok,
+        "zero_invalid_electronic_states": zero_invalid_state_ok,
+        "all_required_splits_non_empty": all_non_empty_ok,
+    }
+    return {
+        "schema": "rxnrlvr-four-way-audit/v1",
+        "family_taxonomy": family_taxonomy,
+        "covalent_scale": covalent_scale,
+        "splits": split_summaries,
+        "pairwise": pairwise,
+        "checks": checks,
+        "failures": failures,
+        "zero_leakage_pass": bool(all(checks.values())),
+    }
+
+
+def split_radical_worlds(
+    candidates: list[ReactionRecord],
+    *,
+    world_a: list[ReactionRecord],
+    dev_radicals: list[ReactionRecord],
+    world_b_fraction: float = 0.50,
+    seed: int = 20261218,
+    family_taxonomy: str = "default",
+    covalent_scale: float = 1.25,
+    max_atoms: int | None = None,
+    forbidden_world_c_ids: set[str] | frozenset[str] = frozenset(),
+    drop_forbidden_world_c: bool = False,
+    force_world_b_families: set[str] | frozenset[str] = frozenset(),
+    force_world_c_families: set[str] | frozenset[str] = frozenset(),
+) -> tuple[list[ReactionRecord], list[ReactionRecord], dict[str, list[str]]]:
+    """Deterministically partition unimolecular open-shell radicals into ``(world_b, world_c)``.
+
+    Uses union-find equivalence clusters across ``(reaction_id, topology_key, state_graph_key,
+    stored_graph_key, parent_formula, reaction_family)`` so no record pair sharing any of those
+    keys can ever be split across World B and World C. Any candidate cluster colliding with
+    ``world_a`` or ``dev_radicals`` on any of those keys is excluded and logged (never silently
+    relaxed). Clusters containing any ID in ``forbidden_world_c_ids`` (e.g. ``v2``
+    ``bh9_rl_pool``) are constrained to World B (or dropped if ``drop_forbidden_world_c=True``).
+    """
+    excluded: dict[str, list[str]] = defaultdict(list)
+    dev_id_set = {r.reaction_id.strip() for r in dev_radicals}
+
+    def _collect_blocked(recs: list[ReactionRecord]) -> dict[str, set[str]]:
+        out: dict[str, set[str]] = {
+            "ids": set(),
+            "topology": set(),
+            "state_graph": set(),
+            "stored_graph": set(),
+            "formula": set(),
+            "family": set(),
+        }
+        for rec in recs:
+            info = _extract_reactant_audit_keys(
+                rec, family_taxonomy=family_taxonomy, covalent_scale=covalent_scale
+            )
+            if info["reaction_id"]:
+                out["ids"].add(info["reaction_id"])
+            out["topology"].add(info["topology_key"])
+            out["state_graph"].add(info["state_graph_key"])
+            if info["stored_graph_key"]:
+                out["stored_graph"].add(info["stored_graph_key"])
+            out["formula"].add(info["parent_formula"])
+            if info["family"]:
+                out["family"].add(info["family"])
+        return out
+
+    blocked_a = _collect_blocked(world_a)
+    blocked_dev = _collect_blocked(dev_radicals)
+
+    seen_ids: set[str] = set()
+    kept_items: list[tuple[ReactionRecord, dict[str, Any]]] = []
+    for rec in sorted(candidates, key=lambda r: (r.reaction_id.strip(), r.dataset)):
+        rid = rec.reaction_id.strip()
+        if not rid:
+            excluded["empty_reaction_id"].append("<empty>")
+            continue
+        if rid in dev_id_set:
+            excluded["assigned_to_dev_hypothesis_radicals"].append(rid)
+            continue
+        if rid in seen_ids:
+            excluded["duplicate_reaction_id"].append(rid)
+            continue
+        seen_ids.add(rid)
+        try:
+            _validate_explicit_electronic_state(rec.charge, rec.uhf, context=rid)
+        except ValueError:
+            excluded["invalid_electronic_state"].append(rid)
+            continue
+        if rec.uhf <= 0:
+            excluded["closed_shell_uhf_eq_0"].append(rid)
+            continue
+        if max_atoms is not None and rec.n_atoms > max_atoms:
+            excluded["exceeds_max_atoms"].append(rid)
+            continue
+        bad_q, reason_q = is_quarantined_record(rec, covalent_scale=covalent_scale)
+        if bad_q:
+            excluded[f"quarantined:{reason_q}"].append(rid)
+            continue
+        info = _extract_reactant_audit_keys(
+            rec, family_taxonomy=family_taxonomy, covalent_scale=covalent_scale
+        )
+        if not info["family"]:
+            excluded["missing_reaction_family"].append(rid)
+            continue
+        kept_items.append((rec, info))
+
+    n_kept = len(kept_items)
+    parent = list(range(n_kept))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(x: int, y: int) -> None:
+        rx, ry = _find(x), _find(y)
+        if rx != ry:
+            if rx < ry:
+                parent[ry] = rx
+            else:
+                parent[rx] = ry
+
+    key_owner: dict[tuple[str, str], int] = {}
+    for idx, (_rec, info) in enumerate(kept_items):
+        tokens = [
+            ("id", info["reaction_id"]),
+            ("topo", info["topology_key"]),
+            ("state_g", info["state_graph_key"]),
+            ("formula", info["parent_formula"]),
+            ("family", info["family"]),
+        ]
+        if info["stored_graph_key"]:
+            tokens.append(("stored_g", info["stored_graph_key"]))
+        for tok in tokens:
+            prev = key_owner.get(tok)
+            if prev is None:
+                key_owner[tok] = idx
+            else:
+                _union(prev, idx)
+
+    clusters_map: dict[int, list[int]] = defaultdict(list)
+    for idx in range(n_kept):
+        clusters_map[_find(idx)].append(idx)
+
+    def _collides(info: dict[str, Any], blocked: dict[str, set[str]]) -> list[str]:
+        hits: list[str] = []
+        if info["reaction_id"] in blocked["ids"]:
+            hits.append("id")
+        if info["topology_key"] in blocked["topology"]:
+            hits.append("topology")
+        if info["state_graph_key"] in blocked["state_graph"]:
+            hits.append("state_graph")
+        if info["stored_graph_key"] and info["stored_graph_key"] in blocked["stored_graph"]:
+            hits.append("stored_graph")
+        if info["parent_formula"] in blocked["formula"]:
+            hits.append("formula")
+        if info["family"] in blocked["family"]:
+            hits.append("family")
+        return hits
+
+    force_b_norm = {
+        normalize_reaction_family(f, taxonomy=family_taxonomy) for f in force_world_b_families if f.strip()
+    }
+    force_c_norm = {
+        normalize_reaction_family(f, taxonomy=family_taxonomy) for f in force_world_c_families if f.strip()
+    }
+    if force_b_norm & force_c_norm:
+        raise ValueError(
+            f"Conflicting forced family assignment across World B and World C: {sorted(force_b_norm & force_c_norm)}"
+        )
+
+    b_only_clusters: list[tuple[str, list[ReactionRecord]]] = []
+    c_only_clusters: list[tuple[str, list[ReactionRecord]]] = []
+    free_clusters: list[tuple[str, list[ReactionRecord]]] = []
+
+    for root_idx in sorted(clusters_map.keys()):
+        idxs = clusters_map[root_idx]
+        hit_a = sorted({h for i in idxs for h in _collides(kept_items[i][1], blocked_a)})
+        if hit_a:
+            for i in idxs:
+                excluded[f"overlap_world_a:{'+'.join(hit_a)}"].append(kept_items[i][1]["reaction_id"])
+            continue
+        hit_dev = sorted({h for i in idxs for h in _collides(kept_items[i][1], blocked_dev)})
+        if hit_dev:
+            for i in idxs:
+                excluded[f"overlap_dev:{'+'.join(hit_dev)}"].append(kept_items[i][1]["reaction_id"])
+            continue
+        recs_c = [kept_items[i][0] for i in idxs]
+        ids_c = [kept_items[i][1]["reaction_id"] for i in idxs]
+        fams_c = {kept_items[i][1]["family"] for i in idxs}
+        cluster_key = min(ids_c)
+        has_forbid_c = any(rid in forbidden_world_c_ids for rid in ids_c)
+        in_force_b = bool(fams_c & force_b_norm)
+        in_force_c = bool(fams_c & force_c_norm)
+        if in_force_b and in_force_c:
+            raise ValueError(
+                f"Equivalence cluster {cluster_key!r} bridges both forced World B and forced World C "
+                f"families: {sorted(fams_c)}"
+            )
+        if has_forbid_c:
+            if drop_forbidden_world_c:
+                for rid in ids_c:
+                    excluded["forbidden_world_c_dropped"].append(rid)
+            elif in_force_c:
+                for rid in ids_c:
+                    excluded["forbidden_world_c_conflicts_with_forced_world_c"].append(rid)
+            else:
+                b_only_clusters.append((cluster_key, recs_c))
+        elif in_force_b:
+            b_only_clusters.append((cluster_key, recs_c))
+        elif in_force_c:
+            c_only_clusters.append((cluster_key, recs_c))
+        else:
+            free_clusters.append((cluster_key, recs_c))
+
+    world_b: list[ReactionRecord] = []
+    world_c: list[ReactionRecord] = []
+    for _ck, recs_c in sorted(b_only_clusters, key=lambda kv: kv[0]):
+        world_b.extend(recs_c)
+    for _ck, recs_c in sorted(c_only_clusters, key=lambda kv: kv[0]):
+        world_c.extend(recs_c)
+
+    # Deterministic shuffled greedy assignment by cluster size descending (largest-first balancing).
+    rng = np.random.default_rng(seed)
+    free_sorted = sorted(free_clusters, key=lambda kv: kv[0])
+    perm = rng.permutation(len(free_sorted)).tolist() if free_sorted else []
+    free_shuffled = [free_sorted[i] for i in perm]
+    free_shuffled.sort(key=lambda kv: -len(kv[1]))
+
+    frac = float(np.clip(world_b_fraction, 0.0, 1.0))
+    total_eligible = len(world_b) + len(world_c) + sum(len(r) for _, r in free_shuffled)
+    target_b = int(round(total_eligible * frac))
+
+    for _ck, recs_c in free_shuffled:
+        # Prefer filling World C if it is currently empty and World B already has records.
+        if not world_c and world_b and frac < 1.0:
+            world_c.extend(recs_c)
+        elif not world_b and world_c and frac > 0.0:
+            world_b.extend(recs_c)
+        elif len(world_b) + len(recs_c) <= target_b or (len(world_b) < target_b and len(world_c) > 0):
+            world_b.extend(recs_c)
+        else:
+            world_c.extend(recs_c)
+
+    world_b.sort(key=lambda r: r.reaction_id.strip())
+    world_c.sort(key=lambda r: r.reaction_id.strip())
+    return world_b, world_c, {k: sorted(v) for k, v in sorted(excluded.items())}
+
+
+def audit_single_ended_npz(
+    npz_path: str | Path,
+    *,
+    forbid_target_keys: bool = True,
+    require_unimolecular: bool = True,
+    require_open_shell: bool = False,
+    covalent_scale: float = 1.25,
+) -> dict[str, Any]:
+    """Audit a serialized NPZ archive against the Milestone v3 single-ended R-only firewall."""
+    path = Path(npz_path)
+    if not path.exists():
+        raise FileNotFoundError(f"NPZ archive not found at {path}")
+    failures: list[str] = []
+    with np.load(path, allow_pickle=True) as d:
+        keys = set(d.files)
+        present_forbidden = sorted(keys & FORBIDDEN_SINGLE_ENDED_NPZ_KEYS)
+        if forbid_target_keys and present_forbidden:
+            failures.append(f"forbidden_target_keys_present={present_forbidden}")
+        for req_key in ("atom_off", "pair_off", "atomic_numbers", "r_coords_ang", "charges", "uhfs", "reaction_ids"):
+            if req_key not in keys:
+                failures.append(f"missing_required_key={req_key}")
+        has_any_populated_target = False
+        for flag_key in ("has_p", "has_ts", "has_bp", "has_pe"):
+            if flag_key in keys and bool(np.any(d[flag_key])):
+                has_any_populated_target = True
+                failures.append(f"{flag_key}_contains_true")
+        for arr_key in ("bar_fwd", "bar_rev", "p_energies_eh"):
+            if arr_key in keys and bool(np.any(~np.isnan(d[arr_key]))):
+                has_any_populated_target = True
+                failures.append(f"{arr_key}_contains_non_nan")
+
+    recs: list[ReactionRecord] = []
+    if not any(f.startswith("missing_required_key=") for f in failures):
+        try:
+            recs = load_records_npz(path)
+        except Exception as exc:
+            failures.append(f"load_failed={exc}")
+
+    n_quar = 0
+    n_bimol = 0
+    n_closed = 0
+    n_target_fields = 0
+    for rec in recs:
+        if any(
+            x is not None
+            for x in (
+                rec.p_coords_ang,
+                rec.ts_coords_ang,
+                rec.b_p,
+                rec.mid_coords_ang,
+                rec.p_elec_cond,
+                rec.p_energy_eh,
+                rec.ref_barrier_fwd_kcal,
+                rec.ref_barrier_rev_kcal,
+            )
+        ):
+            n_target_fields += 1
+        bad_q, _ = _is_explicitly_quarantined_or_bimol_tagged(rec)
+        if bad_q:
+            n_quar += 1
+        if reactant_molecularity(rec.atomic_numbers, rec.r_coords_ang, covalent_scale=covalent_scale) != 1:
+            n_bimol += 1
+        if rec.uhf <= 0:
+            n_closed += 1
+
+    if n_target_fields > 0:
+        failures.append(f"records_with_populated_target_fields={n_target_fields}")
+    if n_quar > 0:
+        failures.append(f"quarantined_records={n_quar}")
+    if require_unimolecular and n_bimol > 0:
+        failures.append(f"non_unimolecular_records={n_bimol}")
+    if require_open_shell and n_closed > 0:
+        failures.append(f"closed_shell_records={n_closed}")
+
+    return {
+        "path": str(path),
+        "n_records": len(recs),
+        "forbidden_keys_present": present_forbidden,
+        "has_any_populated_target": has_any_populated_target,
+        "n_target_fields": n_target_fields,
+        "n_quarantined": n_quar,
+        "n_non_unimolecular": n_bimol,
+        "n_closed_shell": n_closed,
+        "failures": failures,
+        "firewall_pass": len(failures) == 0,
     }
 
 
@@ -699,12 +1890,56 @@ def precompute_reactant_electronic_features(
     return {"n_records": len(records), "r_converged": conv_r, "p_converged": conv_p}
 
 
-def save_records_npz(records: list[ReactionRecord], npz_path: str | Path) -> str:
-    """Serialize ReactionRecord list to compressed NPZ and return its SHA-256."""
+def save_records_npz(
+    records: list[ReactionRecord],
+    npz_path: str | Path,
+    *,
+    single_ended_only: bool = False,
+    require_unimolecular: bool = False,
+    allow_quarantined: bool = False,
+) -> str:
+    """Serialize ReactionRecord list to compressed NPZ and return its SHA-256.
+
+    When ``single_ended_only=True``, enforces the strict Milestone v3 R-only firewall:
+    - Rejects any record that still carries ``p_coords_ang``, ``ts_coords_ang``, ``b_p``,
+      ``mid_coords_ang``, ``p_elec_cond``, ``p_energy_eh``, ``ref_barrier_fwd_kcal``, or
+      ``ref_barrier_rev_kcal`` (call ``strip_targets_for_single_ended()`` first).
+    - Rejects quarantined/bimolecular-tagged records unless ``allow_quarantined=True`` and
+      (if ``require_unimolecular=True``) any record with ``n_components_r != 1``.
+    - Completely **omits** all keys in :data:`FORBIDDEN_SINGLE_ENDED_NPZ_KEYS` from the archive.
+    """
     path = Path(npz_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     for r in records:
         r.ensure_reactant_metadata()
+        if single_ended_only:
+            for attr in (
+                "p_coords_ang",
+                "ts_coords_ang",
+                "b_p",
+                "mid_coords_ang",
+                "p_elec_cond",
+                "p_energy_eh",
+                "ref_barrier_fwd_kcal",
+                "ref_barrier_rev_kcal",
+            ):
+                if getattr(r, attr) is not None:
+                    raise ValueError(
+                        f"Single-ended firewall violation on {r.reaction_id!r}: {attr} is not None; "
+                        "call strip_targets_for_single_ended() before saving."
+                    )
+            if not allow_quarantined:
+                bad_q, reason_q = _is_explicitly_quarantined_or_bimol_tagged(r)
+                if bad_q:
+                    raise ValueError(
+                        f"Refusing to save quarantined record {r.reaction_id!r} into single-ended NPZ: {reason_q}"
+                    )
+        if require_unimolecular and r.n_components_r != 1:
+            raise ValueError(
+                f"Refusing to save non-unimolecular record {r.reaction_id!r} "
+                f"(n_components_r={r.n_components_r})"
+            )
+
     n = len(records)
     atom_off = np.zeros(n + 1, dtype=np.int64)
     pair_off = np.zeros(n + 1, dtype=np.int64)
@@ -714,46 +1949,9 @@ def save_records_npz(records: list[ReactionRecord], npz_path: str | Path) -> str
 
     z_all = np.concatenate([r.atomic_numbers.astype(np.int32) for r in records]) if n else np.zeros(0, np.int32)
     r_all = np.concatenate([r.r_coords_ang.astype(np.float32) for r in records], axis=0) if n else np.zeros((0, 3), np.float32)
-    has_p = np.array([r.p_coords_ang is not None for r in records], dtype=bool)
-    has_ts = np.array([r.ts_coords_ang is not None for r in records], dtype=bool)
-    has_bp = np.array([r.b_p is not None for r in records], dtype=bool)
     has_re = np.array([r.r_elec_cond is not None for r in records], dtype=bool)
-    has_pe = np.array([r.p_elec_cond is not None for r in records], dtype=bool)
-
-    p_all = (
-        np.concatenate(
-            [
-                r.p_coords_ang.astype(np.float32) if r.p_coords_ang is not None else np.full((r.n_atoms, 3), np.nan, np.float32)
-                for r in records
-            ],
-            axis=0,
-        )
-        if n
-        else np.zeros((0, 3), np.float32)
-    )
-    ts_all = (
-        np.concatenate(
-            [
-                r.ts_coords_ang.astype(np.float32) if r.ts_coords_ang is not None else np.full((r.n_atoms, 3), np.nan, np.float32)
-                for r in records
-            ],
-            axis=0,
-        )
-        if n
-        else np.zeros((0, 3), np.float32)
-    )
     br_all = (
         np.concatenate([r.b_r.reshape(-1).astype(np.float32) for r in records])  # type: ignore[union-attr]
-        if n
-        else np.zeros(0, np.float32)
-    )
-    bp_all = (
-        np.concatenate(
-            [
-                r.b_p.reshape(-1).astype(np.float32) if r.b_p is not None else np.full(r.n_atoms * r.n_atoms, np.nan, np.float32)
-                for r in records
-            ]
-        )
         if n
         else np.zeros(0, np.float32)
     )
@@ -768,47 +1966,94 @@ def save_records_npz(records: list[ReactionRecord], npz_path: str | Path) -> str
         if n
         else np.zeros((0, 4), np.float32)
     )
-    pe_all = (
-        np.concatenate(
-            [
-                r.p_elec_cond.astype(np.float32) if r.p_elec_cond is not None else np.zeros((r.n_atoms, 4), np.float32)
-                for r in records
-            ],
-            axis=0,
+
+    payload: dict[str, np.ndarray] = {
+        "atom_off": atom_off,
+        "pair_off": pair_off,
+        "atomic_numbers": z_all,
+        "r_coords_ang": r_all,
+        "b_r": br_all,
+        "r_elec_cond": re_all,
+        "has_re": has_re,
+        "reaction_ids": np.array([r.reaction_id for r in records], dtype=object),
+        "datasets": np.array([r.dataset for r in records], dtype=object),
+        "charges": np.array([r.charge for r in records], dtype=np.float32),
+        "uhfs": np.array([r.uhf for r in records], dtype=np.int32),
+        "mech": np.array([r.mechanism_class for r in records], dtype=object),
+        "formulas": np.array([r.formula for r in records], dtype=object),
+        "r_graph_keys": np.array([r.reactant_graph_key for r in records], dtype=object),
+        "parent_groups": np.array([r.parent_group for r in records], dtype=object),
+        "r_energies_eh": np.array([np.nan if r.r_energy_eh is None else r.r_energy_eh for r in records], dtype=np.float64),
+        "n_components_r": np.array([r.n_components_r for r in records], dtype=np.int32),
+        "reaction_families": np.array([r.reaction_family for r in records], dtype=object),
+        "quarantined": np.array([bool(r.quarantined) for r in records], dtype=bool),
+        "quarantine_reasons": np.array([r.quarantine_reason for r in records], dtype=object),
+        "single_ended_firewall": np.array(bool(single_ended_only), dtype=bool),
+    }
+
+    if not single_ended_only:
+        has_p = np.array([r.p_coords_ang is not None for r in records], dtype=bool)
+        has_ts = np.array([r.ts_coords_ang is not None for r in records], dtype=bool)
+        has_bp = np.array([r.b_p is not None for r in records], dtype=bool)
+        has_pe = np.array([r.p_elec_cond is not None for r in records], dtype=bool)
+        payload["p_coords_ang"] = (
+            np.concatenate(
+                [
+                    r.p_coords_ang.astype(np.float32) if r.p_coords_ang is not None else np.full((r.n_atoms, 3), np.nan, np.float32)
+                    for r in records
+                ],
+                axis=0,
+            )
+            if n
+            else np.zeros((0, 3), np.float32)
         )
-        if n
-        else np.zeros((0, 4), np.float32)
-    )
-    np.savez_compressed(
-        path,
-        atom_off=atom_off,
-        pair_off=pair_off,
-        atomic_numbers=z_all,
-        r_coords_ang=r_all,
-        p_coords_ang=p_all,
-        ts_coords_ang=ts_all,
-        b_r=br_all,
-        b_p=bp_all,
-        r_elec_cond=re_all,
-        p_elec_cond=pe_all,
-        has_p=has_p,
-        has_ts=has_ts,
-        has_bp=has_bp,
-        has_re=has_re,
-        has_pe=has_pe,
-        reaction_ids=np.array([r.reaction_id for r in records], dtype=object),
-        datasets=np.array([r.dataset for r in records], dtype=object),
-        charges=np.array([r.charge for r in records], dtype=np.float32),
-        uhfs=np.array([r.uhf for r in records], dtype=np.int32),
-        bar_fwd=np.array([np.nan if r.ref_barrier_fwd_kcal is None else r.ref_barrier_fwd_kcal for r in records], dtype=np.float32),
-        bar_rev=np.array([np.nan if r.ref_barrier_rev_kcal is None else r.ref_barrier_rev_kcal for r in records], dtype=np.float32),
-        mech=np.array([r.mechanism_class for r in records], dtype=object),
-        formulas=np.array([r.formula for r in records], dtype=object),
-        r_graph_keys=np.array([r.reactant_graph_key for r in records], dtype=object),
-        parent_groups=np.array([r.parent_group for r in records], dtype=object),
-        r_energies_eh=np.array([np.nan if r.r_energy_eh is None else r.r_energy_eh for r in records], dtype=np.float64),
-        p_energies_eh=np.array([np.nan if r.p_energy_eh is None else r.p_energy_eh for r in records], dtype=np.float64),
-    )
+        payload["ts_coords_ang"] = (
+            np.concatenate(
+                [
+                    r.ts_coords_ang.astype(np.float32) if r.ts_coords_ang is not None else np.full((r.n_atoms, 3), np.nan, np.float32)
+                    for r in records
+                ],
+                axis=0,
+            )
+            if n
+            else np.zeros((0, 3), np.float32)
+        )
+        payload["b_p"] = (
+            np.concatenate(
+                [
+                    r.b_p.reshape(-1).astype(np.float32) if r.b_p is not None else np.full(r.n_atoms * r.n_atoms, np.nan, np.float32)
+                    for r in records
+                ]
+            )
+            if n
+            else np.zeros(0, np.float32)
+        )
+        payload["p_elec_cond"] = (
+            np.concatenate(
+                [
+                    r.p_elec_cond.astype(np.float32) if r.p_elec_cond is not None else np.zeros((r.n_atoms, 4), np.float32)
+                    for r in records
+                ],
+                axis=0,
+            )
+            if n
+            else np.zeros((0, 4), np.float32)
+        )
+        payload["has_p"] = has_p
+        payload["has_ts"] = has_ts
+        payload["has_bp"] = has_bp
+        payload["has_pe"] = has_pe
+        payload["bar_fwd"] = np.array(
+            [np.nan if r.ref_barrier_fwd_kcal is None else r.ref_barrier_fwd_kcal for r in records], dtype=np.float32
+        )
+        payload["bar_rev"] = np.array(
+            [np.nan if r.ref_barrier_rev_kcal is None else r.ref_barrier_rev_kcal for r in records], dtype=np.float32
+        )
+        payload["p_energies_eh"] = np.array(
+            [np.nan if r.p_energy_eh is None else r.p_energy_eh for r in records], dtype=np.float64
+        )
+
+    np.savez_compressed(path, **payload)
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
@@ -817,9 +2062,27 @@ def load_records_npz(
     *,
     max_reactions: int | None = None,
     seed: int = 0,
+    require_single_ended: bool = False,
 ) -> list[ReactionRecord]:
-    """Load serialized ReactionRecord items from compressed NPZ (backwards-compatible with Gate G0 frozen NPZs)."""
-    with np.load(Path(npz_path), allow_pickle=True) as d:
+    """Load serialized ReactionRecord items from compressed NPZ (Gate G0 and v3 compatible).
+
+    Requires explicit ``charges`` and ``uhfs`` arrays (never defaults electronic state).
+    Legacy Gate G0 records tagged with ``cycloaddition_bimol`` are automatically flagged
+    ``quarantined=True`` on load. When ``require_single_ended=True``, raises ``ValueError``
+    if any key in :data:`FORBIDDEN_SINGLE_ENDED_NPZ_KEYS` is present or any record is quarantined.
+    """
+    path = Path(npz_path)
+    with np.load(path, allow_pickle=True) as d:
+        files = set(d.files)
+        if "charges" not in files or "uhfs" not in files:
+            raise ValueError(f"NPZ archive {path} is missing explicit 'charges' or 'uhfs' arrays")
+        if require_single_ended:
+            present_forbidden = sorted(files & FORBIDDEN_SINGLE_ENDED_NPZ_KEYS)
+            if present_forbidden:
+                raise ValueError(
+                    f"NPZ archive {path} violates strict single-ended firewall; forbidden keys present: {present_forbidden}"
+                )
+
         atom_off = d["atom_off"]
         pair_off = d["pair_off"]
         n = len(atom_off) - 1
@@ -828,9 +2091,20 @@ def load_records_npz(
             rng = np.random.default_rng(seed)
             indices = np.sort(rng.choice(n, size=max_reactions, replace=False))
 
-        has_parent = "parent_groups" in d.files
-        has_re_e = "r_energies_eh" in d.files
-        has_pe_e = "p_energies_eh" in d.files
+        has_parent = "parent_groups" in files
+        has_re_e = "r_energies_eh" in files
+        has_pe_e = "p_energies_eh" in files
+        has_p_arr = "has_p" in files and "p_coords_ang" in files
+        has_ts_arr = "has_ts" in files and "ts_coords_ang" in files
+        has_bp_arr = "has_bp" in files and "b_p" in files
+        has_re_arr = "has_re" in files and "r_elec_cond" in files
+        has_pe_arr = "has_pe" in files and "p_elec_cond" in files
+        has_bar_fwd = "bar_fwd" in files
+        has_bar_rev = "bar_rev" in files
+        has_n_comp = "n_components_r" in files
+        has_fam = "reaction_families" in files
+        has_quar = "quarantined" in files
+        has_quar_reason = "quarantine_reasons" in files
 
         records: list[ReactionRecord] = []
         for idx_np in indices:
@@ -838,30 +2112,49 @@ def load_records_npz(
             a0, a1 = int(atom_off[i]), int(atom_off[i + 1])
             p0, p1 = int(pair_off[i]), int(pair_off[i + 1])
             na = a1 - a0
-            bf, br = float(d["bar_fwd"][i]), float(d["bar_rev"][i])
+            bf = float(d["bar_fwd"][i]) if has_bar_fwd else float("nan")
+            br = float(d["bar_rev"][i]) if has_bar_rev else float("nan")
             re_eh = float(d["r_energies_eh"][i]) if has_re_e else float("nan")
             pe_eh = float(d["p_energies_eh"][i]) if has_pe_e else float("nan")
+            rid = str(d["reaction_ids"][i])
+            ds = str(d["datasets"][i])
+            mech = str(d["mech"][i])
+            quar = bool(d["quarantined"][i]) if has_quar else ("bimol" in mech.lower())
+            q_reason = str(d["quarantine_reasons"][i]) if has_quar_reason else ""
+            if quar and not q_reason:
+                if ds.upper().startswith("CYCLO70") or rid.upper().startswith("CYCLO70"):
+                    q_reason = QUARANTINE_BIMOL_PRODUCT_ALIGNED
+                else:
+                    q_reason = "legacy_bimolecular_mechanism_class"
+            if require_single_ended and quar:
+                raise ValueError(
+                    f"NPZ archive {path} contains quarantined record {rid!r} ({q_reason})"
+                )
             rec = ReactionRecord(
-                reaction_id=str(d["reaction_ids"][i]),
-                dataset=str(d["datasets"][i]),
+                reaction_id=rid,
+                dataset=ds,
                 atomic_numbers=d["atomic_numbers"][a0:a1].astype(np.int32).copy(),
                 r_coords_ang=d["r_coords_ang"][a0:a1].astype(np.float64).copy(),
-                p_coords_ang=d["p_coords_ang"][a0:a1].astype(np.float64).copy() if bool(d["has_p"][i]) else None,
-                ts_coords_ang=d["ts_coords_ang"][a0:a1].astype(np.float64).copy() if bool(d["has_ts"][i]) else None,
+                p_coords_ang=d["p_coords_ang"][a0:a1].astype(np.float64).copy() if (has_p_arr and bool(d["has_p"][i])) else None,
+                ts_coords_ang=d["ts_coords_ang"][a0:a1].astype(np.float64).copy() if (has_ts_arr and bool(d["has_ts"][i])) else None,
                 b_r=d["b_r"][p0:p1].reshape(na, na).astype(np.float32).copy(),
-                b_p=d["b_p"][p0:p1].reshape(na, na).astype(np.float32).copy() if bool(d["has_bp"][i]) else None,
-                r_elec_cond=d["r_elec_cond"][a0:a1].astype(np.float32).copy() if bool(d["has_re"][i]) else None,
-                p_elec_cond=d["p_elec_cond"][a0:a1].astype(np.float32).copy() if bool(d["has_pe"][i]) else None,
-                charge=float(d["charges"][i]),
-                uhf=int(d["uhfs"][i]),
+                b_p=d["b_p"][p0:p1].reshape(na, na).astype(np.float32).copy() if (has_bp_arr and bool(d["has_bp"][i])) else None,
+                r_elec_cond=d["r_elec_cond"][a0:a1].astype(np.float32).copy() if (has_re_arr and bool(d["has_re"][i])) else None,
+                p_elec_cond=d["p_elec_cond"][a0:a1].astype(np.float32).copy() if (has_pe_arr and bool(d["has_pe"][i])) else None,
+                charge=d["charges"][i].item() if hasattr(d["charges"][i], "item") else d["charges"][i],
+                uhf=d["uhfs"][i].item() if hasattr(d["uhfs"][i], "item") else d["uhfs"][i],
                 ref_barrier_fwd_kcal=None if np.isnan(bf) else bf,
                 ref_barrier_rev_kcal=None if np.isnan(br) else br,
-                mechanism_class=str(d["mech"][i]),
+                mechanism_class=mech,
                 formula=str(d["formulas"][i]),
                 reactant_graph_key=str(d["r_graph_keys"][i]),
                 parent_group=str(d["parent_groups"][i]) if has_parent else str(d["formulas"][i]),
                 r_energy_eh=None if np.isnan(re_eh) else re_eh,
                 p_energy_eh=None if np.isnan(pe_eh) else pe_eh,
+                n_components_r=int(d["n_components_r"][i]) if has_n_comp else 0,
+                reaction_family=str(d["reaction_families"][i]) if has_fam else "",
+                quarantined=quar,
+                quarantine_reason=q_reason,
             )
             records.append(rec)
     return records
