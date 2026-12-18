@@ -783,9 +783,9 @@ def test_generativeqc_bohr_units_spin_capabilities_batch_and_no_fallback(
             so_devices_used.append(("sp", self.dev))
             return super().singlepoint(atoms, **kw)
 
-        def hessian(self, atoms, **kw):
+        def hessian(self, atoms, *, charge=0, multiplicity=1, cache=".artifacts"):
             so_devices_used.append(("hessian", self.dev))
-            return super().hessian(atoms, **kw)
+            return super().hessian(atoms, charge=charge, multiplicity=multiplicity, cache=cache)
 
     ora_cuda_only = GenerativeQCOracle(
         device="cuda",
@@ -1219,3 +1219,239 @@ def test_review_regressions_none_energy_complement_shift_and_defaults(tmp_path: 
         )
         assert proc_no_cu.returncode != 0
         assert "libcudart.so.12" in proc_no_cu.stderr and "LD_LIBRARY_PATH" in proc_no_cu.stderr
+
+
+def test_gqc_second_order_budgets_and_uks_first_fail_fast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rxnrlvr.generativeqc_oracle import DEFAULT_GQC_METHOD
+
+    assert DEFAULT_GQC_METHOD == "wb97m-v"
+    assert resolve_gqc_spin_methods("wb97m-v") == ("wb97m-v", "wb97m-v-uks")
+    assert resolve_gqc_spin_methods("pbe0") == ("pbe0-rks", "pbe0-uks")
+    assert resolve_gqc_spin_methods("pbe0-d3(bj)") == ("pbe0-d3(bj)-rks", "pbe0-d3(bj)-uks")
+    assert resolve_gqc_spin_methods("b3lyp") == ("b3lyp-rks", "b3lyp-uks")
+    assert resolve_gqc_spin_methods("b3lyp-d3(bj)") == ("b3lyp-d3(bj)-rks", "b3lyp-d3(bj)-uks")
+    assert resolve_gqc_spin_methods("m06-2x") == ("m06-2x-rks", "m06-2x-uks")
+    assert resolve_gqc_spin_methods("mn15") == ("mn15-rks", "mn15-uks")
+
+    # Reject response_budget_bytes > numeric_budget_bytes
+    with pytest.raises(ValueError, match="response_budget_bytes"):
+        GenerativeQCOracle(numeric_budget_bytes=1024, response_budget_bytes=2048)
+
+    # Budget kwargs forwarding: native CPU gets all 5; composite CPU (_native_cpu_second_order=False)
+    # omits numeric_budget_bytes and response_budget_bytes (which Calculator rejects with NotImplementedError).
+    seen_hess_kw: list[dict[str, Any]] = []
+    seen_hvp_kw: list[dict[str, Any]] = []
+
+    class _BudgetSpyCalc:
+        def __init__(self, native_cpu: bool) -> None:
+            self._native_cpu_second_order = native_cpu
+            self._caps = _FakeCaps(method="wb97m-v-uks")
+
+        @property
+        def capabilities(self) -> _FakeCaps:
+            return self._caps
+
+        def hessian(
+            self,
+            atoms,
+            *,
+            charge=0,
+            multiplicity=1,
+            cache=".artifacts",
+            grid_budget_bytes=0,
+            integral_budget_bytes=0,
+            output_budget_bytes=0,
+            numeric_budget_bytes=None,
+            response_budget_bytes=None,
+        ):
+            if (numeric_budget_bytes is not None or response_budget_bytes is not None) and not self._native_cpu_second_order:
+                raise NotImplementedError("requires linked native CPU Hessian owner")
+            seen_hess_kw.append(
+                {
+                    "grid": grid_budget_bytes,
+                    "integral": integral_budget_bytes,
+                    "output": output_budget_bytes,
+                    "numeric": numeric_budget_bytes,
+                    "response": response_budget_bytes,
+                }
+            )
+            return types.SimpleNamespace(matrix=np.eye(3 * len(atoms)))
+
+        def hessian_vector_product(
+            self,
+            atoms,
+            direction,
+            *,
+            charge=0,
+            multiplicity=1,
+            cache=".artifacts",
+            grid_budget_bytes=0,
+            integral_budget_bytes=0,
+            numeric_budget_bytes=None,
+            response_budget_bytes=None,
+        ):
+            if (numeric_budget_bytes is not None or response_budget_bytes is not None) and not self._native_cpu_second_order:
+                raise NotImplementedError("requires linked native CPU Hessian owner")
+            seen_hvp_kw.append(
+                {
+                    "grid": grid_budget_bytes,
+                    "integral": integral_budget_bytes,
+                    "numeric": numeric_budget_bytes,
+                    "response": response_budget_bytes,
+                }
+            )
+            return types.SimpleNamespace(value=np.zeros((len(atoms), 3)))
+
+        def clear_cache(self) -> None:
+            pass
+
+    mol_oh = MoleculeInput(
+        np.array([8, 1], np.int32),
+        np.array([[0.0, 0.0, 0.0], [0.97, 0.0, 0.0]]),
+        charge=0.0,
+        uhf=1,
+    )
+    ora_comp = GenerativeQCOracle(
+        grid_budget_bytes=16 * 1024**3,
+        integral_budget_bytes=4 * 1024**3,
+        output_budget_bytes=2 * 1024**3,
+        response_budget_bytes=3 * 1024**3,
+        numeric_budget_bytes=5 * 1024**3,
+        calculator_factory=lambda **kw: _BudgetSpyCalc(native_cpu=False),
+    )
+    assert ora_comp.compute_hessian_cart(mol_oh).converged is True
+    assert ora_comp.compute_hvp_cart(mol_oh, np.ones((2, 3))).converged is True
+    assert seen_hess_kw[-1] == {
+        "grid": 16 * 1024**3,
+        "integral": 4 * 1024**3,
+        "output": 2 * 1024**3,
+        "numeric": None,
+        "response": None,
+    }
+    assert seen_hvp_kw[-1] == {
+        "grid": 16 * 1024**3,
+        "integral": 4 * 1024**3,
+        "numeric": None,
+        "response": None,
+    }
+
+    ora_nat = GenerativeQCOracle(
+        grid_budget_bytes=8 * 1024**3,
+        integral_budget_bytes=4 * 1024**3,
+        output_budget_bytes=1 * 1024**3,
+        response_budget_bytes=3 * 1024**3,
+        numeric_budget_bytes=4 * 1024**3,
+        calculator_factory=lambda **kw: _BudgetSpyCalc(native_cpu=True),
+    )
+    assert ora_nat.compute_hessian_cart(mol_oh).converged is True
+    assert seen_hess_kw[-1]["numeric"] == 4 * 1024**3
+    assert seen_hess_kw[-1]["response"] == 3 * 1024**3
+
+    # Env var override
+    monkeypatch.setenv("RXNRLVR_GQC_GRID_BUDGET_BYTES", str(12 * 1024**3))
+    ora_env = GenerativeQCOracle(calculator_factory=lambda **kw: _BudgetSpyCalc(native_cpu=False))
+    assert ora_env.grid_budget_bytes == 12 * 1024**3
+
+    # UKS-first FD probe ordering & fail-fast abort spending 1 call total on NotImplementedError
+    repo_root = Path(__file__).resolve().parents[1]
+    script_path = repo_root / "scripts" / "v3_0_dft_pilot.py"
+    spec = importlib.util.spec_from_file_location("v3_0_dft_pilot_mod", script_path)
+    assert spec is not None and spec.loader is not None
+    pilot_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pilot_mod)
+
+    probes = pilot_mod._fd_probe_molecules()
+    assert [lbl for lbl, _ in probes] == ["OH_doublet", "CH3_doublet", "H2O_singlet", "OH_anion"]
+
+    class _UksUnsupportedCalc:
+        def __init__(self, **kw: Any) -> None:
+            self.method = kw["method"]
+            self._caps = _FakeCaps(method=self.method, supports_batch=False)
+
+        @property
+        def capabilities(self) -> _FakeCaps:
+            return self._caps
+
+        def singlepoint(self, atoms, *, charge=0, multiplicity=1, properties=None):
+            if multiplicity > 1 and properties and "forces" in properties:
+                raise NotImplementedError(
+                    "automatic CUDA forces require a packaged native stationary profile"
+                )
+            return _FakeGQCRes(energy=-76.0, forces=np.zeros((len(atoms), 3)))
+
+        def clear_cache(self) -> None:
+            pass
+
+    ns = types.SimpleNamespace(
+        track="generativeqc",
+        fd_delta_bohr=1e-3,
+        fd_max_components=None,
+        check_second_order_fd=False,
+        hess_delta_bohr=2e-3,
+        compare_grid_response=False,
+        grid_response=False,
+        run_lanczos_check=False,
+        lanczos_m=14,
+    )
+    ora_fd = GenerativeQCOracle(
+        method="wb97x",
+        use_prepare_batch=False,
+        calculator_factory=lambda **kw: _UksUnsupportedCalc(**kw),
+    )
+    fd_out = pilot_mod._stage_fd(ora_fd, ns)
+    assert fd_out["pass"] is False
+    assert fd_out["capability_aborted"] is True
+    assert len(fd_out["probes"]) == 1 and fd_out["probes"][0]["label"] == "OH_doublet"
+    assert ora_fd.total_calls == 1  # aborted immediately after 1 ref call (NOT 13 or 70!)
+
+    ora_h = GenerativeQCOracle(
+        method="wb97x",
+        use_prepare_batch=False,
+        calculator_factory=lambda **kw: _UksUnsupportedCalc(**kw),
+    )
+    h_out = pilot_mod._stage_hessian(ora_h, ns)
+    assert h_out["capability_aborted"] is True
+    assert len(h_out["comparisons"]) == 1 and h_out["comparisons"][0]["label"] == "OH_doublet_eq"
+    assert ora_h.total_calls == 1  # aborted immediately after 1 ref call (NOT 12!)
+
+    # --prior-track-calls-spent enforcement
+    env = {**os.environ, "PYTHONPATH": str(repo_root / "src")}
+    bad = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--track",
+            "generativeqc",
+            "--prior-track-calls-spent",
+            "66",
+            "--max-calls",
+            "365",
+            "--dry-run",
+        ],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert bad.returncode != 0
+    ok = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--track",
+            "generativeqc",
+            "--prior-track-calls-spent",
+            "66",
+            "--max-calls",
+            "364",
+            "--dry-run",
+        ],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(ok.stdout)["fd_probes"][0] == "OH_doublet"

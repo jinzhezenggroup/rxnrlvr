@@ -122,21 +122,28 @@ def _json_sanitize(obj: Any) -> Any:
     return obj
 
 
+_CAPABILITY_ERROR_MARKERS: tuple[str, ...] = (
+    "NotImplementedError",
+    "packaged native stationary profile",
+    "does not expose public",
+    "does not advertise 'forces'",
+    "unsupported",
+    "available=False",
+)
+
+
+def _is_capability_error(err: str | None) -> bool:
+    if not err:
+        return False
+    low = err.lower()
+    return any(m.lower() in low for m in _CAPABILITY_ERROR_MARKERS)
+
+
 def _fd_probe_molecules() -> list[tuple[str, MoleculeInput]]:
-    """Slightly displaced probes so forces are nonzero and ``-grad E`` sign is decisively tested."""
+    """Open-shell-first displaced probes so UKS capability errors fail fast (1 call) and
+    forces are nonzero so ``-grad E`` sign is decisively tested.
+    """
     return [
-        (
-            "H2O_singlet",
-            MoleculeInput(
-                np.array([8, 1, 1], dtype=np.int32),
-                np.array(
-                    [[0.0, 0.0, 0.0], [0.790, 0.610, 0.020], [-0.760, 0.570, -0.010]],
-                    dtype=np.float64,
-                ),
-                charge=0.0,
-                uhf=0,
-            ),
-        ),
         (
             "OH_doublet",
             MoleculeInput(
@@ -164,6 +171,18 @@ def _fd_probe_molecules() -> list[tuple[str, MoleculeInput]]:
             ),
         ),
         (
+            "H2O_singlet",
+            MoleculeInput(
+                np.array([8, 1, 1], dtype=np.int32),
+                np.array(
+                    [[0.0, 0.0, 0.0], [0.790, 0.610, 0.020], [-0.760, 0.570, -0.010]],
+                    dtype=np.float64,
+                ),
+                charge=0.0,
+                uhf=0,
+            ),
+        ),
+        (
             "OH_anion",
             MoleculeInput(
                 np.array([8, 1], dtype=np.int32),
@@ -185,7 +204,16 @@ def _check_force_fd_with_sign(
 ) -> dict[str, Any]:
     """Central FD force parity plus explicit ``-grad E`` vs ``+grad E`` sign check."""
     t0 = time.perf_counter()
-    e0, f0, conv0, s2 = oracle.evaluate_one(mol, want_forces=True)
+    res0 = oracle.evaluate_batch([mol], want_forces=True)
+    e0 = float(res0.energies_eh[0])
+    f0 = res0.forces_eh_bohr[0] if res0.forces_eh_bohr is not None else None
+    conv0 = bool(res0.converged[0])
+    s2 = float(res0.s2_expectation[0])
+    err0 = (
+        res0.errors[0]
+        if (res0.errors is not None and len(res0.errors) > 0 and res0.errors[0])
+        else getattr(oracle, "last_error", "initial_sp_failed")
+    )
     if (not conv0) or f0 is None:
         return {
             "label": label,
@@ -194,9 +222,10 @@ def _check_force_fd_with_sign(
             "n_atoms": mol.n_atoms,
             "converged": False,
             "pass": False,
-            "n_calls": 1,
+            "n_calls": int(res0.calls_consumed),
+            "capability_error": _is_capability_error(str(err0)),
             "wall_sec": round(time.perf_counter() - t0, 4),
-            "error": getattr(oracle, "last_error", "initial_sp_failed"),
+            "error": str(err0),
         }
 
     pairs = [(ia, ic) for ia in range(mol.n_atoms) for ic in range(3)]
@@ -317,6 +346,7 @@ def _stage_fd(oracle: QuantumOracle, args: argparse.Namespace) -> dict[str, Any]
     rows: list[dict[str, Any]] = []
     hvp_rows: list[dict[str, Any]] = []
     budget_hit = False
+    capability_aborted = False
     for label, mol in probes:
         try:
             row = _check_force_fd_with_sign(
@@ -330,14 +360,22 @@ def _stage_fd(oracle: QuantumOracle, args: argparse.Namespace) -> dict[str, Any]
             print(
                 f"  [FD {label}] conv={row['converged']} "
                 f"max_err={row.get('max_abs_err_eh_bohr')} "
-                f"cos={row.get('sign_cosine')} pass={row['pass']}",
+                f"cos={row.get('sign_cosine')} pass={row['pass']}"
+                + (f" err={row.get('error')}" if row.get("error") else ""),
                 flush=True,
             )
+            if row.get("capability_error", False):
+                capability_aborted = True
+                print(
+                    f"  [FD ABORT] {label} failed with capability error; skipping remaining FD probes.",
+                    flush=True,
+                )
+                break
         except OracleBudgetExceededError as exc:
             budget_hit = True
             rows.append({"label": label, "converged": False, "pass": False, "error": str(exc)})
             break
-    if (not budget_hit) and args.check_second_order_fd:
+    if (not budget_hit) and (not capability_aborted) and args.check_second_order_fd:
         for label, mol in probes[:2]:
             try:
                 hr = _run_hvp_fd_check(oracle, label, mol, delta_bohr=args.hess_delta_bohr)
@@ -367,6 +405,7 @@ def _stage_fd(oracle: QuantumOracle, args: argparse.Namespace) -> dict[str, Any]
         "hvp_probes": hvp_rows,
         "max_abs_err_eh_bohr": max(finite_errs) if finite_errs else None,
         "budget_exhausted": budget_hit,
+        "capability_aborted": capability_aborted,
         "pass": all_pass,
     }
 
@@ -396,8 +435,38 @@ def _stage_hessian(oracle: QuantumOracle, args: argparse.Namespace) -> dict[str,
     comparisons: list[dict[str, Any]] = []
     lanczos_checks: list[dict[str, Any]] = []
     budget_hit = False
+    capability_aborted = False
 
     for label, mol in probes:
+        # 1-call reference force pre-check: avoid burning 6N displaced calls on unsupported UKS forces.
+        try:
+            ref_res = oracle.evaluate_batch([mol], want_forces=True)
+            ok_ref = bool(ref_res.converged[0]) and ref_res.forces_eh_bohr is not None
+            err_ref = (
+                ref_res.errors[0]
+                if (ref_res.errors is not None and len(ref_res.errors) > 0 and ref_res.errors[0])
+                else getattr(oracle, "last_error", "ref_force_failed")
+            )
+        except OracleBudgetExceededError as exc:
+            budget_hit = True
+            comparisons.append({"label": label, "fd_converged": False, "error": str(exc)})
+            break
+        if not ok_ref:
+            cap_err = _is_capability_error(str(err_ref))
+            comparisons.append(
+                {
+                    "label": label,
+                    "fd_converged": False,
+                    "capability_error": cap_err,
+                    "error": f"ref_force_failed: {err_ref}",
+                }
+            )
+            print(f"  [HESS {label}] ref force failed (1 call); skipping 6N FD: {err_ref}", flush=True)
+            if cap_err:
+                capability_aborted = True
+                break
+            continue
+
         try:
             t_fd = time.perf_counter()
             _, _, _, freqs_fd, ok_fd, c_fd, _, err_fd = compute_hessian_mw_for_oracle(
@@ -537,6 +606,7 @@ def _stage_hessian(oracle: QuantumOracle, args: argparse.Namespace) -> dict[str,
         "analytic_hessian_available": any_analytic_ok,
         "analytic_2cm1_gate_pass": analytic_gate_pass,
         "budget_exhausted": budget_hit,
+        "capability_aborted": capability_aborted,
     }
 
 
@@ -837,6 +907,11 @@ def _build_track_oracle(args: argparse.Namespace, cache_dir: Path | None) -> Qua
             max_calls=args.max_calls,
             max_hessian_calls=args.max_hessian_calls,
             max_hvp_calls=args.max_hvp_calls,
+            grid_budget_bytes=int(round(float(args.gqc_grid_budget_gib) * (1024**3))),
+            integral_budget_bytes=int(round(float(args.gqc_integral_budget_gib) * (1024**3))),
+            output_budget_bytes=int(round(float(args.gqc_output_budget_gib) * (1024**3))),
+            response_budget_bytes=int(round(float(args.gqc_response_budget_gib) * (1024**3))),
+            numeric_budget_bytes=int(round(float(args.gqc_numeric_budget_gib) * (1024**3))),
         )
     raise ValueError(f"Unsupported track: {args.track!r}")
 
@@ -855,6 +930,12 @@ def main() -> int:
     ap.add_argument("--cache-dir", type=Path, default=None)
     ap.add_argument("--no-cache", action="store_true")
     ap.add_argument("--max-calls", type=int, default=V3_0_MAX_DFT_CALLS_PER_TRACK)
+    ap.add_argument(
+        "--prior-track-calls-spent",
+        type=int,
+        default=0,
+        help="Calls already spent on this track in earlier #10 jobs (enforces prior + max_calls <= 430).",
+    )
     ap.add_argument("--allow-above-v3-cap", action="store_true")
     ap.add_argument("--max-hessian-calls", type=int, default=None)
     ap.add_argument("--max-hvp-calls", type=int, default=None)
@@ -873,7 +954,7 @@ def main() -> int:
     ap.add_argument("--density-fit", action="store_true")
 
     # Track B (GenerativeQC) settings
-    ap.add_argument("--gqc-method", type=str, default=None, help="Override RXNRLVR_GQC_METHOD (default wb97x).")
+    ap.add_argument("--gqc-method", type=str, default=None, help="Override RXNRLVR_GQC_METHOD (default wb97m-v).")
     ap.add_argument("--gqc-rks-method", type=str, default=None)
     ap.add_argument("--gqc-uks-method", type=str, default=None)
     ap.add_argument("--basis-representation", type=str, default="spherical")
@@ -889,6 +970,11 @@ def main() -> int:
     ap.add_argument("--precision", type=str, default="fp64")
     ap.add_argument("--force-uks", action="store_true")
     ap.add_argument("--no-prepare-batch", action="store_true")
+    ap.add_argument("--gqc-grid-budget-gib", type=float, default=8.0)
+    ap.add_argument("--gqc-integral-budget-gib", type=float, default=4.0)
+    ap.add_argument("--gqc-output-budget-gib", type=float, default=1.0)
+    ap.add_argument("--gqc-response-budget-gib", type=float, default=4.0)
+    ap.add_argument("--gqc-numeric-budget-gib", type=float, default=4.0)
 
     # FD & Hessian stage settings
     ap.add_argument("--fd-delta-bohr", type=float, default=1.0e-3)
@@ -930,9 +1016,12 @@ def main() -> int:
     if args.track is None:
         ap.error("--track is required unless --compare-json is given.")
 
-    if args.max_calls > V3_0_MAX_DFT_CALLS_PER_TRACK and not args.allow_above_v3_cap:
+    if args.prior_track_calls_spent < 0:
+        raise SystemExit(f"--prior-track-calls-spent must be >= 0, got {args.prior_track_calls_spent}")
+    if (args.prior_track_calls_spent + args.max_calls) > V3_0_MAX_DFT_CALLS_PER_TRACK and not args.allow_above_v3_cap:
         raise SystemExit(
-            f"Refusing --max-calls={args.max_calls} > Issue #10 cap {V3_0_MAX_DFT_CALLS_PER_TRACK} "
+            f"Refusing prior({args.prior_track_calls_spent}) + --max-calls({args.max_calls}) > "
+            f"Issue #10 cap {V3_0_MAX_DFT_CALLS_PER_TRACK} "
             "(pass --allow-above-v3-cap only with explicit authorization)."
         )
 
@@ -1003,12 +1092,22 @@ def main() -> int:
             print(f"=== [Track {args.track} | Stage {st}] ===", flush=True)
             if st == "fd":
                 stages_out["fd"] = _stage_fd(oracle, args)
+                if stages_out["fd"].get("capability_aborted", False):
+                    print("=== [ABORT] Stopping remaining stages after FD capability error. ===", flush=True)
+                    break
             elif st == "hessian":
                 stages_out["hessian"] = _stage_hessian(oracle, args)
+                if stages_out["hessian"].get("capability_aborted", False):
+                    print("=== [ABORT] Stopping remaining stages after Hessian capability error. ===", flush=True)
+                    break
             elif st == "cost_pilot":
                 stages_out["cost_pilot"] = _stage_cost_pilot(oracle, args)
 
     accounting = oracle.get_accounting() if hasattr(oracle, "get_accounting") else {}
+    accounting["prior_track_calls_spent"] = int(args.prior_track_calls_spent)
+    accounting["cumulative_track_calls"] = int(args.prior_track_calls_spent) + int(
+        accounting.get("total_calls", 0)
+    )
     provenance = oracle.get_provenance() if hasattr(oracle, "get_provenance") else {}
     report = {
         "schema": "rxnrlvr-evidence/v3",
