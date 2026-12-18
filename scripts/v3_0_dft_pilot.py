@@ -113,10 +113,10 @@ def _json_sanitize(obj: Any) -> Any:
     if isinstance(obj, (np.floating, float)):
         fv = float(obj)
         return fv if math.isfinite(fv) else None
-    if isinstance(obj, (np.integer, int)):
-        return int(obj)
     if isinstance(obj, (np.bool_, bool)):
         return bool(obj)
+    if isinstance(obj, (np.integer, int)):
+        return int(obj)
     if isinstance(obj, Path):
         return str(obj)
     return obj
@@ -1070,6 +1070,7 @@ def main() -> int:
 
     if args.dry_run:
         plan: dict[str, Any] = {
+            "dry_run": True,
             "track": args.track,
             "stage": args.stage,
             "max_calls": args.max_calls,
@@ -1086,7 +1087,7 @@ def main() -> int:
             ]
         except FileNotFoundError as exc:
             plan["dev_source_note"] = str(exc)
-        print(json.dumps(plan, indent=2))
+        print(json.dumps(_json_sanitize(plan), indent=2))
         return 0
 
     if args.track == "generativeqc" and (not args.cpu_only) and args.device == "cuda":
