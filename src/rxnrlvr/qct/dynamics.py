@@ -315,7 +315,7 @@ def prfo_optimize_saddle(
             evecs_mw=np.zeros((3 * n, 0)),
             steps_done=0,
             oracle_calls=calls,
-            spin_contamination=max(0.0, float(s2_cur - mol_init.exact_s2)),
+            spin_contamination=max(0.0, float(s2_cur - mol_init.exact_s2)) if np.isfinite(s2_cur) else float("nan"),
         )
 
     target_mw: np.ndarray | None = None
@@ -413,7 +413,7 @@ def prfo_optimize_saddle(
         evecs_mw=evecs_mw,
         steps_done=steps_done,
         oracle_calls=calls,
-        spin_contamination=max(0.0, float(s2_cur - mol_init.exact_s2)),
+        spin_contamination=max(0.0, float(s2_cur - mol_init.exact_s2)) if np.isfinite(s2_cur) else float("nan"),
     )
 
 

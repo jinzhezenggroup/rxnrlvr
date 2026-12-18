@@ -17,6 +17,7 @@ NUMERIC_OR_PKG_PREFIXES = ("numpy", "torch", "scipy", "tblite", "rxnrlvr")
 QC_NO_TORCH_MODULES = (
     "src/rxnrlvr/__init__.py",
     "src/rxnrlvr/oracles.py",
+    "src/rxnrlvr/generativeqc_oracle.py",
     "src/rxnrlvr/geometry.py",
     "src/rxnrlvr/data.py",
     "src/rxnrlvr/rlvr/__init__.py",
