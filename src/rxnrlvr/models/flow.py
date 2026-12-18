@@ -241,6 +241,7 @@ class EventPolicyRollout:
     log_prob: Tensor       # (B,) exact sum of active-step log pi_phi(a_t | s_t)
     entropy: Tensor        # (B,) exact sum of active-step categorical entropies
     forbid_noop: bool = True
+    max_atoms: int | None = None  # Padded M used to encode upper-triangular pair indices
 
 
 def active_pairs(mask: Tensor) -> Tensor:
@@ -482,6 +483,8 @@ def sign_invariant_mode_loss(
         ut = normalize_tangent(ut_safe, mask, eps=eps)
         cos = (up * ut).sum(dim=(1, 2)).clamp(-1.0, 1.0)
         per_item = 1.0 - cos * cos
+        if mode_mask is not None:
+            per_item = torch.where(mode_mask, per_item, torch.zeros_like(per_item))
     if reduction == "none":
         return per_item
     weights = torch.ones_like(per_item)
@@ -1123,6 +1126,7 @@ class ConservedEventPolicyHead(nn.Module):
             log_prob=total_lp,
             entropy=total_ent,
             forbid_noop=bool(forbid_noop),
+            max_atoms=int(mask.shape[1]),
         )
 
     def evaluate(
@@ -1135,8 +1139,14 @@ class ConservedEventPolicyHead(nn.Module):
         actions: Tensor,
         *,
         forbid_noop: bool = True,
+        max_atoms: int | None = None,
     ) -> dict[str, Any]:
         b_sz = mask.shape[0]
+        if max_atoms is not None and int(mask.shape[1]) != int(max_atoms):
+            raise ValueError(
+                f"EventPolicyRollout max_atoms mismatch: rollout encoded M={max_atoms}, "
+                f"batch has M={int(mask.shape[1])} (do not trim padding without re-indexing actions)."
+            )
         device = mask.device
         dtype = s.dtype
         pair_base, stop_base, iu_i, iu_j = self._precompute_features(s, v, edge, mask)
@@ -1201,6 +1211,173 @@ class ConservedEventPolicyHead(nn.Module):
             "delta_b": delta_b * active_pairs(mask).to(dtype),
         }
 
+    def _exact_phase_log_prob_single(
+        self,
+        pair_base_1: Tensor,
+        stop_base_1: Tensor,
+        iu_i: Tensor,
+        iu_j: Tensor,
+        b_init_1: Tensor,
+        b_r_1: Tensor,
+        db_init_1: Tensor,
+        mask_1: Tensor,
+        n_breaks_init: int,
+        n_forms_init: int,
+        counts: list[tuple[int, int]],
+        phase: int,
+        n_phase_steps: int,
+        sign: float,
+        forbid_noop: bool,
+        *,
+        exact_dp_max_states: int = 64,
+        generator: torch.Generator | None = None,
+    ) -> tuple[Tensor | None, Tensor, Tensor]:
+        """Exact permutation-invariant marginal ``log P_phase(counts)`` via multiset DP (or Jensen bound)."""
+        device = b_init_1.device
+        dtype = b_init_1.dtype
+        stop_idx = int(iu_i.numel())
+        pairs = [p for p, _c in counts]
+        tgt = tuple(c for _p, c in counts)
+        m = len(pairs)
+        k_tot = sum(tgt)
+
+        # Compute deterministic post-phase state (independent of edit emission order).
+        with torch.no_grad():
+            b_end = b_init_1.clone()
+            db_end = db_init_1.clone()
+            for p_idx, cnt in counts:
+                ii = int(iu_i[p_idx].item())
+                jj = int(iu_j[p_idx].item())
+                delta = sign * float(cnt)
+                b_end[0, ii, jj] += delta
+                b_end[0, jj, ii] += delta
+                b_end[0, ii, ii] -= delta
+                b_end[0, jj, jj] -= delta
+                db_end[0, ii, jj] += delta
+                db_end[0, jj, ii] += delta
+                db_end[0, ii, ii] -= delta
+                db_end[0, jj, jj] -= delta
+
+        if n_phase_steps == 0:
+            return torch.zeros((), device=device, dtype=dtype), b_end, db_end
+
+        n_states = 1
+        for c in tgt:
+            n_states *= c + 1
+
+        if n_states <= exact_dp_max_states:
+            # Exact dynamic program summing P(trajectory) over all distinct permutations of the multiset.
+            c0 = (0,) * m
+            dp: dict[tuple[int, ...], Tensor] = {c0: torch.zeros((), device=device, dtype=dtype)}
+            for step in range(k_tot):
+                states = list(dp.keys())
+                s_cnt = len(states)
+                with torch.no_grad():
+                    b_batch = b_init_1.expand(s_cnt, -1, -1).clone()
+                    db_batch = db_init_1.expand(s_cnt, -1, -1).clone()
+                    for s_i, st in enumerate(states):
+                        for j, cnt in enumerate(st):
+                            if cnt == 0:
+                                continue
+                            ii = int(iu_i[pairs[j]].item())
+                            jj = int(iu_j[pairs[j]].item())
+                            delta = sign * float(cnt)
+                            b_batch[s_i, ii, jj] += delta
+                            b_batch[s_i, jj, ii] += delta
+                            b_batch[s_i, ii, ii] -= delta
+                            b_batch[s_i, jj, jj] -= delta
+                            db_batch[s_i, ii, jj] += delta
+                            db_batch[s_i, jj, ii] += delta
+                            db_batch[s_i, ii, ii] -= delta
+                            db_batch[s_i, jj, jj] -= delta
+                    nb_t = torch.full(
+                        (s_cnt,), n_breaks_init + (step if phase == 0 else 0), dtype=torch.long, device=device
+                    )
+                    nf_t = torch.full(
+                        (s_cnt,), n_forms_init + (step if phase == 1 else 0), dtype=torch.long, device=device
+                    )
+                lp_mat, val_mat = self._step_log_probs(
+                    pair_base_1.expand(s_cnt, -1, -1),
+                    stop_base_1.expand(s_cnt, -1),
+                    iu_i,
+                    iu_j,
+                    b_batch,
+                    b_r_1.expand(s_cnt, -1, -1),
+                    db_batch,
+                    mask_1.expand(s_cnt, -1),
+                    nb_t,
+                    nf_t,
+                    phase,
+                    forbid_noop,
+                )
+                val_cpu = val_mat.detach().cpu().tolist()
+                next_terms: dict[tuple[int, ...], list[Tensor]] = {}
+                for s_i, st in enumerate(states):
+                    cur_lp = dp[st]
+                    for j in range(m):
+                        if st[j] >= tgt[j]:
+                            continue
+                        p_idx = pairs[j]
+                        if not val_cpu[s_i][p_idx]:
+                            continue
+                        st_next = st[:j] + (st[j] + 1,) + st[j + 1 :]
+                        next_terms.setdefault(st_next, []).append(cur_lp + lp_mat[s_i, p_idx])
+                if not next_terms:
+                    return None, b_end, db_end
+                dp = {
+                    st_n: (terms[0] if len(terms) == 1 else torch.logsumexp(torch.stack(terms, dim=0), dim=0))
+                    for st_n, terms in next_terms.items()
+                }
+            log_p = dp.get(tgt)
+            if log_p is None:
+                return None, b_end, db_end
+        else:
+            # Valid Jensen lower bound on log P(multiset): E_pi[log P(pi)] + log(n_distinct_perms).
+            seq: list[int] = []
+            for p_idx, cnt in counts:
+                seq.extend([p_idx] * cnt)
+            perm = torch.randperm(
+                k_tot,
+                generator=generator,
+                device=generator.device if generator is not None else None,
+            ).tolist()
+            ordered = [seq[i] for i in perm]
+            b_cur = b_init_1.clone()
+            db_cur = db_init_1.clone()
+            log_p = torch.zeros((), device=device, dtype=dtype)
+            for step, p_idx in enumerate(ordered):
+                nb_t = torch.tensor(
+                    [n_breaks_init + (step if phase == 0 else 0)], dtype=torch.long, device=device
+                )
+                nf_t = torch.tensor(
+                    [n_forms_init + (step if phase == 1 else 0)], dtype=torch.long, device=device
+                )
+                lp_mat, val_mat = self._step_log_probs(
+                    pair_base_1, stop_base_1, iu_i, iu_j, b_cur, b_r_1, db_cur, mask_1, nb_t, nf_t, phase, forbid_noop
+                )
+                if not bool(val_mat[0, p_idx].item()):
+                    return None, b_end, db_end
+                log_p = log_p + lp_mat[0, p_idx]
+                act_t = torch.tensor([p_idx], dtype=torch.long, device=device)
+                self._apply_edit_(b_cur, db_cur, iu_i, iu_j, act_t, torch.ones(1, dtype=torch.bool, device=device), sign)
+            log_m = math.lgamma(k_tot + 1) - sum(math.lgamma(c + 1) for c in tgt)
+            log_p = log_p + float(log_m)
+
+        if k_tot < n_phase_steps:
+            nb_end = torch.tensor(
+                [n_breaks_init + (k_tot if phase == 0 else 0)], dtype=torch.long, device=device
+            )
+            nf_end = torch.tensor(
+                [n_forms_init + (k_tot if phase == 1 else 0)], dtype=torch.long, device=device
+            )
+            lp_stop, val_stop = self._step_log_probs(
+                pair_base_1, stop_base_1, iu_i, iu_j, b_end, b_r_1, db_end, mask_1, nb_end, nf_end, phase, forbid_noop
+            )
+            if not bool(val_stop[0, stop_idx].item()):
+                return None, b_end, db_end
+            log_p = log_p + lp_stop[0, stop_idx]
+        return log_p, b_end, db_end
+
     def nll_loss(
         self,
         s: Tensor,
@@ -1211,76 +1388,89 @@ class ConservedEventPolicyHead(nn.Module):
         target_delta_b: Tensor,
         *,
         sample_weight: Tensor | None = None,
+        forbid_noop: bool = True,
+        skip_exceeding_max_edits: bool = True,
+        generator: torch.Generator | None = None,
     ) -> Tensor:
-        """Order-invariant autoregressive negative log-likelihood ``-log pi_phi(ΔB | R)``."""
+        """Exact permutation-invariant marginal NLL ``-log pi_phi(ΔB | R)`` over valid edit orders.
+
+        Uses exact multiset dynamic programming whenever ``prod(c_j + 1) <= 64`` (always exact for
+        default ``max_breaks = max_forms = 4``, where ``prod <= 16``), and a valid Jensen upper
+        bound for larger edit counts. Targets exceeding ``max_breaks``/``max_forms`` are excluded
+        rather than truncated in atom-index order (or raise ``ValueError`` if
+        ``skip_exceeding_max_edits=False``). When ``target_delta_b == 0`` for a sample,
+        ``forbid_noop`` relaxes to ``False`` for that sample so ``STOP`` remains finite.
+        """
         b_sz = mask.shape[0]
         device = mask.device
         dtype = s.dtype
         pair_base, stop_base, iu_i, iu_j = self._precompute_features(s, v, edge, mask)
         stop_idx = int(iu_i.numel())
+        b_r_clean = torch.where(active_pairs(mask), b_r.detach().to(dtype), torch.zeros_like(b_r, dtype=dtype))
 
-        target_breaks: list[list[int]] = [[] for _ in range(b_sz)]
-        target_forms: list[list[int]] = [[] for _ in range(b_sz)]
+        valid_losses: list[Tensor] = []
+        valid_weights: list[Tensor] = []
         if stop_idx > 0:
-            db_sym = 0.5 * (target_delta_b + target_delta_b.transpose(1, 2))
+            db_clean = torch.where(
+                active_pairs(mask), target_delta_b.detach().to(dtype), torch.zeros_like(b_r_clean)
+            )
+            db_sym = 0.5 * (db_clean + db_clean.transpose(1, 2))
             db_up = torch.round(db_sym[:, iu_i, iu_j]).to(torch.long).detach().cpu().tolist()
             m_up = (mask[:, iu_i] & mask[:, iu_j]).detach().cpu().tolist()
-            for b in range(b_sz):
-                for p_idx, (val, ok) in enumerate(zip(db_up[b], m_up[b], strict=True)):
-                    if (not ok) or val == 0:
-                        continue
-                    if val < 0:
-                        target_breaks[b].extend([p_idx] * min(-val, self.max_breaks))
-                    else:
-                        target_forms[b].extend([p_idx] * min(val, self.max_forms))
-                target_breaks[b] = target_breaks[b][: self.max_breaks]
-                target_forms[b] = target_forms[b][: self.max_forms]
+        else:
+            db_up = [[] for _ in range(b_sz)]
+            m_up = [[] for _ in range(b_sz)]
 
-        b_r_clean = torch.where(active_pairs(mask), b_r.detach().to(dtype), torch.zeros_like(b_r, dtype=dtype))
-        b_state = b_r_clean.clone()
-        delta_b = torch.zeros_like(b_state)
-        n_breaks = torch.zeros(b_sz, dtype=torch.long, device=device)
-        n_forms = torch.zeros(b_sz, dtype=torch.long, device=device)
-        per_sample: list[Tensor] = [torch.zeros((), device=device, dtype=dtype) for _ in range(b_sz)]
-
-        for phase, n_phase_steps, sign in ((0, self.max_breaks, -1.0), (1, self.max_forms, 1.0)):
-            phase_active = [True] * b_sz
-            targets = target_breaks if phase == 0 else target_forms
-            for _ in range(n_phase_steps):
-                log_probs, valid = self._step_log_probs(
-                    pair_base, stop_base, iu_i, iu_j, b_state, b_r_clean, delta_b,
-                    mask, n_breaks, n_forms, phase, forbid_noop=False,
-                )
-                valid_cpu = valid.detach().cpu().tolist()
-                chosen = torch.full((b_sz,), stop_idx, dtype=torch.long, device=device)
-                pick_flags = [False] * b_sz
-                for b in range(b_sz):
-                    if not phase_active[b]:
-                        continue
-                    rem_valid = [p for p in targets[b] if valid_cpu[b][p]]
-                    if rem_valid:
-                        uniq = list(dict.fromkeys(rem_valid))
-                        idx_t = torch.tensor(uniq, dtype=torch.long, device=device)
-                        per_sample[b] = per_sample[b] - torch.logsumexp(log_probs[b, idx_t], dim=-1)
-                        pick = rem_valid[0]
-                        chosen[b] = pick
-                        pick_flags[b] = True
-                        targets[b].remove(pick)
-                    else:
-                        per_sample[b] = per_sample[b] - log_probs[b, stop_idx]
-                        targets[b].clear()
-                        phase_active[b] = False
-
-                pick_mask = torch.tensor(pick_flags, dtype=torch.bool, device=device)
-                self._apply_edit_(b_state, delta_b, iu_i, iu_j, chosen, pick_mask, sign)
-                if phase == 0:
-                    n_breaks = n_breaks + pick_mask.to(torch.long)
+        for b in range(b_sz):
+            b_counts: list[tuple[int, int]] = []
+            f_counts: list[tuple[int, int]] = []
+            for p_idx, (val, ok) in enumerate(zip(db_up[b], m_up[b], strict=True)):
+                if (not ok) or val == 0:
+                    continue
+                if val < 0:
+                    b_counts.append((p_idx, int(-val)))
                 else:
-                    n_forms = n_forms + pick_mask.to(torch.long)
+                    f_counts.append((p_idx, int(val)))
+            k_b = sum(c for _p, c in b_counts)
+            k_f = sum(c for _p, c in f_counts)
+            if k_b > self.max_breaks or k_f > self.max_forms:
+                if not skip_exceeding_max_edits:
+                    raise ValueError(
+                        f"Target ΔB at batch index {b} has ({k_b} breaks, {k_f} forms), "
+                        f"exceeding max ({self.max_breaks}, {self.max_forms})."
+                    )
+                continue
 
-        losses = torch.stack(per_sample)
+            forbid_b = bool(forbid_noop) and (k_b + k_f > 0)
+            b_r_1 = b_r_clean[b : b + 1]
+            db_0_1 = torch.zeros_like(b_r_1)
+            mask_1 = mask[b : b + 1]
+            pb_1 = pair_base[b : b + 1]
+            sb_1 = stop_base[b : b + 1]
+
+            lp_brk, b_mid, db_mid = self._exact_phase_log_prob_single(
+                pb_1, sb_1, iu_i, iu_j, b_r_1, b_r_1, db_0_1, mask_1,
+                0, 0, b_counts, phase=0, n_phase_steps=self.max_breaks, sign=-1.0,
+                forbid_noop=forbid_b, generator=generator,
+            )
+            if lp_brk is None:
+                continue
+            lp_frm, _b_end, _db_end = self._exact_phase_log_prob_single(
+                pb_1, sb_1, iu_i, iu_j, b_mid, b_r_1, db_mid, mask_1,
+                k_b, 0, f_counts, phase=1, n_phase_steps=self.max_forms, sign=1.0,
+                forbid_noop=forbid_b, generator=generator,
+            )
+            if lp_frm is None:
+                continue
+            valid_losses.append(-(lp_brk + lp_frm))
+            if sample_weight is not None:
+                valid_weights.append(sample_weight[b].to(dtype))
+
+        if not valid_losses:
+            return (pair_base.sum() + stop_base.sum()) * 0.0
+        losses = torch.stack(valid_losses, dim=0)
         if sample_weight is not None:
-            w = sample_weight.to(dtype)
+            w = torch.stack(valid_weights, dim=0)
             return (losses * w).sum() / w.sum().clamp_min(1.0e-12)
         return losses.mean()
 
@@ -1502,13 +1692,18 @@ class ConservedSaddleFlow(nn.Module):
 
         edge = self.edge_mlp(torch.cat(edge_parts, dim=-1)) * pair_mask[..., None].to(dtype)
         eff_cond_db = cond_delta_b if cond_delta_b is not None else batch.cond_delta_b
-        if cfg.factorized_event and eff_cond_db is not None and self.cond_db_edge is not None:
-            db_sym = 0.5 * (eff_cond_db + eff_cond_db.transpose(1, 2)).to(dtype)
-            db_off = db_sym * off
-            db_edge_feat = torch.stack(
-                [db_off / 3.0, (db_off.abs() > 0.25).to(dtype) * torch.sign(db_off)], dim=-1
-            )
-            edge = edge + self.cond_db_edge(db_edge_feat) * pair_mask[..., None].to(dtype)
+        db_sym_cond: Tensor | None = None
+        if cfg.factorized_event and eff_cond_db is not None:
+            ap_mask = active_pairs(mask)
+            db_clean = torch.where(ap_mask, eff_cond_db.to(dtype), torch.zeros_like(batch.b_r, dtype=dtype))
+            db_sym_cond = 0.5 * (db_clean + db_clean.transpose(1, 2))
+            if self.cond_db_edge is not None:
+                pm_f = pair_mask.to(dtype)
+                db_off = db_sym_cond * pm_f
+                db_edge_feat = torch.stack(
+                    [db_off / 3.0, (db_off.abs() > 0.25).to(dtype) * torch.sign(db_off)], dim=-1
+                )
+                edge = edge + self.cond_db_edge(db_edge_feat) * pm_f[..., None]
         edge = 0.5 * (edge + edge.transpose(1, 2))
 
         t_emb = self.t_emb(t)
@@ -1533,10 +1728,9 @@ class ConservedSaddleFlow(nn.Module):
             deg_r = (batch.b_r * off).sum(dim=-1) / 4.0
             s = s + self.node_be(torch.stack([diag_cur, diag_r, deg_r], dim=-1))
         s = self.in_norm(s) * mask[..., None].to(dtype)
-        if cfg.factorized_event and eff_cond_db is not None and self.cond_db_node is not None:
-            db_sym_n = 0.5 * (eff_cond_db + eff_cond_db.transpose(1, 2)).to(dtype)
-            db_diag = torch.diagonal(db_sym_n, dim1=1, dim2=2) / 4.0
-            db_abs_deg = (db_sym_n * off).abs().sum(dim=-1) / 4.0
+        if cfg.factorized_event and db_sym_cond is not None and self.cond_db_node is not None:
+            db_diag = torch.diagonal(db_sym_cond, dim1=1, dim2=2) * mask.to(dtype) / 4.0
+            db_abs_deg = (db_sym_cond * pair_mask.to(dtype)).abs().sum(dim=-1) / 4.0
             db_node_feat = torch.stack([db_diag, db_abs_deg], dim=-1)
             s = (s + self.cond_db_node(db_node_feat)) * mask[..., None].to(dtype)
 
@@ -1694,7 +1888,14 @@ class ConservedSaddleFlow(nn.Module):
         self._assert_inference_firewall(batch)
         s, v, edge = self._encode_reactant_for_event(batch)
         return self.event_policy_head.evaluate(
-            s, v, edge, batch.b_r, batch.mask, rollout.actions, forbid_noop=rollout.forbid_noop
+            s,
+            v,
+            edge,
+            batch.b_r,
+            batch.mask,
+            rollout.actions,
+            forbid_noop=rollout.forbid_noop,
+            max_atoms=rollout.max_atoms,
         )
 
     @staticmethod
@@ -1720,8 +1921,11 @@ class ConservedSaddleFlow(nn.Module):
         batch: FlowBatch,
         *,
         target_delta_b: Tensor | None = None,
+        forbid_noop: bool | None = None,
+        skip_exceeding_max_edits: bool = True,
+        generator: torch.Generator | None = None,
     ) -> Tensor:
-        """Pure supervised NLL ``-log pi_phi(ΔB | R)`` for ``F0`` distillation (no policy gradient)."""
+        """Pure supervised exact-marginal NLL ``-log pi_phi(ΔB | R)`` for ``F0`` (no policy gradient)."""
         if self.event_policy_head is None:
             raise RuntimeError("event_nll_loss requires ConservedSaddleConfig(factorized_event=True).")
         if target_delta_b is None:
@@ -1729,8 +1933,18 @@ class ConservedSaddleFlow(nn.Module):
                 raise ValueError("event_nll_loss requires target_delta_b or batch.b_p")
             target_delta_b = batch.b_p - batch.b_r
         s, v, edge = self._encode_reactant_for_event(batch)
+        eff_forbid = self.config.event_forbid_noop if forbid_noop is None else bool(forbid_noop)
         return self.event_policy_head.nll_loss(
-            s, v, edge, batch.b_r, batch.mask, target_delta_b, sample_weight=batch.sample_weight
+            s,
+            v,
+            edge,
+            batch.b_r,
+            batch.mask,
+            target_delta_b,
+            sample_weight=batch.sample_weight,
+            forbid_noop=eff_forbid,
+            skip_exceeding_max_edits=skip_exceeding_max_edits,
+            generator=generator,
         )
 
     def draw_prior(
@@ -1739,6 +1953,7 @@ class ConservedSaddleFlow(nn.Module):
         *,
         deterministic: bool = False,
         generator: torch.Generator | None = None,
+        isotropic_be: bool | None = None,
     ) -> tuple[Tensor, Tensor]:
         cfg = self.config
         dtype = batch.r_pos.dtype
@@ -1756,11 +1971,16 @@ class ConservedSaddleFlow(nn.Module):
         else:
             x0 = center_masked(anchor + cfg.sigma_x * eps_x, batch.mask)
 
-        b0 = (
-            batch.b_r + cfg.sigma_b * sample_conserved_be_noise(batch.mask, dtype, generator=generator)
-            if cfg.predict_event
-            else batch.b_r.clone()
-        )
+        use_iso_be = (cfg.sde_noise_scale_b > 0.0) if isotropic_be is None else bool(isotropic_be)
+        if cfg.predict_event:
+            eps_b = (
+                sample_isotropic_conserved_be_noise(batch.mask, dtype, generator=generator)
+                if use_iso_be
+                else sample_conserved_be_noise(batch.mask, dtype, generator=generator)
+            )
+            b0 = batch.b_r + cfg.sigma_b * eps_b
+        else:
+            b0 = batch.b_r.clone()
         return x0, b0 * active_pairs(batch.mask).to(dtype)
 
     def _time_weight(self, t: Tensor) -> Tensor:
@@ -2055,7 +2275,9 @@ class ConservedSaddleFlow(nn.Module):
         if (not self.config.factorized_event) and cond_delta_b is not None:
             raise ValueError("cond_delta_b requires factorized_event=True.")
         eff_ns_b = self.config.sde_noise_scale_b if noise_scale_b is None else float(noise_scale_b)
-        x, b = self.draw_prior(batch, deterministic=False, generator=generator)
+        x, b = self.draw_prior(
+            batch, deterministic=False, generator=generator, isotropic_be=(eff_ns_b > 0.0)
+        )
         device = x.device
         dtype = x.dtype
         m_pair = active_pairs(batch.mask).to(dtype)
@@ -2139,6 +2361,8 @@ class ConservedSaddleFlow(nn.Module):
     ) -> tuple[Tensor, Tensor, float, Tensor, float]:
         """Re-evaluate a single stochastic SDE step for joint ``(x, b)`` Flow-GRPO."""
         self._assert_inference_firewall(batch)
+        if (not self.config.factorized_event) and cond_delta_b is not None:
+            raise ValueError("cond_delta_b requires factorized_event=True.")
         eff_ns_b = traj.noise_scale_b if noise_scale_b is None else float(noise_scale_b)
         n_steps = int(traj.ts.shape[0])
         t_scalar = float(traj.ts[step_idx].item())
@@ -2193,6 +2417,13 @@ class ConservedSaddleFlow(nn.Module):
     ) -> tuple[Tensor, Tensor, list[float]]:
         """Re-evaluate all stochastic SDE step log-probs and means with gradients enabled."""
         self._assert_inference_firewall(batch)
+        eff_ns_b = traj.noise_scale_b if noise_scale_b is None else float(noise_scale_b)
+        if (noise_scale <= 0.0) and (eff_ns_b <= 0.0):
+            return (
+                torch.zeros((0, batch.batch_size), device=batch.r_pos.device, dtype=batch.r_pos.dtype),
+                torch.zeros((0, batch.batch_size, batch.max_atoms, 3), device=batch.r_pos.device, dtype=batch.r_pos.dtype),
+                [],
+            )
         n_steps = int(traj.ts.shape[0])
         log_probs: list[Tensor] = []
         means: list[Tensor] = []
@@ -2231,29 +2462,32 @@ def load_pretrained_partial(
     ``allow_unexpected_prefixes``, and rejects missing keys outside ``allow_missing_prefixes``.
     """
     model_sd = model.state_dict()
-    shape_errors: list[str] = []
-    for k, v in state_dict.items():
-        if k in model_sd and tuple(model_sd[k].shape) != tuple(v.shape):
-            shape_errors.append(f"{k}: ckpt={tuple(v.shape)} vs model={tuple(model_sd[k].shape)}")
-    if shape_errors:
-        raise RuntimeError("Checkpoint tensor shape mismatch: " + "; ".join(shape_errors))
+    model_keys = set(model_sd)
+    ckpt_keys = set(state_dict)
+    missing = sorted(model_keys - ckpt_keys)
+    unexpected = sorted(ckpt_keys - model_keys)
 
-    incompat = model.load_state_dict(state_dict, strict=False)
-    missing = list(incompat.missing_keys)
-    unexpected = list(incompat.unexpected_keys)
-
+    shape_errors = [
+        f"{k}: ckpt={tuple(state_dict[k].shape)} vs model={tuple(model_sd[k].shape)}"
+        for k in sorted(model_keys & ckpt_keys)
+        if tuple(model_sd[k].shape) != tuple(state_dict[k].shape)
+    ]
     bad_missing = [k for k in missing if not k.startswith(allow_missing_prefixes)]
     bad_unexpected = [k for k in unexpected if not k.startswith(allow_unexpected_prefixes)]
-    if bad_missing or bad_unexpected:
+    if shape_errors or bad_missing or bad_unexpected:
         parts: list[str] = []
+        if shape_errors:
+            parts.append("shape mismatch: " + "; ".join(shape_errors))
         if bad_missing:
             parts.append(f"disallowed missing keys: {bad_missing}")
         if bad_unexpected:
             parts.append(f"disallowed unexpected keys: {bad_unexpected}")
-        raise RuntimeError("Partial checkpoint load failed: " + "; ".join(parts))
+        raise RuntimeError("Partial checkpoint load failed (model left unmodified): " + "; ".join(parts))
 
+    # Validate before mutating so a rejected checkpoint never partially overwrites weights.
+    model.load_state_dict(state_dict, strict=False)
     return {
-        "loaded_keys": sorted(k for k in state_dict if k in model_sd),
+        "loaded_keys": sorted(model_keys & ckpt_keys),
         "missing_keys": missing,
         "unexpected_keys": unexpected,
     }

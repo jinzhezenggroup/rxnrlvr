@@ -46,6 +46,8 @@ from rxnrlvr.rlvr.trainer import (  # noqa: E402
     compute_grpo_group_advantages,
     compute_masked_group_advantages,
     evaluate_fixed_x0_direction_control,
+    evaluate_single_ended_oracle,
+    is_valid_event_result,
     load_checkpoint,
     make_arm_model_config,
     make_arm_train_config,
@@ -880,7 +882,7 @@ def test_arm_a_zero_calls_arm_c_raw_only_and_milestone_hard_budget(tmp_path: Pat
     cfg_c = make_arm_train_config(
         "C", rl_iterations=10, rxns_per_iter=1, group_size=2, sde_steps=3,
         max_oracle_calls=50, checkpoint_call_milestones=(20, 40, 50), strict_hard_budget=True,
-        anchor_loss_weight=0.0,
+        verify_call_reserve=10, anchor_loss_weight=0.0,
     )
     tr_c = SingleEndedRLVRTrainer(ConservedSaddleFlow(make_arm_model_config(base, "C")), cfg_c, device="cpu")
     out_c = tr_c.train_single_ended_rlvr(
@@ -1055,4 +1057,238 @@ def test_nan_padded_mode_safety_joint_pg_guard_and_d1_online_smoke() -> None:
     tr_f.train_single_ended_rlvr(recs, _ScriptedVerifier(gad_mode="all_fail"))  # type: ignore[arg-type]
     assert len(tr_f.elite_buffer) == 0
     assert torch.allclose(m_f.geom_head.proj.weight, geom_w0)
+
+
+# ---------------------------------------------------------------------------
+# 7. Adversarial regression tests for #47 review items 1–9
+# ---------------------------------------------------------------------------
+def test_review_item1_event_nll_exact_permutation_invariance_and_normalization() -> None:
+    torch.manual_seed(101)
+    cfg = ConservedSaddleConfig(
+        mode="single_ended", hidden_dim=16, vec_dim=6, edge_dim=12, n_layers=1,
+        n_rbf=8, n_rbf_endpoint=6, factorized_event=True, event_max_breaks=2, event_max_forms=1,
+        event_forbid_noop=True,
+    )
+    model = ConservedSaddleFlow(cfg).double().eval()
+    _activate_heads(model, seed=102)
+
+    # 4-atom molecule with two bonds: (0,1) and (2,3)
+    z = np.array([6, 6, 8, 8], dtype=np.int32)
+    r = np.array([[0.0, 0.0, 0.0], [1.4, 0.0, 0.0], [0.0, 2.5, 0.1], [1.3, 2.6, -0.1]], dtype=np.float64)
+    r -= r.mean(axis=0, keepdims=True)
+    b_r = np.array(
+        [[3, 1, 0, 0], [1, 3, 0, 0], [0, 0, 5, 1], [0, 0, 1, 5]], dtype=np.float32
+    )
+    db = np.array(
+        [[1, -1, 0, 0], [-1, 1, 0, 0], [0, 0, 1, -1], [0, 0, -1, 1]], dtype=np.float32
+    )
+    b_p = b_r + db
+    rec = ReactionRecord("p1", "syn", z, r, charge=0.0, uhf=0, b_r=b_r, b_p=b_p)
+    b = collate_records([rec], device="cpu", mode="single_ended", include_targets=True, dtype=torch.float64)
+    loss_1 = model.event_nll_loss(b, forbid_noop=False)
+
+    # Relabel atoms [2, 3, 0, 1] -> exact permutation invariance!
+    perm = np.array([2, 3, 0, 1], dtype=np.int64)
+    rec_p = ReactionRecord(
+        "p2", "syn", z[perm], r[perm], charge=0.0, uhf=0,
+        b_r=b_r[np.ix_(perm, perm)], b_p=b_p[np.ix_(perm, perm)],
+    )
+    bp_batch = collate_records([rec_p], device="cpu", mode="single_ended", include_targets=True, dtype=torch.float64)
+    loss_2 = model.event_nll_loss(bp_batch, forbid_noop=False)
+    assert abs(float(loss_1.item() - loss_2.item())) < 1.0e-11
+
+    # Compare exact marginal NLL against brute-force enumeration of both break orders: (0,1)->(2,3) and (2,3)->(0,1)
+    assert model.event_policy_head is not None
+    iu_i, iu_j = torch.triu_indices(4, 4, offset=1)
+    pairs = [(int(iu_i[k]), int(iu_j[k])) for k in range(len(iu_i))]
+    idx_01 = pairs.index((0, 1))
+    idx_23 = pairs.index((2, 3))
+    stop_idx = len(pairs)
+    b_clean = collate_records([rec], device="cpu", mode="single_ended", include_targets=False, dtype=torch.float64)
+    from rxnrlvr.models.flow import EventPolicyRollout
+
+    p_sum = 0.0
+    for a0, a1 in ((idx_01, idx_23), (idx_23, idx_01)):
+        acts = torch.tensor([[a0, a1, stop_idx]], dtype=torch.long)
+        ro = EventPolicyRollout(actions=acts, delta_b=torch.zeros_like(b_clean.b_r), log_prob=torch.zeros(1), entropy=torch.zeros(1), forbid_noop=False, max_atoms=4)
+        ev = model.evaluate_event_policy(ro, b_clean)
+        p_sum += math.exp(float(ev["log_prob"].item()))
+    assert abs(math.exp(-float(loss_1.item())) - p_sum) < 1.0e-12
+
+    # Zero-target ΔB with forbid_noop=True relaxes cleanly to finite NLL
+    loss_zero = model.event_nll_loss(b, target_delta_b=torch.zeros_like(b.b_r), forbid_noop=True)
+    assert math.isfinite(float(loss_zero.item()))
+
+    # Exceeding max_breaks=2 raises when skip_exceeding_max_edits=False and returns finite 0 when True
+    db_too_many = db.copy()
+    db_too_many[0, 1] -= 2
+    db_too_many[1, 0] -= 2
+    with pytest.raises(ValueError, match="exceeding max"):
+        model.event_nll_loss(b, target_delta_b=torch.as_tensor(db_too_many, dtype=torch.float64).unsqueeze(0), skip_exceeding_max_edits=False)
+    loss_skip = model.event_nll_loss(b, target_delta_b=torch.as_tensor(db_too_many, dtype=torch.float64).unsqueeze(0), skip_exceeding_max_edits=True)
+    assert float(loss_skip.item()) == 0.0
+
+    # EventPolicyRollout max_atoms mismatch fails loudly
+    bad_ro = EventPolicyRollout(actions=torch.zeros((1, 3), dtype=torch.long), delta_b=torch.zeros_like(b_clean.b_r), log_prob=torch.zeros(1), entropy=torch.zeros(1), forbid_noop=False, max_atoms=6)
+    with pytest.raises(ValueError, match="max_atoms mismatch"):
+        model.evaluate_event_policy(bad_ro, b_clean)
+
+
+def test_review_item2_strict_hard_budget_variable_cost_no_overshoot() -> None:
+    torch.manual_seed(111)
+    recs = make_synthetic_dataset(1, seed=2)
+    base = ConservedSaddleConfig(mode="single_ended", hidden_dim=16, vec_dim=6, edge_dim=12, n_layers=1, n_rbf=8, n_rbf_endpoint=6)
+
+    class _VariableCostVerifier(_ScriptedVerifier):
+        def __init__(self) -> None:
+            super().__init__(raw_mode="all_fail", verify_evals=1)
+            self.n_lanczos = 6
+            self.check_irc = True
+            self.irc_steps = 20
+            # Worst-case verify reserve = 1 (r_energy cached) + 12 + 40 = 53!
+
+        def verify_single_ended(self, mol_ts, mol_r, *, b_r=None, b_pred=None, e_r_eh=None, seed_mode_mw=None):
+            idx = self.verify_calls
+            self.verify_calls += 1
+            # First call is cheap scf_fail (1 call); second would be full 53-call verify!
+            cost = 1 if idx == 0 else 53
+            return self._build_res("all_fail", mol_ts, b_r, cost, idx)
+
+    # Budget = 60: 1 init E(R) + 1 cheap scf_fail = 2 -> remaining 58 >= 53 -> runs 2nd (55) -> remaining 5 < 53 -> stops!
+    ver = _VariableCostVerifier()
+    cfg = make_arm_train_config(
+        "C", rl_iterations=5, rxns_per_iter=1, group_size=4, sde_steps=3,
+        max_oracle_calls=60, checkpoint_call_milestones=(), strict_hard_budget=True, anchor_loss_weight=0.0,
+    )
+    out = SingleEndedRLVRTrainer(ConservedSaddleFlow(base), cfg, device="cpu").train_single_ended_rlvr(recs, ver)  # type: ignore[arg-type]
+    assert out["total_oracle_calls"] <= 60
+    assert out["stop_reason"] == "budget_exhausted_oracle_calls"
+    assert ver.verify_calls == 2
+    assert out["cumulative_status_counts"]["budget_exhausted"] == 2
+    # sum(iter_status.values()) == len(raw_results) strictly!
+    assert sum(out["history"][0]["status_counts"].values()) == 4
+
+    # Budget = 50 (< worst-case 53): even 1st call cannot overshoot; 1 init E(R), 0 verify calls!
+    ver2 = _VariableCostVerifier()
+    cfg2 = make_arm_train_config(
+        "C", rl_iterations=2, rxns_per_iter=1, group_size=2, sde_steps=3,
+        max_oracle_calls=50, checkpoint_call_milestones=(), strict_hard_budget=True, anchor_loss_weight=0.0,
+    )
+    out2 = SingleEndedRLVRTrainer(ConservedSaddleFlow(base), cfg2, device="cpu").train_single_ended_rlvr(recs, ver2)  # type: ignore[arg-type]
+    assert out2["total_oracle_calls"] == 1 and ver2.verify_calls == 0
+    assert out2["stop_reason"] == "budget_exhausted_oracle_calls"
+
+
+def test_review_item3_4_5_6_7_8_9_regressions(tmp_path: Path) -> None:
+    # Item 3: verified_one_R with NaN barrier or channel_key=None MUST NOT leak positive reward in event rewards
+    r_nan_bar = _mk_ver(status="verified_one_R", channel_key="c1", barrier_fwd=float("nan"), reward=1.5)
+    r_no_chan = _mk_ver(status="verified_one_R", channel_key=None, barrier_fwd=15.0, reward=1.5)
+    r_nan_rew = _mk_ver(status="verified_one_R", channel_key="c2", barrier_fwd=15.0, reward=float("nan"))
+    assert not is_valid_event_result(r_nan_bar)
+    assert not is_valid_event_result(r_no_chan)
+    assert not is_valid_event_result(r_nan_rew)
+    ev_r = compute_event_level_group_rewards([r_nan_bar, r_no_chan, r_nan_rew], [10, 10, 10])
+    assert np.all(ev_r <= 0.0)
+    adv, st = compute_masked_group_advantages(ev_r, [is_valid_event_result(x) for x in (r_nan_bar, r_no_chan, r_nan_rew)])
+    assert st["is_all_fail"] is True and np.all(adv == 0.0)
+
+    # Item 4: evaluate_single_ended_oracle uses sample_event_policy for factorized F/F0 (not frozen be_head)
+    torch.manual_seed(121)
+    recs = make_synthetic_dataset(1, seed=0)
+    base = ConservedSaddleConfig(mode="single_ended", hidden_dim=16, vec_dim=6, edge_dim=12, n_layers=1, n_rbf=8, n_rbf_endpoint=6)
+    m_f = ConservedSaddleFlow(make_arm_model_config(base, "F")).eval()
+    called = {"n": 0}
+    orig_sep = m_f.sample_event_policy
+
+    def _spy_sep(*args: Any, **kwargs: Any) -> Any:
+        called["n"] += 1
+        return orig_sep(*args, **kwargs)
+
+    m_f.sample_event_policy = _spy_sep  # type: ignore[method-assign]
+    ver_eval = _ScriptedVerifier(raw_mode="one_r", verify_evals=2)
+    evaluate_single_ended_oracle(m_f, recs, ver_eval, k_samples=2, n_ode_steps=2, device="cpu")  # type: ignore[arg-type]
+    assert called["n"] == 1
+
+    # Item 5: elite buffer rejects NaN reward (does not overwrite valid elite) & pure-TR zero-projected mode
+    rec0 = recs[0]
+    assert rec0.ts_coords_ang is not None and rec0.b_p is not None
+    v_valid = _canonical_mw_mode_for_rec(rec0, seed=5)
+    buf = PhysicsSearchEliteBuffer(EliteAdmissionConfig(require_mode_vec=True))
+    assert buf.admit(rec0, rec0.ts_coords_ang, _mk_ver(channel_key="c1", reward=1.5, v1_mw_unit=v_valid, b_p_irc=rec0.b_p))[0]
+    ok_nan, r_nan = buf.admit(rec0, rec0.ts_coords_ang, _mk_ver(channel_key="c1", reward=float("nan"), v1_mw_unit=v_valid, b_p_irc=rec0.b_p))
+    assert (ok_nan, r_nan) == (False, "non_finite_reward")
+    assert buf.store[(rec0.reaction_id, "c1")].reward == 1.5
+    # Pure MW translation vector -> projects to 0 -> rejected as degenerate_mode_vec!
+    masses = atomic_masses_au(rec0.atomic_numbers)
+    pure_tr = np.zeros((rec0.n_atoms, 3), dtype=np.float64)
+    pure_tr[:, 0] = np.sqrt(masses)
+    pure_tr /= np.linalg.norm(pure_tr)
+    ok_tr, r_tr = buf.admit(rec0, rec0.ts_coords_ang, _mk_ver(channel_key="c2", reward=1.5, v1_mw_unit=pure_tr, b_p_irc=rec0.b_p))
+    assert (ok_tr, r_tr) == (False, "degenerate_mode_vec")
+
+    # Item 6: _encode_backbone ignores padded columns (incl. NaN) of cond_delta_b
+    v_recs = _variable_radical_records()
+    vb = collate_records(v_recs, device="cpu", mode="single_ended", include_targets=False, dtype=torch.float64)
+    m_fd = ConservedSaddleFlow(make_arm_model_config(base, "F")).double().eval()
+    _activate_heads(m_fd, seed=131)
+    cdb_clean = torch.zeros_like(vb.b_r)
+    cdb_dirty = cdb_clean.clone()
+    cdb_dirty[0, 0, -1] = float("nan")
+    cdb_dirty[0, -1, 0] = 10.0
+    t = torch.tensor([0.5, 0.5], dtype=torch.float64)
+    with torch.no_grad():
+        x_c, _, _ = m_fd.forward_with_mode(vb.r_pos, vb.b_r, t, vb, cond_delta_b=cdb_clean)
+        x_d, _, _ = m_fd.forward_with_mode(vb.r_pos, vb.b_r, t, vb, cond_delta_b=cdb_dirty)
+    assert torch.all(torch.isfinite(x_d))
+    assert torch.allclose(x_c, x_d, atol=1.0e-12)
+
+    # Item 7: load_pretrained_partial is atomic on rejection (model weights stay untouched!)
+    m_tgt = ConservedSaddleFlow(base.with_overrides(predict_mode=True))
+    w_before = m_tgt.in_norm.weight.detach().clone()
+    bad_sd = {k: v.clone() + 99.0 for k, v in ConservedSaddleFlow(base).state_dict().items()}
+    bad_sd["unexpected.key"] = torch.zeros(1)
+    with pytest.raises(RuntimeError, match="unmodified"):
+        load_pretrained_partial(m_tgt, bad_sd)
+    assert torch.allclose(m_tgt.in_norm.weight, w_before, atol=0.0)
+
+    # Item 8: draw_prior matches isotropic BE covariance when sde_noise_scale_b > 0
+    m_iso = ConservedSaddleFlow(base.with_overrides(sde_noise_scale_b=0.25, sigma_b=1.0)).double()
+    b_iso = collate_records([rec0], device="cpu", mode="single_ended", include_targets=False, dtype=torch.float64).repeat_interleave(400)
+    _, b0_iso = m_iso.draw_prior(b_iso, generator=torch.Generator().manual_seed(3))
+    n_at = rec0.n_atoms
+    d_be = 0.5 * n_at * (n_at + 1) - 1.0
+    emp_var = float((b0_iso - b_iso.b_r).square().sum(dim=(1, 2)).mean().item())
+    assert abs(emp_var - d_be) < 1.2  # Exact d_be (vs ~1.58 * d_be for anisotropic sample_conserved_be_noise)
+
+    # Item 9: offline D0/D1 forbid GAD/admission/nonzero budget; Arm F requires event_policy_detach_backbone=True
+    with pytest.raises(ValueError, match="offline D0"):
+        make_arm_train_config("D0", offline=True, max_oracle_calls=1000)
+    with pytest.raises(ValueError, match="offline D0"):
+        make_arm_train_config("D0", offline=True, enable_gad_self_play=True)
+    with pytest.raises(ValueError, match="offline D1"):
+        make_arm_train_config("D1", offline=True, enable_elite_admission=True)
+    with pytest.raises(ValueError, match="event_policy_detach_backbone"):
+        validate_arm_invariants(
+            make_arm_train_config("F"),
+            make_arm_model_config(base, "F", event_policy_detach_backbone=False),
+        )
+
+    # Minor: F0 offline distillation with delta_b only (b_p=None) still trains event_nll_loss
+    buf_db = PhysicsSearchEliteBuffer()
+    assert buf_db.admit(rec0, rec0.ts_coords_ang, _mk_ver(channel_key="c_db", v1_mw_unit=v_valid, b_p_irc=rec0.b_p))[0]
+    buf_db.store[(rec0.reaction_id, "c_db")].b_p = None  # only delta_b remains
+    assert buf_db.store[(rec0.reaction_id, "c_db")].delta_b is not None
+    m_f0 = ConservedSaddleFlow(make_arm_model_config(base, "F0"))
+    tr_f0 = SingleEndedRLVRTrainer(m_f0, make_arm_train_config("F0", elite_batch_size=1, anchor_loss_weight=0.0))
+    out_f0 = tr_f0.train_offline_distill(buf_db, steps=2, eval_every=1)
+    assert all(h["event_nll"] > 0.0 for h in out_f0["history"])
+    _ = tmp_path
+
+    # Minor: evaluate_sde_policy shape matches sample_sde when noise_scale == noise_scale_b == 0
+    m_det = ConservedSaddleFlow(base).eval()
+    b_det = collate_records([rec0], device="cpu", mode="single_ended", include_targets=False)
+    tr_det = m_det.sample_sde(b_det, n_steps=4, noise_scale=0.0, noise_scale_b=0.0)
+    lp_det, _, _ = m_det.evaluate_sde_policy(tr_det, b_det, noise_scale=0.0, noise_scale_b=0.0)
+    assert lp_det.shape == tr_det.log_probs.shape == (0, 1)
+
 

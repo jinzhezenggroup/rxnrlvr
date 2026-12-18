@@ -176,8 +176,9 @@ def _project_mode_mw(
     proj = (q_int @ (q_int.T @ arr.ravel())).reshape(arr.shape)
     if normalize:
         nrm = float(np.linalg.norm(proj))
-        if nrm > eps:
-            proj = proj / nrm
+        if (not math.isfinite(nrm)) or nrm <= eps:
+            return np.zeros_like(arr)
+        proj = proj / nrm
     return proj
 
 
@@ -268,7 +269,13 @@ def _cap_terminal_reward(
         )
     if (not math.isfinite(float(reward))) or (not s2_valid):
         return -0.8
-    if status == "verified_one_R" and converged and is_index1_saddle and irc_label == "one_R":
+    if (
+        status == "verified_one_R"
+        and converged
+        and is_index1_saddle
+        and irc_label == "one_R"
+        and irc_connected
+    ):
         return float(reward)
     return float(min(float(reward), 0.0))
 
@@ -559,6 +566,9 @@ class TrainConfig:
     # Exact E/F budget checkpoint milestones (e.g. (15_000, 30_000, 45_000) for v3 arms)
     checkpoint_call_milestones: tuple[int, ...] = ()
     strict_hard_budget: bool = True
+    # Optional explicit per-candidate call reserve overrides (None -> conservative worst-case from verifier)
+    verify_call_reserve: int | None = None
+    gad_call_reserve: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -651,7 +661,11 @@ def validate_arm_invariants(
     elif arm == "D0":
         _req(not cfg.enable_policy_grad, "must disable policy gradient")
         _req(cfg.pg_space == "none", "pg_space must be 'none'")
-        if not is_offline:
+        if is_offline:
+            _req(not cfg.enable_gad_self_play, "offline D0 must disable GAD self-play")
+            _req(not cfg.enable_elite_admission, "offline D0 must disable elite admission")
+            _req(cfg.max_oracle_calls == 0, "offline D0 must have max_oracle_calls == 0")
+        else:
             _req(cfg.enable_gad_self_play, "online D0 must enable GAD self-play")
             _req(cfg.enable_elite_admission and cfg.elite_source == "search", "online D0 must admit search elites only")
         _req(cfg.enable_elite_distillation and cfg.elite_loss_weight > 0.0, "must enable elite distillation")
@@ -664,7 +678,11 @@ def validate_arm_invariants(
     elif arm == "D1":
         _req(not cfg.enable_policy_grad, "must disable policy gradient")
         _req(cfg.pg_space == "none", "pg_space must be 'none'")
-        if not is_offline:
+        if is_offline:
+            _req(not cfg.enable_gad_self_play, "offline D1 must disable GAD self-play")
+            _req(not cfg.enable_elite_admission, "offline D1 must disable elite admission")
+            _req(cfg.max_oracle_calls == 0, "offline D1 must have max_oracle_calls == 0")
+        else:
             _req(cfg.enable_gad_self_play, "online D1 must enable GAD self-play")
             _req(cfg.enable_elite_admission and cfg.elite_source == "search", "online D1 must admit search elites only")
         _req(cfg.enable_elite_distillation and cfg.elite_loss_weight > 0.0, "must enable elite distillation")
@@ -714,6 +732,10 @@ def validate_arm_invariants(
         if model_cfg is not None:
             _req(model_cfg.factorized_event, "F requires model_cfg.factorized_event=True")
             _req(model_cfg.predict_mode, "F requires model_cfg.predict_mode=True")
+            _req(
+                model_cfg.event_policy_detach_backbone,
+                "F requires model_cfg.event_policy_detach_backbone=True to prevent event PG / dual-AdamW leakage into p_theta",
+            )
 
 
 def make_arm_model_config(
@@ -1184,6 +1206,15 @@ def compute_grpo_group_advantages(
     return adv, sh, stats
 
 
+def is_valid_event_result(ver: VerificationResult) -> bool:
+    """Strict gate for an event-level ``verified_one_R`` discovery (requires channel key & finite E_a)."""
+    return bool(
+        is_verified_one_r_result(ver)
+        and ver.channel_key is not None
+        and math.isfinite(float(ver.barrier_fwd_kcal))
+    )
+
+
 def compute_event_level_group_rewards(
     results: list[VerificationResult],
     search_costs: list[int] | np.ndarray,
@@ -1210,22 +1241,17 @@ def compute_event_level_group_rewards(
         if r.status == "budget_exhausted":
             rewards[i] = 0.0
             continue
-        if is_verified_one_r_result(r) and r.channel_key is not None and math.isfinite(float(r.barrier_fwd_kcal)):
+        if is_valid_event_result(r):
+            assert r.channel_key is not None
             ea = max(float(r.barrier_fwd_kcal), 0.0)
             r_bar = float(w_barrier) * math.exp(-ea / max(float(barrier_temp_kcal), 1.0e-3))
             r_cost = float(w_cost) / (1.0 + max(float(cost), 0.0) / max(float(cost_scale_evals), 1.0))
             rewards[i] = 1.0 + r_bar + r_cost
             by_chan.setdefault(r.channel_key, []).append(i)
         else:
-            rewards[i] = _cap_terminal_reward(
-                float(r.reward),
-                status=r.status,
-                converged=r.converged,
-                is_index1_saddle=r.is_index1_saddle,
-                irc_label=r.irc_label,
-                irc_connected=r.irc_connected,
-                s2_valid=math.isfinite(float(r.spin_contamination)),
-            )
+            # Explicitly cap <= 0.0 (never positive even if status=='verified_one_R' with missing channel/NaN barrier).
+            r_val = float(r.reward)
+            rewards[i] = float(min(0.0, r_val)) if math.isfinite(r_val) else -0.8
 
     if enable_diversity:
         known = known_channel_keys or set()
@@ -1346,7 +1372,13 @@ def _json_float(val: float | None) -> float | None:
 
 
 class PhysicsSearchEliteBuffer:
-    """Persistent, strictly gated multi-channel elite buffer storing ``(x‡, [v-], ΔB, E_a, G_P, C_search)``."""
+    """Persistent, strictly gated multi-channel elite buffer storing ``(x‡, [v-], ΔB, E_a, G_P, C_search)``.
+
+    Note: replacing an existing ``(reactant_id, slot)`` entry with a higher-quality saddle updates
+    ``discovered_at_oracle_calls`` to the replacement call count. For exact point-in-time
+    ``15k/30k/45k`` buffer prefixes, use the milestone ``.npz`` snapshots written during training
+    rather than filtering a later 45k buffer via ``max_oracle_calls_cutoff``.
+    """
 
     def __init__(self, config: EliteAdmissionConfig | None = None) -> None:
         self.cfg = config or EliteAdmissionConfig()
@@ -1404,6 +1436,8 @@ class PhysicsSearchEliteBuffer:
             return self._reject("invalid_spin_state")
         if cfg.max_spin_contamination is not None and float(ver.spin_contamination) > float(cfg.max_spin_contamination):
             return self._reject("high_spin_contamination")
+        if not math.isfinite(float(ver.reward)):
+            return self._reject("non_finite_reward")
 
         raw_mode = (
             np.asarray(mode_vec_mw, dtype=np.float64).reshape(rec.n_atoms, 3)
@@ -1420,21 +1454,27 @@ class PhysicsSearchEliteBuffer:
         rec.ensure_reactant_metadata()
         assert rec.b_r is not None
 
-        slot = ver.channel_key if cfg.multi_channel else "__single__"
-        key = (rec.reaction_id, slot)
-        quality = -float(ver.grad_rms_eh_bohr) + 0.05 * float(ver.reward)
-        prev = self.store.get(key)
-        if prev is not None and prev.quality >= quality:
-            return self._reject("not_better_than_existing")
-
         # Kabsch-align x‡ onto r_coords_ang and rotate canonical [v-] by the exact same proper R (no translation).
         ts_aligned, rot = _kabsch_align_with_rotation(ts_arr, rec.r_coords_ang)
         mode_aligned: np.ndarray | None = None
         if raw_mode is not None:
             masses = atomic_masses_au(rec.atomic_numbers)
-            mode_aligned = _project_mode_mw(
+            proj_mode = _project_mode_mw(
                 raw_mode @ rot.T, ts_aligned, masses, normalize=True, canonicalize_sign=False
             )
+            if np.all(np.isfinite(proj_mode)) and float(np.linalg.norm(proj_mode)) > 1.0e-12:
+                mode_aligned = proj_mode
+        if cfg.require_mode_vec and mode_aligned is None:
+            return self._reject("degenerate_mode_vec")
+
+        slot = ver.channel_key if cfg.multi_channel else "__single__"
+        key = (rec.reaction_id, slot)
+        quality = -float(ver.grad_rms_eh_bohr) + 0.05 * float(ver.reward)
+        if not math.isfinite(quality):
+            return self._reject("non_finite_quality")
+        prev = self.store.get(key)
+        if prev is not None and prev.quality >= quality:
+            return self._reject("not_better_than_existing")
 
         b_r_arr = np.asarray(rec.b_r, dtype=np.float32).copy()
         b_p_arr = np.asarray(ver.b_p_irc, dtype=np.float32).copy() if ver.b_p_irc is not None else None
@@ -2167,6 +2207,7 @@ class SingleEndedRLVRTrainer:
                 "max_all_fail_non_one_r_pos_adv_frac": 0.0,
                 "n_all_fail_groups": 0,
                 "n_total_groups": 0,
+                "total_gad_budget_exhausted": 0,
                 "milestone_checkpoints": [],
                 "checkpoint_sha256": ckpt_sha,
                 "elite_buffer_sha256": None,
@@ -2193,6 +2234,7 @@ class SingleEndedRLVRTrainer:
         total_all_fail_pos_adv = 0
         total_all_fail_groups = 0
         total_groups = 0
+        total_gad_budget_exhausted = 0
         max_iter_af_pos_frac = 0.0
 
         # Always recompute reactant single-point energies with the active verifier.oracle
@@ -2265,6 +2307,27 @@ class SingleEndedRLVRTrainer:
         observed_max_gad = 0
         budget_hit = stop_reason == "budget_exhausted_oracle_calls"
 
+        def _verify_reserve_for(n_atoms: int, *, need_r_sp: bool = True) -> int:
+            if cfg.verify_call_reserve is not None:
+                base = max(1, int(cfg.verify_call_reserve))
+            else:
+                sp_calls = 2 if need_r_sp else 1
+                hess_calls = (6 * int(n_atoms)) if verifier.use_exact_hessian else (2 * max(int(verifier.n_lanczos), 0))
+                irc_calls = (2 * max(int(verifier.irc_steps), 0)) if verifier.check_irc else 0
+                base = max(1, sp_calls + hess_calls + irc_calls)
+            return max(base, observed_max_verify)
+
+        def _gad_reserve_for(n_atoms: int, gad_steps_item: int, *, need_r_sp: bool = True) -> int:
+            if cfg.gad_call_reserve is not None:
+                base = max(1, int(cfg.gad_call_reserve))
+            else:
+                sp_calls = 2 if need_r_sp else 1
+                hess_calls = (6 * int(n_atoms)) if verifier.use_exact_hessian else (2 * max(int(verifier.n_lanczos), 0))
+                irc_calls = (2 * max(int(verifier.irc_steps), 0)) if verifier.check_irc else 0
+                v_base = cfg.verify_call_reserve if cfg.verify_call_reserve is not None else (sp_calls + hess_calls + irc_calls)
+                base = max(1, 3 * max(int(gad_steps_item), 0) + int(v_base))
+            return max(base, observed_max_gad)
+
         def _dispatch_verify(payloads: list[tuple[Any, ...]]) -> list[VerificationResult]:
             nonlocal observed_max_verify, budget_hit
             if not payloads:
@@ -2272,8 +2335,14 @@ class SingleEndedRLVRTrainer:
             if executor is not None:
                 if cfg.strict_hard_budget:
                     rem = max(0, int(cfg.max_oracle_calls) - self.total_oracle_calls)
-                    reserve = max(1, observed_max_verify if observed_max_verify > 0 else (1 + 2 * verifier.n_lanczos))
-                    n_allow = max(0, rem // reserve)
+                    n_allow = 0
+                    reserved = 0
+                    for p in payloads:
+                        res_i = _verify_reserve_for(len(p[0]), need_r_sp=(p[7] is None))
+                        if reserved + res_i > rem:
+                            break
+                        reserved += res_i
+                        n_allow += 1
                     if n_allow == 0:
                         budget_hit = True
                         return [_make_budget_exhausted_result(n_oracle_evals=0) for _ in payloads]
@@ -2291,13 +2360,12 @@ class SingleEndedRLVRTrainer:
 
             outs_seq: list[VerificationResult] = []
             for p in payloads:
-                if cfg.strict_hard_budget and (
-                    self.total_oracle_calls >= int(cfg.max_oracle_calls)
-                    or (observed_max_verify > 0 and self.total_oracle_calls + observed_max_verify > int(cfg.max_oracle_calls))
-                ):
-                    budget_hit = True
-                    outs_seq.append(_make_budget_exhausted_result(n_oracle_evals=0))
-                    continue
+                if cfg.strict_hard_budget:
+                    res_i = _verify_reserve_for(len(p[0]), need_r_sp=(p[7] is None))
+                    if self.total_oracle_calls + res_i > int(cfg.max_oracle_calls):
+                        budget_hit = True
+                        outs_seq.append(_make_budget_exhausted_result(n_oracle_evals=0))
+                        continue
                 seed_mw = p[8] if len(p) > 8 else None
                 vr = _run_verify_single_with_seed(
                     verifier,
@@ -2321,9 +2389,14 @@ class SingleEndedRLVRTrainer:
             if executor is not None:
                 if cfg.strict_hard_budget:
                     rem = max(0, int(cfg.max_oracle_calls) - self.total_oracle_calls)
-                    default_res = 1 + 2 * verifier.n_lanczos + 3 * max(1, min(cfg.gad_steps, 8))
-                    reserve = max(1, observed_max_gad if observed_max_gad > 0 else default_res)
-                    n_allow = max(0, rem // reserve)
+                    n_allow = 0
+                    reserved = 0
+                    for p in payloads:
+                        res_i = _gad_reserve_for(len(p[0]), int(p[8]), need_r_sp=(p[7] is None))
+                        if reserved + res_i > rem:
+                            break
+                        reserved += res_i
+                        n_allow += 1
                     if n_allow == 0:
                         budget_hit = True
                         return [(p[1], _make_budget_exhausted_result(n_oracle_evals=0)) for p in payloads]
@@ -2343,13 +2416,12 @@ class SingleEndedRLVRTrainer:
 
             outs_seq: list[tuple[np.ndarray, VerificationResult]] = []
             for p in payloads:
-                if cfg.strict_hard_budget and (
-                    self.total_oracle_calls >= int(cfg.max_oracle_calls)
-                    or (observed_max_gad > 0 and self.total_oracle_calls + observed_max_gad > int(cfg.max_oracle_calls))
-                ):
-                    budget_hit = True
-                    outs_seq.append((p[1], _make_budget_exhausted_result(n_oracle_evals=0)))
-                    continue
+                if cfg.strict_hard_budget:
+                    res_i = _gad_reserve_for(len(p[0]), int(p[8]), need_r_sp=(p[7] is None))
+                    if self.total_oracle_calls + res_i > int(cfg.max_oracle_calls):
+                        budget_hit = True
+                        outs_seq.append((p[1], _make_budget_exhausted_result(n_oracle_evals=0)))
+                        continue
                 seed_mw = p[9] if len(p) > 9 else None
                 r_mol, vr = _run_gad_single_with_seed(
                     verifier,
@@ -2444,6 +2516,7 @@ class SingleEndedRLVRTrainer:
                 iter_af_pos_adv = 0
                 iter_af_groups = 0
                 gad_hits = 0
+                gad_budget_exhausted_count = 0
                 ppo_loss_val = 0.0
                 kl_val = 0.0
                 elite_loss_val = 0.0
@@ -2510,7 +2583,7 @@ class SingleEndedRLVRTrainer:
                             w_novelty=cfg.event_reward_w_novelty,
                             duplicate_decay_base=cfg.event_reward_duplicate_decay_base,
                         )
-                        is_val = [is_verified_one_r_result(v) and v.channel_key is not None for v in grp_vr]
+                        is_val = [is_valid_event_result(v) for v in grp_vr]
                         active_g = [v.status != "budget_exhausted" for v in grp_vr]
                         adv_g, st_g = compute_masked_group_advantages(sh, is_val, active_mask=active_g)
                         shaped_rewards[s0:s1] = sh
@@ -2524,7 +2597,8 @@ class SingleEndedRLVRTrainer:
                         for g_j, vr in enumerate(grp_vr):
                             iter_status[vr.status] = iter_status.get(vr.status, 0) + 1
                             cumulative_status_counts[vr.status] = cumulative_status_counts.get(vr.status, 0) + 1
-                            if is_verified_one_r_result(vr) and vr.channel_key is not None:
+                            if is_valid_event_result(vr):
+                                assert vr.channel_key is not None
                                 chans_this.add(vr.channel_key)
                                 self.known_channels_by_rxn.setdefault(rec.reaction_id, set()).add(vr.channel_key)
                                 gad_hits += 1
@@ -2653,7 +2727,14 @@ class SingleEndedRLVRTrainer:
                         for r_i, rec in enumerate(rxn_batch):
                             s0 = r_i * cfg.group_size
                             s1 = s0 + cfg.group_size
-                            order = sorted(range(s0, s1), key=lambda idx_c: -raw_results[idx_c].reward)
+                            order = sorted(
+                                range(s0, s1),
+                                key=lambda idx_c: -(
+                                    float(raw_results[idx_c].reward)
+                                    if math.isfinite(float(raw_results[idx_c].reward))
+                                    else float("-inf")
+                                ),
+                            )
                             picked = 0
                             for idx_c in order:
                                 if picked >= cfg.gad_top_k_per_rxn:
@@ -2673,6 +2754,7 @@ class SingleEndedRLVRTrainer:
                                     )
                                     if seed_dir is not None:
                                         x_seed = rec.r_coords_ang + cfg.cold_start_be_kick_ang * seed_dir
+                                        seed_mw = None
                                 gad_payloads.append(
                                     (
                                         rec.atomic_numbers,
@@ -2696,10 +2778,8 @@ class SingleEndedRLVRTrainer:
                             gad_costs: list[int] = []
                             for rec_g, raw_ev, (x_ref, vr_g) in zip(gad_recs, gad_raw_evals, gad_outs, strict=True):
                                 if vr_g.status == "budget_exhausted":
-                                    iter_status["budget_exhausted"] = iter_status.get("budget_exhausted", 0) + 1
-                                    cumulative_status_counts["budget_exhausted"] = (
-                                        cumulative_status_counts.get("budget_exhausted", 0) + 1
-                                    )
+                                    gad_budget_exhausted_count += 1
+                                    total_gad_budget_exhausted += 1
                                     continue
                                 tot_cost = raw_ev + int(vr_g.n_oracle_evals)
                                 gad_costs.append(tot_cost)
@@ -2809,7 +2889,7 @@ class SingleEndedRLVRTrainer:
                             optimizer.step()
                             ppo_loss_val = ep_ppo
                             kl_val = ep_kl
-                    else:
+                    elif not cfg.enable_policy_grad:
                         # Pure distillation arms (C, D0, D1): zero policy gradient!
                         for _ds in range(max(1, int(cfg.distill_steps_per_iter))):
                             elite_loss_val, mode_loss_val, anchor_loss_val = _run_distill_and_anchor_step(
@@ -2842,6 +2922,7 @@ class SingleEndedRLVRTrainer:
                     "raw_clash_rate": float(iter_status["clash"] / n_cand),
                     "raw_scf_fail_rate": float(iter_status["scf_fail"] / n_cand),
                     "raw_budget_exhausted_count": int(iter_status["budget_exhausted"]),
+                    "gad_budget_exhausted_count": int(gad_budget_exhausted_count),
                     "status_counts": dict(iter_status),
                     "mean_unique_channels_per_rxn": float(np.mean(raw_unique_chans)) if raw_unique_chans else 0.0,
                     "all_fail_groups": iter_af_groups,
@@ -2963,6 +3044,7 @@ class SingleEndedRLVRTrainer:
             "max_all_fail_non_one_r_pos_adv_frac": max_iter_af_pos_frac,
             "n_all_fail_groups": total_all_fail_groups,
             "n_total_groups": total_groups,
+            "total_gad_budget_exhausted": total_gad_budget_exhausted,
             "milestone_checkpoints": milestone_records,
             "checkpoint_sha256": ckpt_sha_out,
             "elite_buffer_sha256": buf_sha,
@@ -3033,10 +3115,12 @@ class SingleEndedRLVRTrainer:
             total = cfg.elite_loss_weight * cfm_out["total"]
 
             ev_nll_val = 0.0
-            if self.model.config.factorized_event and cfg.event_distill_weight > 0.0 and e_batch.b_p is not None:
-                ev_nll = self.model.event_nll_loss(e_batch)
-                total = total + cfg.event_distill_weight * ev_nll
-                ev_nll_val = float(ev_nll.item())
+            if self.model.config.factorized_event and cfg.event_distill_weight > 0.0:
+                tgt_db = (e_batch.b_p - e_batch.b_r) if e_batch.b_p is not None else e_batch.cond_delta_b
+                if tgt_db is not None:
+                    ev_nll = self.model.event_nll_loss(e_batch, target_delta_b=tgt_db, generator=gen)
+                    total = total + cfg.event_distill_weight * ev_nll
+                    ev_nll_val = float(ev_nll.item())
 
             anchor_val = 0.0
             if cfg.anchor_loss_weight > 0.0 and anchor_records:
@@ -3146,7 +3230,17 @@ def evaluate_single_ended_oracle(
     for r_idx, rec in enumerate(stripped):
         b1 = collate_records([rec], device=dev, mode="single_ended", include_targets=False)
         bk = b1.repeat_interleave(k_samples)
-        x_gen, b_gen = model.sample_ode(bk, n_steps=n_ode_steps, deterministic_prior=False, generator=gen)
+        if model.config.factorized_event:
+            ev_roll = model.sample_event_policy(bk, generator=gen)
+            x_gen, b_gen, _u_gen = model.sample_ode_with_mode(
+                bk,
+                n_steps=n_ode_steps,
+                deterministic_prior=False,
+                cond_delta_b=ev_roll.delta_b,
+                generator=gen,
+            )
+        else:
+            x_gen, b_gen = model.sample_ode(bk, n_steps=n_ode_steps, deterministic_prior=False, generator=gen)
         xs, bs = extract_coords_and_be(x_gen, b_gen, bk.mask)
         for x_c, b_c in zip(xs, bs, strict=True):
             payloads.append(
@@ -3195,7 +3289,10 @@ def evaluate_single_ended_oracle(
         }
         for vr in grp:
             status_counts[vr.status] = status_counts.get(vr.status, 0) + 1
-        best = max(grp, key=lambda v: v.reward)
+        best = max(
+            grp,
+            key=lambda v: float(v.reward) if math.isfinite(float(v.reward)) else float("-inf"),
+        )
         per_rxn.append(
             {
                 "reaction_id": rec.reaction_id,
@@ -3205,7 +3302,7 @@ def evaluate_single_ended_oracle(
                 "any_index1": any(v.converged and v.is_index1_saddle for v in grp),
                 "any_verified_one_R": len(chans) > 0,
                 "n_unique_one_R_channels": len(chans),
-                "n_verified_one_R_samples": sum(1 for v in grp if v.status == "verified_one_R"),
+                "n_verified_one_R_samples": sum(1 for v in grp if is_verified_one_r_result(v)),
                 "n_both_R_samples": sum(1 for v in grp if v.status == "index1_both_R"),
                 "best_reward": best.reward,
                 "best_grad_rms": best.grad_rms_eh_bohr if math.isfinite(best.grad_rms_eh_bohr) else None,
