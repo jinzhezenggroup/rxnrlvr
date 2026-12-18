@@ -387,32 +387,32 @@ def verify_gate_v3_g0_passed(
         if label == "manifest":
             if data.get("gate_v3_g0_data_pass") is not True:
                 failures.append(f"manifest gate_v3_g0_data_pass is not True ({data.get('gate_v3_g0_data_pass')!r})")
-            if data.get("dry_run") is True:
-                failures.append(f"manifest ({p}) has dry_run=True (must be a formal frozen split)")
+            if bool(data.get("dry_run")):
+                failures.append(f"manifest ({p}) has dry_run={data.get('dry_run')!r} (must be a formal frozen split)")
             for audit_key in ("four_way_zero_overlap_audit", "reloaded_four_way_audit"):
                 audit = data.get(audit_key)
                 if audit is not None:
                     if not isinstance(audit, dict) or audit.get("zero_leakage_pass") is not True:
                         failures.append(f"manifest {audit_key}.zero_leakage_pass is not True")
         else:
-            if data.get("capability_aborted") is True:
-                failures.append(f"{label} ({p}) has top-level capability_aborted=True")
+            if bool(data.get("capability_aborted")):
+                failures.append(f"{label} ({p}) has top-level capability_aborted={data.get('capability_aborted')!r}")
             stages = data.get("stages")
             if not isinstance(stages, dict) or not stages:
                 failures.append(f"{label} ({p}) has empty/missing 'stages' section")
             else:
                 for extra_name, extra_val in stages.items():
-                    if isinstance(extra_val, dict) and extra_val.get("capability_aborted") is True and extra_name not in ("fd", "hessian", "cost_pilot"):
-                        failures.append(f"{label} stage '{extra_name}' has capability_aborted=True")
+                    if isinstance(extra_val, dict) and bool(extra_val.get("capability_aborted")) and extra_name not in ("fd", "hessian", "cost_pilot"):
+                        failures.append(f"{label} stage '{extra_name}' has capability_aborted={extra_val.get('capability_aborted')!r}")
                 for st_name in ("fd", "hessian", "cost_pilot"):
                     st_val = stages.get(st_name)
                     if not isinstance(st_val, dict):
                         failures.append(f"{label} ({p}) missing required stage '{st_name}'")
                         continue
-                    if st_val.get("capability_aborted") is True:
-                        failures.append(f"{label} stage '{st_name}' has capability_aborted=True")
-                    if st_val.get("budget_exhausted") is True:
-                        failures.append(f"{label} stage '{st_name}' has budget_exhausted=True")
+                    if bool(st_val.get("capability_aborted")):
+                        failures.append(f"{label} stage '{st_name}' has capability_aborted={st_val.get('capability_aborted')!r}")
+                    if bool(st_val.get("budget_exhausted")):
+                        failures.append(f"{label} stage '{st_name}' has budget_exhausted={st_val.get('budget_exhausted')!r}")
                 fd = stages.get("fd")
                 if isinstance(fd, dict) and fd.get("pass") is not True:
                     failures.append(f"{label} stage 'fd' did not pass (pass={fd.get('pass')!r})")

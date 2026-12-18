@@ -366,6 +366,22 @@ def test_g0_guard_enforced_when_not_skipped(train_mod: ModuleType, eval_mod: Mod
     with pytest.raises(RuntimeError, match="dry_run"):
         train_mod.verify_gate_v3_g0_passed(manifest_path=m_dry, pilot_gpu4pyscf_path=p1_d, pilot_generativeqc_path=p2_d)
 
+    # Legacy integer 1 flags must fail closed on dry_run, budget_exhausted, and capability_aborted (#93/#95).
+    m_i1, p1_i1, p2_i1 = _write_g0_files(tmp / "g0_int1")
+    for flag_key in ("budget_exhausted", "capability_aborted"):
+        pd = _valid_pilot()
+        pd["stages"]["cost_pilot"][flag_key] = 1
+        p1_i1.write_text(json.dumps(pd), encoding="utf-8")
+        for mod in (train_mod, eval_mod):
+            with pytest.raises(RuntimeError, match=flag_key):
+                mod.verify_gate_v3_g0_passed(manifest_path=m_i1, pilot_gpu4pyscf_path=p1_i1, pilot_generativeqc_path=p2_i1)
+    p1_i1.write_text(json.dumps(_valid_pilot()), encoding="utf-8")
+    md_i1 = json.loads(m_i1.read_text(encoding="utf-8"))
+    md_i1["dry_run"] = 1
+    m_i1.write_text(json.dumps(md_i1), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="dry_run"):
+        train_mod.verify_gate_v3_g0_passed(manifest_path=m_i1, pilot_gpu4pyscf_path=p1_i1, pilot_generativeqc_path=p2_i1)
+
     m_ok, p1_ok, p2_ab = _write_g0_files(tmp / "g0_bad_abort", data_pass=True, abort_stage=True)
     with pytest.raises(RuntimeError, match="capability_aborted"):
         eval_mod.verify_gate_v3_g0_passed(
