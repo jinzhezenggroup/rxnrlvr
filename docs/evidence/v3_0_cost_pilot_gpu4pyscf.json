@@ -1,0 +1,1299 @@
+{
+  "schema": "rxnrlvr-evidence/v3",
+  "issue": "#10 (Gate V3-G0 dual-engine DFT qualification & cost pilot \u2014 Track A canonical)",
+  "track": "gpu4pyscf",
+  "engine_track": "gpu4pyscf",
+  "fixed_v3_method": "wb97x/def2-svp",
+  "assembled_utc": "2026-12-18T09:05:00Z",
+  "host": "node2",
+  "python": "3.11.17",
+  "repo_commit": "61a2609",
+  "dispatched_commits": {
+    "7002": "04fb1b4",
+    "7005": "1fec580",
+    "7012": "f771285"
+  },
+  "stage_requested": "all (assembled from 7002 fd+hessian and 7012 cost_pilot)",
+  "cross_fallback_allowed": false,
+  "capability_aborted": false,
+  "budget_exhausted": false,
+  "boolean_normalization_note": "Legacy 0/1 integer booleans emitted by v3_0_dft_pilot.py:_json_sanitize prior to commit 362f706 (where isinstance(bool, int) shadowed bool) were restored to strict JSON booleans on verified boolean keys.",
+  "provenance": {
+    "engine_track": "gpu4pyscf",
+    "engine_name": "pyscf_gpu_wb97x_def2-svp",
+    "method": "wb97x/def2-svp",
+    "xc": "wb97x",
+    "basis": "def2-svp",
+    "grid_level": 2,
+    "use_gpu": true,
+    "conv_tol": 1e-08,
+    "max_cycle": 120,
+    "density_fit": false,
+    "hessian_grid_response": true,
+    "cache_dir": "/data/lhshen/rxnrlvr/runs/v3_0_pilot/cache_gpu4pyscf",
+    "versions": {
+      "pyscf": "2.14.0",
+      "gpu4pyscf": "1.8.1",
+      "cupy": "14.2.0"
+    },
+    "cross_fallback_allowed": false
+  },
+  "capability_probe": null,
+  "accounting": {
+    "engine_track": "gpu4pyscf",
+    "engine_name": "pyscf_gpu_wb97x_def2-svp",
+    "total_calls": 44,
+    "n_energy_calls": 0,
+    "n_force_calls": 40,
+    "n_hessian_calls": 4,
+    "n_hvp_calls": 0,
+    "hessian_call_weight": 1,
+    "n_cache_hits": 107,
+    "n_failures": 0,
+    "sp_gpu_sec": 311.083599,
+    "hessian_gpu_sec": 145.644594,
+    "hvp_gpu_sec": 0.0,
+    "total_gpu_sec": 456.728194,
+    "cold_call_sec": 9.719454,
+    "warm_call_sec_mean": 7.727286,
+    "max_calls": 218,
+    "max_hessian_calls": null,
+    "remaining_calls": 174,
+    "prior_track_calls_spent": 212,
+    "cumulative_track_calls": 256
+  },
+  "accounting_cumulative": {
+    "total_dft_calls": 256,
+    "issue_10_call_cap": 430,
+    "remaining_calls": 174,
+    "total_gpu_sec_slurm": 2085.9,
+    "total_gpu_hours": 0.579,
+    "issue_10_gpu_hour_cap": 4.0,
+    "per_job": [
+      {
+        "job_id": 7002,
+        "run_id": "rxnrlvr-v30-pilot-g4p-01",
+        "commit": "04fb1b4",
+        "stages": [
+          "fd",
+          "hessian",
+          "cost_pilot_gr_false_discarded"
+        ],
+        "total_calls": 110,
+        "n_energy_calls": 66,
+        "n_force_calls": 37,
+        "n_hessian_calls": 7,
+        "n_cache_hits": 0,
+        "n_failures": 4,
+        "gpu_sec": 546.7,
+        "note": "fd 4/4 PASS; hessian gr=True 2/2 PASS; cost_pilot ran with default gr=False (3/3 failed optts_non_converged, not used as canonical cost_pilot)."
+      },
+      {
+        "job_id": 7005,
+        "run_id": "rxnrlvr-v30-pilot-g4p-02",
+        "commit": "1fec580",
+        "stages": [
+          "cost_pilot"
+        ],
+        "connectivity_steps": 16,
+        "total_calls": 102,
+        "n_energy_calls": 0,
+        "n_force_calls": 96,
+        "n_hessian_calls": 6,
+        "n_cache_hits": 5,
+        "n_failures": 0,
+        "gpu_sec": 1080.2,
+        "note": "3/3 converged to index-1 TS + one_R + P grad <= 1.29 mEh; all 3 stopped at endpoint_r_grad_unconverged (4.17-4.34 mEh) at conn=16."
+      },
+      {
+        "job_id": 7012,
+        "run_id": "rxnrlvr-v30-pilot-g4p-03",
+        "commit": "f771285",
+        "stages": [
+          "cost_pilot"
+        ],
+        "connectivity_steps": 36,
+        "total_calls": 44,
+        "n_energy_calls": 0,
+        "n_force_calls": 40,
+        "n_hessian_calls": 4,
+        "n_cache_hits": 107,
+        "n_failures": 0,
+        "gpu_sec": 459.0,
+        "note": "2/3 full 3-stationary-point certifications PASSED (BH9_01_1TS, BH9_01_4TS); BH9_01_2TS actively descending (r_grms 4.17->3.58 mEh, dE=-10.34 kcal/mol)."
+      }
+    ]
+  },
+  "capacity_projection_true_cold_cache": {
+    "issue_12_call_cap_per_track": 3200,
+    "issue_12_gpu_hour_cap_track_a": 18.0,
+    "grid_response_mandatory": true,
+    "feasible_for_v3_2_cap_3200": true,
+    "pooled_11_14at_uks_sec_per_force": 8.6,
+    "pooled_11_14at_uks_sec_per_hessian": 36.63,
+    "per_radical": [
+      {
+        "reaction_id": "BH9_01_1TS",
+        "formula": "C4H7",
+        "n_atoms": 11,
+        "passed": true,
+        "cold_cache_calls": 48,
+        "force_calls": 44,
+        "analytic_hessian_calls": 4,
+        "wall_7005_plus_7012_sec": 476.12,
+        "est_cold_cache_wall_sec": 485.0
+      },
+      {
+        "reaction_id": "BH9_01_4TS",
+        "formula": "C5H8N",
+        "n_atoms": 14,
+        "passed": true,
+        "cold_cache_calls": 43,
+        "force_calls": 39,
+        "analytic_hessian_calls": 4,
+        "wall_7005_plus_7012_sec": 511.7,
+        "est_cold_cache_wall_sec": 520.0
+      },
+      {
+        "reaction_id": "BH9_01_2TS",
+        "formula": "C5H7",
+        "n_atoms": 12,
+        "passed": false,
+        "failure_reason": "endpoint_r_grad_unconverged",
+        "note": "Actively descending along shallow valley: r_grad_rms_meh 4.171 -> 3.579 mEh while barrier_fwd rose 27.455 -> 37.794 kcal/mol (r energy dropped -10.34 kcal/mol = -16.5 mEh over 20 steps).",
+        "cold_cache_calls": 60,
+        "force_calls": 58,
+        "analytic_hessian_calls": 2,
+        "wall_7005_plus_7012_sec": 548.28,
+        "est_cold_cache_wall_sec": 557.0
+      }
+    ],
+    "passed_only_n2": {
+      "mean_calls_per_candidate": 45.5,
+      "projected_unique_candidates_3200": 70,
+      "conservative_max_48_candidates_3200": 66,
+      "est_cold_wall_sec_per_candidate": 503.0,
+      "est_gpu_hours_for_3200_calls_11_14at": 9.8
+    },
+    "all_3_incl_2ts": {
+      "mean_calls_per_candidate": 50.33,
+      "projected_unique_candidates_3200": 63,
+      "conservative_max_60_candidates_3200": 53,
+      "est_cold_wall_sec_per_candidate": 521.0,
+      "est_gpu_hours_for_3200_calls_11_14at": 9.2
+    },
+    "rdb7_rad_scaled_gpu_hours_range_n9_20": [
+      10.5,
+      15.0
+    ],
+    "rdb7_rad_scaled_note": "RDB7-Rad median N=15 (range 9-20) vs pilot mean N=12.3; 14at Hessian took 41.6s vs 31.2s at 11at. Projected 10.5-15.0 GPU-h stays inside the 18.0 GPU-h Track A cap."
+  },
+  "prior_runs": {
+    "7005_conn16_cost_pilot_summary": {
+      "n_attempted": 3,
+      "n_passed": 0,
+      "failure_reasons": {
+        "BH9_01_1TS": "endpoint_r_grad_unconverged",
+        "BH9_01_2TS": "endpoint_r_grad_unconverged",
+        "BH9_01_4TS": "endpoint_r_grad_unconverged"
+      },
+      "r_grad_rms_meh": {
+        "BH9_01_1TS": 4.2105,
+        "BH9_01_2TS": 4.1711,
+        "BH9_01_4TS": 4.3439
+      },
+      "p_grad_rms_meh": {
+        "BH9_01_1TS": 1.0571,
+        "BH9_01_2TS": 1.2947,
+        "BH9_01_4TS": 1.173
+      }
+    },
+    "7002_gr_false_cost_pilot_summary": {
+      "n_attempted": 3,
+      "n_passed": 0,
+      "note": "Discarded artifact from running with legacy default grid_response=False (all 3 failed optts_non_converged with AssertionError on UKS Hessian)."
+    }
+  },
+  "stages": {
+    "fd": {
+      "stage": "fd",
+      "delta_bohr": 0.001,
+      "tol_eh_bohr": 0.0005,
+      "probes": [
+        {
+          "label": "H2O_singlet",
+          "charge": 0.0,
+          "uhf": 0,
+          "multiplicity": 1,
+          "n_atoms": 3,
+          "converged": true,
+          "energy_eh": -76.33622510714319,
+          "s2_expectation": 0.0,
+          "exact_s2": 0.0,
+          "delta_bohr": 0.001,
+          "n_components": 9,
+          "n_calls": 19,
+          "max_abs_err_eh_bohr": 2.7584620680976002e-05,
+          "rms_err_eh_bohr": 1.3009111251980685e-05,
+          "wrong_sign_max_err_eh_bohr": 0.07548170272621707,
+          "sign_cosine": 0.9999997578294456,
+          "sign_matches_neg_grad": true,
+          "tol_eh_bohr": 0.0005,
+          "pass": true,
+          "wall_sec": 71.1947
+        },
+        {
+          "label": "OH_doublet",
+          "charge": 0.0,
+          "uhf": 1,
+          "multiplicity": 2,
+          "n_atoms": 2,
+          "converged": true,
+          "energy_eh": -75.64534572062146,
+          "s2_expectation": 0.7523898891958476,
+          "exact_s2": 0.75,
+          "delta_bohr": 0.001,
+          "n_components": 6,
+          "n_calls": 13,
+          "max_abs_err_eh_bohr": 0.0002437781147070356,
+          "rms_err_eh_bohr": 0.00017984254835175874,
+          "wrong_sign_max_err_eh_bohr": 0.059298352154012246,
+          "sign_cosine": 0.9999509366967885,
+          "sign_matches_neg_grad": true,
+          "tol_eh_bohr": 0.0005,
+          "pass": true,
+          "wall_sec": 53.5266
+        },
+        {
+          "label": "CH3_doublet",
+          "charge": 0.0,
+          "uhf": 1,
+          "multiplicity": 2,
+          "n_atoms": 4,
+          "converged": true,
+          "energy_eh": -39.790905351792375,
+          "s2_expectation": 0.7541296960807644,
+          "exact_s2": 0.75,
+          "delta_bohr": 0.001,
+          "n_components": 12,
+          "n_calls": 25,
+          "max_abs_err_eh_bohr": 5.9612701778340854e-05,
+          "rms_err_eh_bohr": 2.6128384663908447e-05,
+          "wrong_sign_max_err_eh_bohr": 0.019171245114332477,
+          "sign_cosine": 0.9999865619486669,
+          "sign_matches_neg_grad": true,
+          "tol_eh_bohr": 0.0005,
+          "pass": true,
+          "wall_sec": 92.0711
+        },
+        {
+          "label": "OH_anion",
+          "charge": -1.0,
+          "uhf": 0,
+          "multiplicity": 1,
+          "n_atoms": 2,
+          "converged": true,
+          "energy_eh": -75.64082387773405,
+          "s2_expectation": 0.0,
+          "exact_s2": 0.0,
+          "delta_bohr": 0.001,
+          "n_components": 6,
+          "n_calls": 13,
+          "max_abs_err_eh_bohr": 4.142060809808612e-05,
+          "rms_err_eh_bohr": 1.6985740559188914e-05,
+          "wrong_sign_max_err_eh_bohr": 0.0345136339515042,
+          "sign_cosine": 0.9999991460553611,
+          "sign_matches_neg_grad": true,
+          "tol_eh_bohr": 0.0005,
+          "pass": true,
+          "wall_sec": 52.9041
+        }
+      ],
+      "hvp_probes": [],
+      "max_abs_err_eh_bohr": 0.0002437781147070356,
+      "budget_exhausted": false,
+      "pass": true,
+      "capability_aborted": false,
+      "source_job_id": 7002
+    },
+    "hessian": {
+      "stage": "hessian",
+      "delta_bohr": 0.002,
+      "freq_tol_cm1": 2.0,
+      "comparisons": [
+        {
+          "label": "OH_doublet_eq",
+          "grid_response": false,
+          "analytic_supported": true,
+          "analytic_converged": false,
+          "fd_converged": true,
+          "fd_freqs_cm1": [
+            3852.515910661953
+          ],
+          "analytic_gpu_sec": 8.2801,
+          "error": "AssertionError: "
+        },
+        {
+          "label": "OH_doublet_eq",
+          "charge": 0.0,
+          "uhf": 1,
+          "grid_response": true,
+          "analytic_method": "analytic_gpu4pyscf_uks",
+          "analytic_converged": true,
+          "fd_converged": true,
+          "analytic_freqs_cm1": [
+            3853.3254868391664
+          ],
+          "fd_freqs_cm1": [
+            3852.515910661953
+          ],
+          "max_abs_freq_diff_cm1": 0.8095761772133301,
+          "raw_asymmetry_max": 0.0,
+          "analytic_gpu_sec": 21.7653,
+          "fd_hessian_sec": 59.8007,
+          "fd_calls": 12,
+          "passes_2cm1_gate": true
+        },
+        {
+          "label": "H2O_singlet_eq",
+          "charge": 0.0,
+          "uhf": 0,
+          "grid_response": false,
+          "analytic_method": "analytic_gpu4pyscf_rks",
+          "analytic_converged": true,
+          "fd_converged": true,
+          "analytic_freqs_cm1": [
+            1610.86559834326,
+            3953.051012116434,
+            4060.3880969298293
+          ],
+          "fd_freqs_cm1": [
+            1618.2247550019465,
+            3952.747779052927,
+            4060.42164867067
+          ],
+          "max_abs_freq_diff_cm1": 7.359156658686516,
+          "raw_asymmetry_max": 0.0,
+          "analytic_gpu_sec": 15.9187,
+          "fd_hessian_sec": 81.8232,
+          "fd_calls": 18,
+          "passes_2cm1_gate": false
+        },
+        {
+          "label": "H2O_singlet_eq",
+          "charge": 0.0,
+          "uhf": 0,
+          "grid_response": true,
+          "analytic_method": "analytic_gpu4pyscf_rks",
+          "analytic_converged": true,
+          "fd_converged": true,
+          "analytic_freqs_cm1": [
+            1616.5730343389878,
+            3953.475866763735,
+            4061.143301106987
+          ],
+          "fd_freqs_cm1": [
+            1618.2247550019465,
+            3952.747779052927,
+            4060.42164867067
+          ],
+          "max_abs_freq_diff_cm1": 1.6517206629587236,
+          "raw_asymmetry_max": 0.0,
+          "analytic_gpu_sec": 16.6947,
+          "fd_hessian_sec": 81.8232,
+          "fd_calls": 18,
+          "passes_2cm1_gate": true
+        }
+      ],
+      "lanczos_checks": [],
+      "analytic_hessian_available": true,
+      "analytic_2cm1_gate_pass": true,
+      "budget_exhausted": false,
+      "capability_aborted": false,
+      "grid_response_mandatory": true,
+      "source_job_id": 7002,
+      "note": "grid_response=True is mandatory on GPU4PySCF 1.8.1 wb97x/def2-svp: grid_response=False fails UKS (OH_doublet_eq AssertionError) and RKS (H2O_singlet_eq 7.359 cm^-1 > 2 cm^-1), while grid_response=True passes both (0.810 cm^-1 UKS, 1.652 cm^-1 RKS)."
+    },
+    "cost_pilot": {
+      "stage": "cost_pilot",
+      "dev_source_npz": "/data/lhshen/xtbflow-v2/frozen/bh9_blind_test.npz",
+      "dev_source_sha256": "cb43c9b3ef1e7ee85ebcf920c943cb5c23acb9e19f198fb92a6720c2e7a1eb35",
+      "selected_reaction_ids": [
+        "BH9_01_1TS",
+        "BH9_01_2TS",
+        "BH9_01_4TS"
+      ],
+      "hessian_method_requested": "analytic",
+      "results": [
+        {
+          "reaction_id": "BH9_01_1TS",
+          "formula": "C4H7",
+          "n_atoms": 11,
+          "charge": 0.0,
+          "uhf": 1,
+          "budget_exhausted": false,
+          "certification": {
+            "step_id": "BH9_01_1TS_pilot",
+            "passed_full_certification": true,
+            "optts_converged": true,
+            "ts_is_index1": true,
+            "ts_nu1_cm1": -707.2292832575465,
+            "ts_nu2_cm1": 272.51030761708097,
+            "ts_n_imag": 1,
+            "ts_grad_rms_meh": 0.7421698714145728,
+            "ts_grad_max_meh": 2.4377538830986367,
+            "ts_energy_eh": -156.3696636246952,
+            "ts_spin_contamination": 0.05306688231061685,
+            "irc_label": "one_R",
+            "irc_connects_discovered_r": true,
+            "irc_connects_discovered_p": true,
+            "endpoint_a_key": "graph_ef0ab36929f5615a",
+            "endpoint_b_key": "graph_156b04f812a90c27",
+            "r_dft_energy_eh": -156.38549574323622,
+            "p_dft_energy_eh": -156.39132584151417,
+            "r_min_nu1_cm1": 72.89562506512209,
+            "p_min_nu1_cm1": 185.2044607438692,
+            "r_is_minimum": true,
+            "p_is_minimum": true,
+            "dft_barrier_fwd_kcal": 9.934804378984685,
+            "dft_barrier_rev_kcal": 13.593246283119925,
+            "dft_reaction_energy_kcal": -3.6584419041352385,
+            "ts_coords_dft_ang": [
+              [
+                0.6508550702772273,
+                0.7750347864601141,
+                -0.4074751220644908
+              ],
+              [
+                1.2759324685762974,
+                -0.41189458182063127,
+                0.21440571025401003
+              ],
+              [
+                -0.5204031495010173,
+                -0.14629749466387948,
+                -0.44660085583639514
+              ],
+              [
+                -1.5519193491666434,
+                -0.14236303544324996,
+                0.46685265140157034
+              ],
+              [
+                1.0474846224831533,
+                1.074526634615999,
+                -1.3855103276609497
+              ],
+              [
+                0.518683706046076,
+                1.6422536943883153,
+                0.25251885620146997
+              ],
+              [
+                1.8159295993973492,
+                -1.1462971477016712,
+                -0.3866517268548416
+              ],
+              [
+                1.2767853160090532,
+                -0.5280649737402893,
+                1.2993064351864403
+              ],
+              [
+                -2.355126280157819,
+                -0.8805447664567332,
+                0.4130196505543941
+              ],
+              [
+                -1.5672803797425445,
+                0.5689762774691826,
+                1.2988198900714774
+              ],
+              [
+                -0.5819429139911756,
+                -0.8178607027422692,
+                -1.3090559299096018
+              ]
+            ],
+            "r_coords_dft_ang": [
+              [
+                0.6094961343096074,
+                0.5742943145027237,
+                -0.34220713008775405
+              ],
+              [
+                1.6322332371570927,
+                -0.33648598411891356,
+                0.2688102402721095
+              ],
+              [
+                -0.7161667890513476,
+                -0.14008751039628772,
+                -0.494832465493442
+              ],
+              [
+                -1.6891564280232096,
+                -0.10307940820112908,
+                0.4133337416866733
+              ],
+              [
+                0.945919669429232,
+                0.9461503676436158,
+                -1.3241052601095344
+              ],
+              [
+                0.45159346190296956,
+                1.4643481411940928,
+                0.2879966460708401
+              ],
+              [
+                2.1581398812977155,
+                -1.0784050025597383,
+                -0.3410314226310408
+              ],
+              [
+                1.6663179694030548,
+                -0.46122328833760934,
+                1.3558625422712245
+              ],
+              [
+                -2.6148643808979677,
+                -0.6675077134714904,
+                0.27208685236344515
+              ],
+              [
+                -1.6057264824007242,
+                0.521958158248089,
+                1.3126392238361488
+              ],
+              [
+                -0.8362711195597928,
+                -0.7667656507697018,
+                -1.386368666589597
+              ]
+            ],
+            "p_coords_dft_ang": [
+              [
+                0.6732301899934203,
+                0.8415957781979776,
+                -0.4321158274713084
+              ],
+              [
+                1.075052840119408,
+                -0.46074738275156396,
+                0.17629128141563769
+              ],
+              [
+                -0.34429011280837946,
+                -0.2717011884737013,
+                -0.36610903288865376
+              ],
+              [
+                -1.5146967552572197,
+                -0.16884265764362055,
+                0.5064911186412859
+              ],
+              [
+                1.0745048654157505,
+                1.111490906545965,
+                -1.4089677040866981
+              ],
+              [
+                0.5185732019454061,
+                1.682696470429079,
+                0.2451155777521734
+              ],
+              [
+                1.74761627435852,
+                -1.113608791370627,
+                -0.39212729950959285
+              ],
+              [
+                1.2167166277265833,
+                -0.5056981043169445,
+                1.2619870470999837
+              ],
+              [
+                -2.3482905419045905,
+                -0.8682331977703951,
+                0.4023732528334093
+              ],
+              [
+                -1.5585698278619422,
+                0.5711737105125037,
+                1.311367632614028
+              ],
+              [
+                -0.5292215583469453,
+                -0.7983028469985675,
+                -1.3096180150243564
+              ]
+            ],
+            "dft_calls_optts_hess": 7,
+            "dft_calls_irc_minima": 39,
+            "total_dft_calls": 46,
+            "wall_sec": 179.47,
+            "r_grad_rms_meh": 1.1345779832094942,
+            "p_grad_rms_meh": 1.0570698529874687,
+            "endpoint_a_grad_rms_meh": 1.1345779832094942,
+            "endpoint_b_grad_rms_meh": 1.0570698529874687,
+            "r_grad_converged": true,
+            "p_grad_converged": true,
+            "max_endpoint_grad_rms_meh": 1.5,
+            "r_has_no_imag_strict": true,
+            "p_has_no_imag_strict": true,
+            "ts_nu2_positive": true,
+            "connectivity_method": "bidirectional_endpoint_connectivity",
+            "bidirectional_endpoint_connectivity_label": "one_R",
+            "bidirectional_endpoint_connectivity_connects_r": true,
+            "bidirectional_endpoint_connectivity_connects_p": true,
+            "hessian_method_requested": "analytic",
+            "hessian_method_ts": "analytic_gpu4pyscf_uks",
+            "hessian_method_r": "analytic_gpu4pyscf_uks",
+            "hessian_method_p": "analytic_gpu4pyscf_uks",
+            "engine_track": "gpu4pyscf",
+            "engine_name": "pyscf_gpu_wb97x_def2-svp",
+            "engine_method": "wb97x/def2-svp",
+            "engine_provenance": {
+              "engine_track": "gpu4pyscf",
+              "engine_name": "pyscf_gpu_wb97x_def2-svp",
+              "method": "wb97x/def2-svp",
+              "xc": "wb97x",
+              "basis": "def2-svp",
+              "grid_level": 2,
+              "use_gpu": true,
+              "conv_tol": 1e-08,
+              "max_cycle": 120,
+              "density_fit": false,
+              "hessian_grid_response": true,
+              "cache_dir": "/data/lhshen/rxnrlvr/runs/v3_0_pilot/cache_gpu4pyscf",
+              "versions": {
+                "pyscf": "2.14.0",
+                "gpu4pyscf": "1.8.1",
+                "cupy": "14.2.0"
+              },
+              "cross_fallback_allowed": false
+            },
+            "hessian_calls": 2,
+            "hvp_calls": 0,
+            "hessian_gpu_sec": 62.471691,
+            "hvp_gpu_sec": 0.0,
+            "cache_hits": 32,
+            "uncached_dft_calls": 16,
+            "budget_exhausted": false,
+            "failure_reason": null
+          }
+        },
+        {
+          "reaction_id": "BH9_01_2TS",
+          "formula": "C5H7",
+          "n_atoms": 12,
+          "charge": 0.0,
+          "uhf": 1,
+          "budget_exhausted": false,
+          "certification": {
+            "step_id": "BH9_01_2TS_pilot",
+            "passed_full_certification": false,
+            "optts_converged": true,
+            "ts_is_index1": true,
+            "ts_nu1_cm1": -866.7908266316047,
+            "ts_nu2_cm1": 326.7481613612378,
+            "ts_n_imag": 1,
+            "ts_grad_rms_meh": 0.7370418427463078,
+            "ts_grad_max_meh": 2.3222253787560376,
+            "ts_energy_eh": -194.4104086917857,
+            "ts_spin_contamination": 0.060631993696773634,
+            "irc_label": "one_R",
+            "irc_connects_discovered_r": true,
+            "irc_connects_discovered_p": true,
+            "endpoint_a_key": "graph_ba7bcc3acc83b15b",
+            "endpoint_b_key": "graph_4863eba7e113ddd7",
+            "r_dft_energy_eh": -194.47063753594853,
+            "p_dft_energy_eh": -194.42845318425185,
+            "r_min_nu1_cm1": null,
+            "p_min_nu1_cm1": null,
+            "r_is_minimum": false,
+            "p_is_minimum": false,
+            "dft_barrier_fwd_kcal": 37.79417032404073,
+            "dft_barrier_rev_kcal": 11.32308997716673,
+            "dft_reaction_energy_kcal": 26.471080346874,
+            "ts_coords_dft_ang": [
+              [
+                0.3538008342370588,
+                0.9363455117752592,
+                0.46203344840130317
+              ],
+              [
+                -0.19595977582179772,
+                0.940271919072021,
+                -0.9328753918593491
+              ],
+              [
+                -0.18823992609529905,
+                -0.07216955077966972,
+                1.2814839779407852
+              ],
+              [
+                -1.2891381780534488,
+                1.0412863436156943,
+                -1.0413699487541612
+              ],
+              [
+                1.06362076300519,
+                1.70509682283367,
+                0.7921767173153289
+              ],
+              [
+                -0.3810876541948201,
+                -1.186728969825953,
+                0.27842533357276184
+              ],
+              [
+                0.36063955661391295,
+                -0.42203504888177773,
+                -0.8067362927581561
+              ],
+              [
+                -0.04134591149527582,
+                -0.1812720737718049,
+                2.356905935238215
+              ],
+              [
+                1.2346786735658832,
+                -0.7845011818728812,
+                -1.3515443779512217
+              ],
+              [
+                0.13715281904378637,
+                -2.1067538628883575,
+                0.5903031663780213
+              ],
+              [
+                -1.4199626345063259,
+                -1.4541653742504053,
+                0.006735362299177819
+              ],
+              [
+                0.3445030732355632,
+                1.5981649304334424,
+                -1.6231999076379189
+              ]
+            ],
+            "r_coords_dft_ang": [
+              [
+                0.08063522453097066,
+                1.1017049558537757,
+                0.6215027570596063
+              ],
+              [
+                0.12312731656182373,
+                0.9162679247015219,
+                -0.8873768773503485
+              ],
+              [
+                -0.06429496273430987,
+                -0.04958340524558492,
+                1.2679153418172229
+              ],
+              [
+                -0.7376768780512248,
+                1.4116317336693773,
+                -1.3795319960448817
+              ],
+              [
+                0.1819903351163604,
+                2.0767457468435295,
+                1.1033535586628944
+              ],
+              [
+                -0.18758256220887176,
+                -1.217478004663575,
+                0.31737446867949043
+              ],
+              [
+                0.10074794589548823,
+                -0.5818512591386968,
+                -1.0149204848454867
+              ],
+              [
+                -0.009746430235471878,
+                -0.18053215774113082,
+                2.3622573902837622
+              ],
+              [
+                0.18494807850971817,
+                -1.1379200680914527,
+                -1.9589898436471607
+              ],
+              [
+                0.5143357504744058,
+                -2.0281875770927202,
+                0.5752810521957433
+              ],
+              [
+                -1.201023921853118,
+                -1.6789642528523738,
+                0.3721136579259283
+              ],
+              [
+                0.9924804022659518,
+                1.4120486082086665,
+                -1.3607688381238592
+              ]
+            ],
+            "p_coords_dft_ang": [
+              [
+                0.43409842727848047,
+                0.8308352765911975,
+                0.3825484446863933
+              ],
+              [
+                -0.2670043559059652,
+                0.9690256272795722,
+                -0.9505641722502517
+              ],
+              [
+                -0.31090768028805693,
+                -0.05613251358354636,
+                1.3129574455200756
+              ],
+              [
+                -1.3616487520559668,
+                1.021150115031521,
+                -1.0309711378233817
+              ],
+              [
+                1.2494454358674498,
+                1.5172705368435264,
+                0.6347821703165264
+              ],
+              [
+                -0.38859584506934314,
+                -1.1867972272419418,
+                0.29715364664149074
+              ],
+              [
+                0.4320889042022621,
+                -0.3063759840113489,
+                -0.6524183739853077
+              ],
+              [
+                -0.08113717547796429,
+                -0.17586060768762765,
+                2.378055433088113
+              ],
+              [
+                1.2690823381189413,
+                -0.6547959632623415,
+                -1.2632387045525153
+              ],
+              [
+                0.1405457738960053,
+                -2.103822458006133,
+                0.6077619984427595
+              ],
+              [
+                -1.3857383946921842,
+                -1.4702787136657356,
+                -0.08111017954597283
+              ],
+              [
+                0.26518202292459936,
+                1.6220787964535486,
+                -1.648761710400935
+              ]
+            ],
+            "dft_calls_optts_hess": 7,
+            "dft_calls_irc_minima": 51,
+            "total_dft_calls": 58,
+            "wall_sec": 145.71,
+            "r_grad_rms_meh": 3.578622108223274,
+            "p_grad_rms_meh": 1.2947322236232253,
+            "endpoint_a_grad_rms_meh": 1.2947322236232253,
+            "endpoint_b_grad_rms_meh": 3.578622108223274,
+            "r_grad_converged": false,
+            "p_grad_converged": true,
+            "max_endpoint_grad_rms_meh": 1.5,
+            "r_has_no_imag_strict": false,
+            "p_has_no_imag_strict": false,
+            "ts_nu2_positive": true,
+            "connectivity_method": "bidirectional_endpoint_connectivity",
+            "bidirectional_endpoint_connectivity_label": "one_R",
+            "bidirectional_endpoint_connectivity_connects_r": true,
+            "bidirectional_endpoint_connectivity_connects_p": true,
+            "hessian_method_requested": "analytic",
+            "hessian_method_ts": "analytic_gpu4pyscf_uks",
+            "hessian_method_r": "",
+            "hessian_method_p": "",
+            "engine_track": "gpu4pyscf",
+            "engine_name": "pyscf_gpu_wb97x_def2-svp",
+            "engine_method": "wb97x/def2-svp",
+            "engine_provenance": {
+              "engine_track": "gpu4pyscf",
+              "engine_name": "pyscf_gpu_wb97x_def2-svp",
+              "method": "wb97x/def2-svp",
+              "xc": "wb97x",
+              "basis": "def2-svp",
+              "grid_level": 2,
+              "use_gpu": true,
+              "conv_tol": 1e-08,
+              "max_cycle": 120,
+              "density_fit": false,
+              "hessian_grid_response": true,
+              "cache_dir": "/data/lhshen/rxnrlvr/runs/v3_0_pilot/cache_gpu4pyscf",
+              "versions": {
+                "pyscf": "2.14.0",
+                "gpu4pyscf": "1.8.1",
+                "cupy": "14.2.0"
+              },
+              "cross_fallback_allowed": false
+            },
+            "hessian_calls": 0,
+            "hvp_calls": 0,
+            "hessian_gpu_sec": 0.0,
+            "hvp_gpu_sec": 0.0,
+            "cache_hits": 40,
+            "uncached_dft_calls": 20,
+            "budget_exhausted": false,
+            "failure_reason": "endpoint_r_grad_unconverged"
+          }
+        },
+        {
+          "reaction_id": "BH9_01_4TS",
+          "formula": "C5H8N",
+          "n_atoms": 14,
+          "charge": 0.0,
+          "uhf": 1,
+          "budget_exhausted": false,
+          "certification": {
+            "step_id": "BH9_01_4TS_pilot",
+            "passed_full_certification": true,
+            "optts_converged": true,
+            "ts_is_index1": true,
+            "ts_nu1_cm1": -587.308023665147,
+            "ts_nu2_cm1": 91.25986164319814,
+            "ts_n_imag": 1,
+            "ts_grad_rms_meh": 0.40599413002948187,
+            "ts_grad_max_meh": 1.3807330902508852,
+            "ts_energy_eh": -249.75530804049112,
+            "ts_spin_contamination": 0.03513815874345738,
+            "irc_label": "one_R",
+            "irc_connects_discovered_r": true,
+            "irc_connects_discovered_p": true,
+            "endpoint_a_key": "graph_0cc78a2f881ee8e1",
+            "endpoint_b_key": "graph_d0a213ff8f2c4371",
+            "r_dft_energy_eh": -249.76855010076574,
+            "p_dft_energy_eh": -249.79505604316628,
+            "r_min_nu1_cm1": 45.591401829999114,
+            "p_min_nu1_cm1": 81.56570243487134,
+            "r_is_minimum": true,
+            "p_is_minimum": true,
+            "dft_barrier_fwd_kcal": 8.309518278439183,
+            "dft_barrier_rev_kcal": 24.942248253753352,
+            "dft_reaction_energy_kcal": -16.632729975314167,
+            "ts_coords_dft_ang": [
+              [
+                -1.368426642894541,
+                -0.6764033295481613,
+                -0.4380766272503916
+              ],
+              [
+                0.5748453452067077,
+                -1.3527212832529216,
+                0.17699027348066615
+              ],
+              [
+                1.232205225355825,
+                -0.007241376346387382,
+                0.1459154257380491
+              ],
+              [
+                0.16930118219294296,
+                1.0533298403916858,
+                0.4466930405735171
+              ],
+              [
+                -1.0189910304778425,
+                0.7718394268801805,
+                -0.4650849852039247
+              ],
+              [
+                -2.1225962689427034,
+                -1.57046305838423,
+                -0.5642469932873024
+              ],
+              [
+                2.056962777191734,
+                0.05534228533944759,
+                0.8782349717705867
+              ],
+              [
+                1.671816825418877,
+                0.18054513743636272,
+                -0.8477317248427405
+              ],
+              [
+                0.5484350434888072,
+                2.075840697263043,
+                0.29803404270070544
+              ],
+              [
+                -0.14803793003633323,
+                0.9724680869611559,
+                1.5001066812713157
+              ],
+              [
+                -0.7703921460515027,
+                1.0254413349555107,
+                -1.5093082242808045
+              ],
+              [
+                -1.9169425641699618,
+                1.3456584096261142,
+                -0.19282323213465297
+              ],
+              [
+                0.8257790257820986,
+                -2.105708197551958,
+                -0.5748318936482262
+              ],
+              [
+                0.28911599954047423,
+                -1.758541311282705,
+                1.153348238334353
+              ]
+            ],
+            "r_coords_dft_ang": [
+              [
+                -1.7056761027138216,
+                -0.5395449440644694,
+                -0.5094204900476065
+              ],
+              [
+                0.8881136725251104,
+                -1.4657430283412272,
+                0.29237406247138126
+              ],
+              [
+                1.2806472517472516,
+                -0.03448006948869815,
+                0.16106073112094377
+              ],
+              [
+                0.13410407531497057,
+                0.9537890778175331,
+                0.43638894072544776
+              ],
+              [
+                -1.081570663540107,
+                0.7937305054100497,
+                -0.4872170660965014
+              ],
+              [
+                -2.2130515406429243,
+                -1.5749046399736157,
+                -0.5795744141772028
+              ],
+              [
+                2.088927735735834,
+                0.22205173270299744,
+                0.872890356463844
+              ],
+              [
+                1.7045891200542633,
+                0.15495104874302543,
+                -0.8382745334713958
+              ],
+              [
+                0.5068465438446468,
+                1.9819936523951731,
+                0.27802357253982257
+              ],
+              [
+                -0.1894335394281804,
+                0.866440800331653,
+                1.4925028367319548
+              ],
+              [
+                -0.8033831365826277,
+                1.0373456097559617,
+                -1.5262722478344521
+              ],
+              [
+                -1.8569272400822485,
+                1.5218697915096755,
+                -0.20519232042123065
+              ],
+              [
+                0.8948220239386512,
+                -2.1418160423575725,
+                -0.5653493717940462
+              ],
+              [
+                0.3489711208056321,
+                -1.803105291775846,
+                1.1800771481793513
+              ]
+            ],
+            "p_coords_dft_ang": [
+              [
+                -1.0346685290879567,
+                -0.7779393409833711,
+                -0.34669961304704383
+              ],
+              [
+                0.34976606153157835,
+                -1.275572161700979,
+                0.10293698582783253
+              ],
+              [
+                1.1961426433542814,
+                0.005633524813177394,
+                0.14003330006607678
+              ],
+              [
+                0.18108978144921842,
+                1.1016985286792136,
+                0.4504200255719235
+              ],
+              [
+                -0.9923331578393374,
+                0.7453075583537442,
+                -0.4530209138765266
+              ],
+              [
+                -2.0310385728739013,
+                -1.4934554956929849,
+                -0.5526358408497377
+              ],
+              [
+                2.0104907837294688,
+                -0.04493864163068301,
+                0.875013670886833
+              ],
+              [
+                1.648091473357713,
+                0.1792208661921819,
+                -0.8514308224968422
+              ],
+              [
+                0.5597348559649145,
+                2.1202100359194,
+                0.29631974418459617
+              ],
+              [
+                -0.14072927690624823,
+                1.0067898618126383,
+                1.5016856574294604
+              ],
+              [
+                -0.7728518790264159,
+                0.9976720512022854,
+                -1.5040957744555588
+              ],
+              [
+                -1.9450656905452597,
+                1.220948843666131,
+                -0.18837443449656022
+              ],
+              [
+                0.735575215501792,
+                -2.056809667211914,
+                -0.5641175759790928
+              ],
+              [
+                0.2504001244925973,
+                -1.726475908899714,
+                1.1019789540815332
+              ]
+            ],
+            "dft_calls_optts_hess": 6,
+            "dft_calls_irc_minima": 35,
+            "total_dft_calls": 41,
+            "wall_sec": 131.63,
+            "r_grad_rms_meh": 1.328008811379458,
+            "p_grad_rms_meh": 1.1729864451663758,
+            "endpoint_a_grad_rms_meh": 1.328008811379458,
+            "endpoint_b_grad_rms_meh": 1.1729864451663758,
+            "r_grad_converged": true,
+            "p_grad_converged": true,
+            "max_endpoint_grad_rms_meh": 1.5,
+            "r_has_no_imag_strict": true,
+            "p_has_no_imag_strict": true,
+            "ts_nu2_positive": true,
+            "connectivity_method": "bidirectional_endpoint_connectivity",
+            "bidirectional_endpoint_connectivity_label": "one_R",
+            "bidirectional_endpoint_connectivity_connects_r": true,
+            "bidirectional_endpoint_connectivity_connects_p": true,
+            "hessian_method_requested": "analytic",
+            "hessian_method_ts": "analytic_gpu4pyscf_uks",
+            "hessian_method_r": "analytic_gpu4pyscf_uks",
+            "hessian_method_p": "analytic_gpu4pyscf_uks",
+            "engine_track": "gpu4pyscf",
+            "engine_name": "pyscf_gpu_wb97x_def2-svp",
+            "engine_method": "wb97x/def2-svp",
+            "engine_provenance": {
+              "engine_track": "gpu4pyscf",
+              "engine_name": "pyscf_gpu_wb97x_def2-svp",
+              "method": "wb97x/def2-svp",
+              "xc": "wb97x",
+              "basis": "def2-svp",
+              "grid_level": 2,
+              "use_gpu": true,
+              "conv_tol": 1e-08,
+              "max_cycle": 120,
+              "density_fit": false,
+              "hessian_grid_response": true,
+              "cache_dir": "/data/lhshen/rxnrlvr/runs/v3_0_pilot/cache_gpu4pyscf",
+              "versions": {
+                "pyscf": "2.14.0",
+                "gpu4pyscf": "1.8.1",
+                "cupy": "14.2.0"
+              },
+              "cross_fallback_allowed": false
+            },
+            "hessian_calls": 2,
+            "hvp_calls": 0,
+            "hessian_gpu_sec": 83.172903,
+            "hvp_gpu_sec": 0.0,
+            "cache_hits": 35,
+            "uncached_dft_calls": 8,
+            "budget_exhausted": false,
+            "failure_reason": null
+          }
+        }
+      ],
+      "n_passed": 2,
+      "n_attempted": 3,
+      "budget_exhausted": false,
+      "capacity_projection": {
+        "issue_12_call_cap_per_track": 3200,
+        "n_completed_pilot_radicals": 3,
+        "mean_calls_per_candidate": 48.33,
+        "mean_uncached_calls_per_candidate": 14.67,
+        "median_calls_per_candidate": 46.0,
+        "max_calls_per_candidate": 58,
+        "mean_hessian_calls_per_candidate": 1.33,
+        "mean_wall_sec_per_candidate": 152.27,
+        "projected_unique_candidates_at_mean": 66,
+        "projected_unique_candidates_at_median": 69,
+        "projected_unique_candidates_conservative_max": 55,
+        "projected_gpu_hours_for_cap_at_mean": 2.79,
+        "projected_parent_radicals_by_unique_cands_per_parent": {
+          "1": 66,
+          "2": 33,
+          "4": 16,
+          "6": 11,
+          "8": 8,
+          "12": 5
+        },
+        "cold_call_sec": 9.719454,
+        "warm_call_sec_mean": 7.727286
+      },
+      "capability_aborted": false,
+      "source_job_id": 7012,
+      "connectivity_steps": 36,
+      "cached_total_dft_calls_caveat": "In 7012, dft_calls_optts_hess dropped by 2 (9->7, 9->7, 8->6) because the 2 TS analytic Hessians computed in 7005 hit disk cache (returning 0 in compute_hessian_mw_for_oracle). dft_calls_irc_minima DOES include the 2 newly computed endpoint Hessians. See capacity_projection_true_cold_cache for exact cold-cache call counts (hits + uncached) and wall times."
+    }
+  }
+}

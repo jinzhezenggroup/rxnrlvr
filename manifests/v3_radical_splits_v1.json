@@ -1,0 +1,1197 @@
+{
+  "schema": "rxnrlvr-v3-radical-splits/v1",
+  "issue": "#10 (Gate V3-G0 item 5)",
+  "created_utc": "2026-12-18T07:49:53Z",
+  "host": "node2",
+  "python": "3.10.19",
+  "repo_commit": "unknown",
+  "dry_run": false,
+  "config": {
+    "seed": 20261218,
+    "family_taxonomy": "default",
+    "covalent_scale": 1.25,
+    "max_atoms": 60,
+    "world_b_fraction": 0.5,
+    "min_world_b": 47,
+    "min_world_c": 32,
+    "expected_dev_count": 15,
+    "drop_v2_rl_pool": true,
+    "force_world_b_families": [
+      "rdb7_rad:r_addition_multiplebond",
+      "rdb7_rad:intra_r_add_exocyclic",
+      "rdb7_rad:intra_r_add_endocyclic"
+    ],
+    "force_world_c_families": [
+      "rdb7_rad:intra_h_migration",
+      "rdb7_rad:ketoenol",
+      "rdb7_rad:r_addition_com"
+    ],
+    "exclude_families": [
+      "bh9_03",
+      "bh9_04"
+    ],
+    "skip_world_a": false,
+    "bh9_source": "both"
+  },
+  "sources": {
+    "bh9_frozen_v2": {
+      "files": {
+        "bh9_blind_test.npz": {
+          "path": "/data/lhshen/xtbflow-v2/frozen/bh9_blind_test.npz",
+          "sha256": "cb43c9b3ef1e7ee85ebcf920c943cb5c23acb9e19f198fb92a6720c2e7a1eb35",
+          "bytes": 101103,
+          "n_records_total": 62,
+          "n_open_shell": 30
+        },
+        "bh9_rl_pool_single_ended.npz": {
+          "path": "/data/lhshen/xtbflow-v2/frozen/bh9_rl_pool_single_ended.npz",
+          "sha256": "1ed2bf1dd7d62758deb53f7afc4d78cb0ea08155f53e21f4b9d3873ae02d0742",
+          "bytes": 42895,
+          "n_records_total": 58,
+          "n_open_shell": 25
+        }
+      }
+    },
+    "aoterodelaroza_refdata_bh9_raw": {
+      "url": "https://github.com/aoterodelaroza/refdata",
+      "license": "GPL-3.0",
+      "refdata_root": "/data/lhshen/xtbflow-v2/datasets/refdata",
+      "bh9_din_sha256": "57255c60000b8ad8a1d0339ee8918bb22c67bb3ca003e3ac9530b06f7eda2493",
+      "commit_sha": "2b09de29c7e0c23e621b2de988bc41c8090d4481",
+      "parse_stats": {
+        "quarantined_bimolecular_stoich": 258,
+        "kept": 69,
+        "skipped_closed_shell": 122
+      },
+      "n_quarantined_non_unimolecular": 0
+    },
+    "extra::rdb7_rad": {
+      "source": {
+        "name": "RDB7-Rad",
+        "doi": "10.5281/zenodo.8199849",
+        "license": "CC-BY-4.0",
+        "csv_path": "/data/lhshen/rxnrlvr/external/rdb7_rad/wb97xd3_rad.csv",
+        "csv_hashes": {
+          "bytes": 404150,
+          "sha256": "2cc1ee8e0cc397af3299babc20617c95f4a1296fab2c2c0471a005ca30b78377",
+          "md5": "33556106565d26941d2c747aabeebc45"
+        },
+        "tar_path": "/data/lhshen/rxnrlvr/external/rdb7_rad/wb97xd3_rad.tar.gz",
+        "tar_hashes": {
+          "bytes": 143694320,
+          "sha256": "3d2c6a3cd18d73050b3531858bd71c1bd9c56d6799c7b936584971e7f93094d2",
+          "md5": "56449519e60151bc4c6d616460d156e9"
+        },
+        "provenance_verification": {
+          "verified": true,
+          "provenance_json": "/data/lhshen/rxnrlvr/external/rdb7_rad/provenance.json",
+          "files": {
+            "wb97xd3_rad.csv": {
+              "sha256_match": true,
+              "md5_match": true
+            },
+            "wb97xd3_rad.tar.gz": {
+              "sha256_match": true,
+              "md5_match": true
+            }
+          }
+        }
+      },
+      "family_scheme": "per_formula_lowest_dE0_named_rmg_family",
+      "summary_schema": "rxnrlvr-rdb7-rad-convert/v1",
+      "summary_path": "/data/lhshen/rxnrlvr/external/rdb7_rad/rdb7_rad.summary.json",
+      "npz_sha256": "f68c5c0e794595e4ce1cd42868718d718dbe25fd2c6abb185cbeafe5b4179d69",
+      "path": "/data/lhshen/rxnrlvr/external/rdb7_rad/rdb7_rad.npz",
+      "sha256": "f68c5c0e794595e4ce1cd42868718d718dbe25fd2c6abb185cbeafe5b4179d69",
+      "bytes": 24488,
+      "n_records_total": 82,
+      "n_open_shell": 82,
+      "n_quarantined_or_non_unimol": 0
+    },
+    "ingestion_summary": {
+      "n_unique_candidates": 151,
+      "n_duplicate_ids_merged_preferring_first": 55
+    },
+    "transition1x_world_a": {
+      "license": "CC-BY-4.0 / public Transition1x",
+      "splits_loaded": [
+        "train",
+        "val",
+        "test"
+      ],
+      "files": {
+        "t1x_elec_train.npz": {
+          "path": "/data/lhshen/rxnrlvr/frozen/t1x_elec_train.npz",
+          "sha256": "0943fbd175892b27750edbde706bcf11bbdd80e387584d98de615aec73e1362a",
+          "bytes": 4180232,
+          "n_records": 8046
+        },
+        "t1x_elec_val.npz": {
+          "path": "/data/lhshen/rxnrlvr/frozen/t1x_elec_val.npz",
+          "sha256": "d8669b8ec828a46409dcf5c8a87eeb590ce6480fb35b053b3823c198cfd8a78e",
+          "bytes": 121647,
+          "n_records": 220
+        },
+        "t1x_elec_test.npz": {
+          "path": "/data/lhshen/rxnrlvr/frozen/t1x_elec_test.npz",
+          "sha256": "88708eddb547de6f944d5a17591db0e53bc081c4d510542a6f3fea23cca7392c",
+          "bytes": 117971,
+          "n_records": 254
+        }
+      },
+      "source_mode": "frozen_t1x_elec_dir",
+      "n_records": 8520
+    }
+  },
+  "dev_hypothesis_provenance": {
+    "expected_ids": [
+      "BH9_01_1TS",
+      "BH9_01_2TS",
+      "BH9_01_4TS",
+      "BH9_01_5TS",
+      "BH9_01_6TS",
+      "BH9_01_12TS",
+      "BH9_01_15TS",
+      "BH9_01_20TS",
+      "BH9_01_22TS",
+      "BH9_01_23TS",
+      "BH9_01_24TS",
+      "BH9_01_25TS",
+      "BH9_01_27TS",
+      "BH9_01_28TS",
+      "BH9_01_35TS"
+    ],
+    "evidence_files": [
+      "docs/evidence/v2_2_gate_g2_mvp_20261214.json",
+      "docs/evidence/v2_3a_gate_g3_20261214.json",
+      "docs/evidence/v2_3b_blackbox_dft_audit_20261215.json",
+      "docs/evidence/v2_4_flagship_a_crn_dft_20261217.json"
+    ],
+    "note": "Exact 15 v2-evaluated/audited open-shell BH9 radicals from bh9_blind_test (14 bh9_blind_radicals + Flagship A BH9_01_1TS). Quarantined from World B & World C."
+  },
+  "v2_rl_pool_disambiguation": {
+    "v2_manifest_path": "/home/lhshen/my-research-os-runs/rxnrlvr-v30-freeze-01/src/manifests/ood_splits_v1.json",
+    "v2_manifest_sha256": "ead9e0afd281f0fae832eb502747c1fa2bea6b7a99704769854d9a75ba2af96a",
+    "n_forbidden_world_c_ids": 58,
+    "policy": "dropped_entirely"
+  },
+  "cyclo70_quarantine": {
+    "raw_cyclo70": {
+      "parse_stats": {
+        "quarantined_bimolecular": 54,
+        "quarantined_missing_state_or_elem": 2,
+        "skipped_mapping": 3,
+        "kept": 11
+      },
+      "n_unimolecular_kept_excluded_from_radicals": 11,
+      "n_bimolecular_or_non_unimol_quarantined": 54,
+      "quarantined_ids": [
+        "CYCLO70::TS_1000",
+        "CYCLO70::TS_1011",
+        "CYCLO70::TS_1017",
+        "CYCLO70::TS_1093",
+        "CYCLO70::TS_1248",
+        "CYCLO70::TS_1424",
+        "CYCLO70::TS_1441",
+        "CYCLO70::TS_1463",
+        "CYCLO70::TS_1466",
+        "CYCLO70::TS_1469",
+        "CYCLO70::TS_1479",
+        "CYCLO70::TS_1480",
+        "CYCLO70::TS_1495",
+        "CYCLO70::TS_1536",
+        "CYCLO70::TS_1606",
+        "CYCLO70::TS_1708",
+        "CYCLO70::TS_1779",
+        "CYCLO70::TS_1886",
+        "CYCLO70::TS_216",
+        "CYCLO70::TS_2260",
+        "CYCLO70::TS_2270",
+        "CYCLO70::TS_2310",
+        "CYCLO70::TS_2326",
+        "CYCLO70::TS_2334",
+        "CYCLO70::TS_2468",
+        "CYCLO70::TS_2482",
+        "CYCLO70::TS_2517",
+        "CYCLO70::TS_2672",
+        "CYCLO70::TS_2720",
+        "CYCLO70::TS_2759",
+        "CYCLO70::TS_2760",
+        "CYCLO70::TS_2972",
+        "CYCLO70::TS_3030",
+        "CYCLO70::TS_310",
+        "CYCLO70::TS_3225",
+        "CYCLO70::TS_33",
+        "CYCLO70::TS_3483",
+        "CYCLO70::TS_3536",
+        "CYCLO70::TS_365",
+        "CYCLO70::TS_3759",
+        "CYCLO70::TS_3781",
+        "CYCLO70::TS_4123",
+        "CYCLO70::TS_4581",
+        "CYCLO70::TS_4652",
+        "CYCLO70::TS_4937",
+        "CYCLO70::TS_5047",
+        "CYCLO70::TS_5129",
+        "CYCLO70::TS_53",
+        "CYCLO70::TS_632",
+        "CYCLO70::TS_721",
+        "CYCLO70::TS_745",
+        "CYCLO70::TS_769",
+        "CYCLO70::TS_83",
+        "CYCLO70::TS_853"
+      ],
+      "admitted_to_v3_radicals": 0
+    },
+    "frozen_cyclo70": {
+      "cyclo70_blind_test.npz": {
+        "sha256": "c5dc1c5c6b0bd119f84436cdb3acb890358b84d073c2cae733f36d1cffef95e6",
+        "n_total": 31,
+        "n_quarantined": 22,
+        "n_open_shell": 0,
+        "admitted_to_v3_radicals": 0
+      },
+      "cyclo70_rl_pool_single_ended.npz": {
+        "sha256": "f8fc41cec71394dc46e88cb2a991ca7086441bd39367d818d7c011523edc9042",
+        "n_total": 24,
+        "n_quarantined": 22,
+        "n_open_shell": 0,
+        "admitted_to_v3_radicals": 0
+      },
+      "cyclo70_rl_pool_full_audit.npz": {
+        "sha256": "ed130f886e9c96ab20f43bb58ce55023fd556476a8228f1295a9d0c04198b0b6",
+        "n_total": 24,
+        "n_quarantined": 22,
+        "n_open_shell": 0,
+        "admitted_to_v3_radicals": 0
+      }
+    },
+    "bh9_non_unimolecular": [],
+    "saved_quarantined_npz": {
+      "path": "/data/lhshen/rxnrlvr/frozen_v3/quarantined_cyclo70_bimolecular.npz",
+      "sha256": "7f09178703c6f5230b1759ead82c701fc5e1a2a392527f7dde35a349ce5e3cb1",
+      "bytes": 41558,
+      "n_records": 54
+    }
+  },
+  "splits": {
+    "dev_hypothesis_radicals": {
+      "path": "/data/lhshen/rxnrlvr/frozen_v3/dev_hypothesis_radicals.npz",
+      "sha256": "03c313ef763ca48317b4063dc72200fc03c75886a171c5f59f12aa4b1983d44d",
+      "bytes": 13293,
+      "n_records": 15,
+      "n_open_shell": 15,
+      "n_charged": 0,
+      "n_atoms_range": [
+        11,
+        31
+      ],
+      "elements": [
+        1,
+        6,
+        7,
+        8,
+        9,
+        16
+      ],
+      "n_unique_formulas": 13,
+      "n_unique_families": 1,
+      "family_counts": {
+        "bh9_01": 15
+      },
+      "dataset_counts": {
+        "BH9_refdata": 15
+      },
+      "r_elec_cond_populated": 15,
+      "single_ended_firewall_audit": {
+        "path": "/data/lhshen/rxnrlvr/frozen_v3/dev_hypothesis_radicals.npz",
+        "n_records": 15,
+        "forbidden_keys_present": [],
+        "has_any_populated_target": false,
+        "n_target_fields": 0,
+        "n_quarantined": 0,
+        "n_non_unimolecular": 0,
+        "n_closed_shell": 0,
+        "failures": [],
+        "firewall_pass": true
+      }
+    },
+    "v3_radical_rl_pool": {
+      "path": "/data/lhshen/rxnrlvr/frozen_v3/v3_radical_rl_pool.npz",
+      "sha256": "0138e93eceb5be0c56c30fd2a3a789fff025dd3b2aabf35d19dfcf5b6e6e1cf5",
+      "bytes": 24150,
+      "n_records": 47,
+      "n_open_shell": 47,
+      "n_charged": 0,
+      "n_atoms_range": [
+        9,
+        20
+      ],
+      "elements": [
+        1,
+        6,
+        7,
+        8
+      ],
+      "n_unique_formulas": 34,
+      "n_unique_families": 3,
+      "family_counts": {
+        "rdb7_rad:intra_r_add_endocyclic": 15,
+        "rdb7_rad:intra_r_add_exocyclic": 15,
+        "rdb7_rad:r_addition_multiplebond": 17
+      },
+      "dataset_counts": {
+        "rdb7_rad": 47
+      },
+      "r_elec_cond_populated": 47,
+      "single_ended_firewall_audit": {
+        "path": "/data/lhshen/rxnrlvr/frozen_v3/v3_radical_rl_pool.npz",
+        "n_records": 47,
+        "forbidden_keys_present": [],
+        "has_any_populated_target": false,
+        "n_target_fields": 0,
+        "n_quarantined": 0,
+        "n_non_unimolecular": 0,
+        "n_closed_shell": 0,
+        "failures": [],
+        "firewall_pass": true
+      }
+    },
+    "v3_radical_blind_test": {
+      "path": "/data/lhshen/rxnrlvr/frozen_v3/v3_radical_blind_test.npz",
+      "sha256": "76e2e174553b57836cc11f591d1cacbb7a679ab604a66ad199d7634331635720",
+      "bytes": 19106,
+      "n_records": 32,
+      "n_open_shell": 32,
+      "n_charged": 0,
+      "n_atoms_range": [
+        9,
+        20
+      ],
+      "elements": [
+        1,
+        6,
+        7,
+        8
+      ],
+      "n_unique_formulas": 23,
+      "n_unique_families": 3,
+      "family_counts": {
+        "rdb7_rad:intra_h_migration": 29,
+        "rdb7_rad:ketoenol": 2,
+        "rdb7_rad:r_addition_com": 1
+      },
+      "dataset_counts": {
+        "rdb7_rad": 32
+      },
+      "r_elec_cond_populated": 32,
+      "single_ended_firewall_audit": {
+        "path": "/data/lhshen/rxnrlvr/frozen_v3/v3_radical_blind_test.npz",
+        "n_records": 32,
+        "forbidden_keys_present": [],
+        "has_any_populated_target": false,
+        "n_target_fields": 0,
+        "n_quarantined": 0,
+        "n_non_unimolecular": 0,
+        "n_closed_shell": 0,
+        "failures": [],
+        "firewall_pass": true
+      }
+    }
+  },
+  "split_reaction_ids": {
+    "dev_hypothesis_radicals": [
+      "BH9_01_12TS",
+      "BH9_01_15TS",
+      "BH9_01_1TS",
+      "BH9_01_20TS",
+      "BH9_01_22TS",
+      "BH9_01_23TS",
+      "BH9_01_24TS",
+      "BH9_01_25TS",
+      "BH9_01_27TS",
+      "BH9_01_28TS",
+      "BH9_01_2TS",
+      "BH9_01_35TS",
+      "BH9_01_4TS",
+      "BH9_01_5TS",
+      "BH9_01_6TS"
+    ],
+    "v3_radical_rl_pool": [
+      "rdb7_rad_000000",
+      "rdb7_rad_000071",
+      "rdb7_rad_000084",
+      "rdb7_rad_000113",
+      "rdb7_rad_000136",
+      "rdb7_rad_000170",
+      "rdb7_rad_000187",
+      "rdb7_rad_000192",
+      "rdb7_rad_000222",
+      "rdb7_rad_000266",
+      "rdb7_rad_000270",
+      "rdb7_rad_000283",
+      "rdb7_rad_000312",
+      "rdb7_rad_000354",
+      "rdb7_rad_000362",
+      "rdb7_rad_000388",
+      "rdb7_rad_000398",
+      "rdb7_rad_000430",
+      "rdb7_rad_000436",
+      "rdb7_rad_000488",
+      "rdb7_rad_000509",
+      "rdb7_rad_000531",
+      "rdb7_rad_000564",
+      "rdb7_rad_000583",
+      "rdb7_rad_000597",
+      "rdb7_rad_000619",
+      "rdb7_rad_000729",
+      "rdb7_rad_000748",
+      "rdb7_rad_000773",
+      "rdb7_rad_000796",
+      "rdb7_rad_000820",
+      "rdb7_rad_000845",
+      "rdb7_rad_000877",
+      "rdb7_rad_000885",
+      "rdb7_rad_000914",
+      "rdb7_rad_000989",
+      "rdb7_rad_001026",
+      "rdb7_rad_001105",
+      "rdb7_rad_001118",
+      "rdb7_rad_001151",
+      "rdb7_rad_001167",
+      "rdb7_rad_001191",
+      "rdb7_rad_001209",
+      "rdb7_rad_001220",
+      "rdb7_rad_001262",
+      "rdb7_rad_001289",
+      "rdb7_rad_001351"
+    ],
+    "v3_radical_blind_test": [
+      "rdb7_rad_000031",
+      "rdb7_rad_000035",
+      "rdb7_rad_000050",
+      "rdb7_rad_000092",
+      "rdb7_rad_000104",
+      "rdb7_rad_000148",
+      "rdb7_rad_000180",
+      "rdb7_rad_000199",
+      "rdb7_rad_000243",
+      "rdb7_rad_000332",
+      "rdb7_rad_000374",
+      "rdb7_rad_000381",
+      "rdb7_rad_000458",
+      "rdb7_rad_000540",
+      "rdb7_rad_000546",
+      "rdb7_rad_000639",
+      "rdb7_rad_000666",
+      "rdb7_rad_000691",
+      "rdb7_rad_000716",
+      "rdb7_rad_000761",
+      "rdb7_rad_000858",
+      "rdb7_rad_000926",
+      "rdb7_rad_000944",
+      "rdb7_rad_000954",
+      "rdb7_rad_001004",
+      "rdb7_rad_001038",
+      "rdb7_rad_001063",
+      "rdb7_rad_001070",
+      "rdb7_rad_001087",
+      "rdb7_rad_001273",
+      "rdb7_rad_001294",
+      "rdb7_rad_001313"
+    ]
+  },
+  "excluded_counts": {
+    "excluded_family:bh9_03": 1,
+    "excluded_family:bh9_04": 23,
+    "overlap_dev:family": 30,
+    "overlap_dev:formula": 3
+  },
+  "excluded_by_reason": {
+    "excluded_family:bh9_03": [
+      "BH9_03_25TS"
+    ],
+    "excluded_family:bh9_04": [
+      "BH9_04_18TS",
+      "BH9_04_19TS",
+      "BH9_04_1TS",
+      "BH9_04_20TS",
+      "BH9_04_21TS",
+      "BH9_04_28TS",
+      "BH9_04_31TS",
+      "BH9_04_36TS",
+      "BH9_04_37TS",
+      "BH9_04_41TS",
+      "BH9_04_42TS",
+      "BH9_04_43TS",
+      "BH9_04_4TS",
+      "BH9_04_56TS",
+      "BH9_04_61TS",
+      "BH9_04_64TS",
+      "BH9_04_69TS",
+      "BH9_04_72TS",
+      "BH9_04_76TS",
+      "BH9_04_78TS",
+      "BH9_04_84TS",
+      "BH9_04_88TS",
+      "BH9_04_8TS"
+    ],
+    "overlap_dev:family": [
+      "BH9_01_10TS",
+      "BH9_01_11TS",
+      "BH9_01_13TS",
+      "BH9_01_14TS",
+      "BH9_01_16TS",
+      "BH9_01_17TS",
+      "BH9_01_18TS",
+      "BH9_01_19TS",
+      "BH9_01_21TS",
+      "BH9_01_26TS",
+      "BH9_01_29TS",
+      "BH9_01_30TS",
+      "BH9_01_31TS",
+      "BH9_01_32TS",
+      "BH9_01_33TS",
+      "BH9_01_34TS",
+      "BH9_01_36TS",
+      "BH9_01_37TS",
+      "BH9_01_38TS",
+      "BH9_01_39TS",
+      "BH9_01_3TS",
+      "BH9_01_40TS",
+      "BH9_01_41TS",
+      "BH9_01_42TS",
+      "BH9_01_43TS",
+      "BH9_01_44TS",
+      "BH9_01_45TS",
+      "BH9_01_47TS",
+      "BH9_01_7TS",
+      "BH9_01_8TS"
+    ],
+    "overlap_dev:formula": [
+      "rdb7_rad_000474",
+      "rdb7_rad_001249",
+      "rdb7_rad_001332"
+    ]
+  },
+  "four_way_zero_overlap_audit": {
+    "schema": "rxnrlvr-four-way-audit/v1",
+    "family_taxonomy": "default",
+    "covalent_scale": 1.25,
+    "splits": {
+      "world_a": {
+        "n_records": 8520,
+        "n_unique_ids": 8520,
+        "duplicate_reaction_ids": 0,
+        "duplicate_ids_sample": [],
+        "n_empty_ids": 0,
+        "n_unique_topology_keys": 1109,
+        "n_unique_parent_formulas": 171,
+        "n_unique_families": 171,
+        "n_open_shell": 0,
+        "n_closed_shell": 8520,
+        "n_charged": 0,
+        "n_bimolecular": 10,
+        "n_quarantined": 0,
+        "n_missing_family": 0,
+        "n_formula_mismatch": 0,
+        "n_invalid_state": 0,
+        "n_atoms_range": [
+          4,
+          23
+        ],
+        "elements": [
+          1,
+          6,
+          7,
+          8
+        ],
+        "families_counts_top": {
+          "t1x_closed_shell_formula:c4h7no": 373,
+          "t1x_closed_shell_formula:c4h8o2": 332,
+          "t1x_closed_shell_formula:c5h8o": 314,
+          "t1x_closed_shell_formula:c5h7no": 302,
+          "t1x_closed_shell_formula:c4h5no": 299,
+          "t1x_closed_shell_formula:c4h6o2": 285,
+          "t1x_closed_shell_formula:c5h10o": 253,
+          "t1x_closed_shell_formula:c5h8n2": 225,
+          "t1x_closed_shell_formula:c5h8o2": 218,
+          "t1x_closed_shell_formula:c5h9no": 218,
+          "t1x_closed_shell_formula:c4h7no2": 208,
+          "t1x_closed_shell_formula:c5h10o2": 202,
+          "t1x_closed_shell_formula:c6h10o": 202,
+          "t1x_closed_shell_formula:c4h6n2o": 186,
+          "t1x_closed_shell_formula:c6h8o": 181,
+          "t1x_closed_shell_formula:c6h12o": 180,
+          "t1x_closed_shell_formula:c3h4n2o": 174,
+          "t1x_closed_shell_formula:c3h5no2": 154,
+          "t1x_closed_shell_formula:c4h6n2": 154,
+          "t1x_closed_shell_formula:c4h5no2": 144,
+          "t1x_closed_shell_formula:c5h7n": 142,
+          "t1x_closed_shell_formula:c5h6o": 140,
+          "t1x_closed_shell_formula:c4h9no": 137,
+          "t1x_closed_shell_formula:c6h9n": 135,
+          "t1x_closed_shell_formula:c3h5n3": 124,
+          "t1x_closed_shell_formula:c5h6o2": 124,
+          "t1x_closed_shell_formula:c4h9no2": 100,
+          "t1x_closed_shell_formula:c3h6n2o": 94,
+          "t1x_closed_shell_formula:c4h8n2o": 89,
+          "t1x_closed_shell_formula:c5h11no": 80,
+          "t1x_closed_shell_formula:c4h8o": 74,
+          "t1x_closed_shell_formula:c5h5no": 72,
+          "t1x_closed_shell_formula:c3h5n3o": 71,
+          "t1x_closed_shell_formula:c3h7no2": 70,
+          "t1x_closed_shell_formula:c4h6o3": 69,
+          "t1x_closed_shell_formula:c4h10o2": 66,
+          "t1x_closed_shell_formula:c3h5no": 65,
+          "t1x_closed_shell_formula:c4h8o3": 64,
+          "t1x_closed_shell_formula:c6h10": 63,
+          "t1x_closed_shell_formula:c7h10": 61,
+          "t1x_closed_shell_formula:c4h7n3": 58,
+          "t1x_closed_shell_formula:c2h3n3o": 56,
+          "t1x_closed_shell_formula:c3h3no2": 55,
+          "t1x_closed_shell_formula:c2h4n4": 53,
+          "t1x_closed_shell_formula:c4h4n2o": 53,
+          "t1x_closed_shell_formula:c3h6o2": 52,
+          "t1x_closed_shell_formula:c4h5n3": 49,
+          "t1x_closed_shell_formula:c4h8n2": 49,
+          "t1x_closed_shell_formula:c3h4o3": 48,
+          "t1x_closed_shell_formula:c4h4o2": 47
+        }
+      },
+      "world_b": {
+        "n_records": 47,
+        "n_unique_ids": 47,
+        "duplicate_reaction_ids": 0,
+        "duplicate_ids_sample": [],
+        "n_empty_ids": 0,
+        "n_unique_topology_keys": 47,
+        "n_unique_parent_formulas": 34,
+        "n_unique_families": 3,
+        "n_open_shell": 47,
+        "n_closed_shell": 0,
+        "n_charged": 0,
+        "n_bimolecular": 0,
+        "n_quarantined": 0,
+        "n_missing_family": 0,
+        "n_formula_mismatch": 0,
+        "n_invalid_state": 0,
+        "n_atoms_range": [
+          9,
+          20
+        ],
+        "elements": [
+          1,
+          6,
+          7,
+          8
+        ],
+        "families_counts_top": {
+          "rdb7_rad:r_addition_multiplebond": 17,
+          "rdb7_rad:intra_r_add_endocyclic": 15,
+          "rdb7_rad:intra_r_add_exocyclic": 15
+        }
+      },
+      "world_c": {
+        "n_records": 32,
+        "n_unique_ids": 32,
+        "duplicate_reaction_ids": 0,
+        "duplicate_ids_sample": [],
+        "n_empty_ids": 0,
+        "n_unique_topology_keys": 32,
+        "n_unique_parent_formulas": 23,
+        "n_unique_families": 3,
+        "n_open_shell": 32,
+        "n_closed_shell": 0,
+        "n_charged": 0,
+        "n_bimolecular": 0,
+        "n_quarantined": 0,
+        "n_missing_family": 0,
+        "n_formula_mismatch": 0,
+        "n_invalid_state": 0,
+        "n_atoms_range": [
+          9,
+          20
+        ],
+        "elements": [
+          1,
+          6,
+          7,
+          8
+        ],
+        "families_counts_top": {
+          "rdb7_rad:intra_h_migration": 29,
+          "rdb7_rad:ketoenol": 2,
+          "rdb7_rad:r_addition_com": 1
+        }
+      },
+      "dev_hypothesis_radicals": {
+        "n_records": 15,
+        "n_unique_ids": 15,
+        "duplicate_reaction_ids": 0,
+        "duplicate_ids_sample": [],
+        "n_empty_ids": 0,
+        "n_unique_topology_keys": 15,
+        "n_unique_parent_formulas": 13,
+        "n_unique_families": 1,
+        "n_open_shell": 15,
+        "n_closed_shell": 0,
+        "n_charged": 0,
+        "n_bimolecular": 0,
+        "n_quarantined": 0,
+        "n_missing_family": 0,
+        "n_formula_mismatch": 0,
+        "n_invalid_state": 0,
+        "n_atoms_range": [
+          11,
+          31
+        ],
+        "elements": [
+          1,
+          6,
+          7,
+          8,
+          9,
+          16
+        ],
+        "families_counts_top": {
+          "bh9_01": 15
+        }
+      }
+    },
+    "pairwise": {
+      "world_a__vs__world_b": {
+        "n_left": 8520,
+        "n_right": 47,
+        "reaction_id_overlap": 0,
+        "overlapping_ids_sample": [],
+        "reactant_topology_overlap": 0,
+        "reactant_state_graph_overlap": 0,
+        "stored_reactant_graph_overlap": 0,
+        "reactant_graph_overlap": 0,
+        "overlapping_graph_keys_sample": [],
+        "parent_formula_overlap": 0,
+        "overlapping_formulas_sample": [],
+        "reaction_family_overlap": 0,
+        "overlapping_families_sample": [],
+        "zero_overlap_pass": true
+      },
+      "world_a__vs__world_c": {
+        "n_left": 8520,
+        "n_right": 32,
+        "reaction_id_overlap": 0,
+        "overlapping_ids_sample": [],
+        "reactant_topology_overlap": 0,
+        "reactant_state_graph_overlap": 0,
+        "stored_reactant_graph_overlap": 0,
+        "reactant_graph_overlap": 0,
+        "overlapping_graph_keys_sample": [],
+        "parent_formula_overlap": 0,
+        "overlapping_formulas_sample": [],
+        "reaction_family_overlap": 0,
+        "overlapping_families_sample": [],
+        "zero_overlap_pass": true
+      },
+      "world_a__vs__dev_hypothesis_radicals": {
+        "n_left": 8520,
+        "n_right": 15,
+        "reaction_id_overlap": 0,
+        "overlapping_ids_sample": [],
+        "reactant_topology_overlap": 0,
+        "reactant_state_graph_overlap": 0,
+        "stored_reactant_graph_overlap": 0,
+        "reactant_graph_overlap": 0,
+        "overlapping_graph_keys_sample": [],
+        "parent_formula_overlap": 0,
+        "overlapping_formulas_sample": [],
+        "reaction_family_overlap": 0,
+        "overlapping_families_sample": [],
+        "zero_overlap_pass": true
+      },
+      "world_b__vs__world_c": {
+        "n_left": 47,
+        "n_right": 32,
+        "reaction_id_overlap": 0,
+        "overlapping_ids_sample": [],
+        "reactant_topology_overlap": 0,
+        "reactant_state_graph_overlap": 0,
+        "stored_reactant_graph_overlap": 0,
+        "reactant_graph_overlap": 0,
+        "overlapping_graph_keys_sample": [],
+        "parent_formula_overlap": 0,
+        "overlapping_formulas_sample": [],
+        "reaction_family_overlap": 0,
+        "overlapping_families_sample": [],
+        "zero_overlap_pass": true
+      },
+      "world_b__vs__dev_hypothesis_radicals": {
+        "n_left": 47,
+        "n_right": 15,
+        "reaction_id_overlap": 0,
+        "overlapping_ids_sample": [],
+        "reactant_topology_overlap": 0,
+        "reactant_state_graph_overlap": 0,
+        "stored_reactant_graph_overlap": 0,
+        "reactant_graph_overlap": 0,
+        "overlapping_graph_keys_sample": [],
+        "parent_formula_overlap": 0,
+        "overlapping_formulas_sample": [],
+        "reaction_family_overlap": 0,
+        "overlapping_families_sample": [],
+        "zero_overlap_pass": true
+      },
+      "world_c__vs__dev_hypothesis_radicals": {
+        "n_left": 32,
+        "n_right": 15,
+        "reaction_id_overlap": 0,
+        "overlapping_ids_sample": [],
+        "reactant_topology_overlap": 0,
+        "reactant_state_graph_overlap": 0,
+        "stored_reactant_graph_overlap": 0,
+        "reactant_graph_overlap": 0,
+        "overlapping_graph_keys_sample": [],
+        "parent_formula_overlap": 0,
+        "overlapping_formulas_sample": [],
+        "reaction_family_overlap": 0,
+        "overlapping_families_sample": [],
+        "zero_overlap_pass": true
+      }
+    },
+    "checks": {
+      "all_pairwise_zero_id_overlap": true,
+      "all_pairwise_zero_graph_overlap": true,
+      "all_pairwise_zero_formula_overlap": true,
+      "all_pairwise_zero_family_overlap": true,
+      "zero_bimolecular_in_required_splits": true,
+      "zero_quarantined_in_required_splits": true,
+      "all_open_shell_in_required_splits": true,
+      "zero_duplicate_ids_within_splits": true,
+      "zero_missing_families_in_required_splits": true,
+      "zero_formula_mismatches_in_required_splits": true,
+      "zero_invalid_electronic_states": true,
+      "all_required_splits_non_empty": true
+    },
+    "failures": [],
+    "zero_leakage_pass": true
+  },
+  "reloaded_four_way_audit": {
+    "schema": "rxnrlvr-four-way-audit/v1",
+    "family_taxonomy": "default",
+    "covalent_scale": 1.25,
+    "splits": {
+      "world_a": {
+        "n_records": 8520,
+        "n_unique_ids": 8520,
+        "duplicate_reaction_ids": 0,
+        "duplicate_ids_sample": [],
+        "n_empty_ids": 0,
+        "n_unique_topology_keys": 1109,
+        "n_unique_parent_formulas": 171,
+        "n_unique_families": 171,
+        "n_open_shell": 0,
+        "n_closed_shell": 8520,
+        "n_charged": 0,
+        "n_bimolecular": 10,
+        "n_quarantined": 0,
+        "n_missing_family": 0,
+        "n_formula_mismatch": 0,
+        "n_invalid_state": 0,
+        "n_atoms_range": [
+          4,
+          23
+        ],
+        "elements": [
+          1,
+          6,
+          7,
+          8
+        ],
+        "families_counts_top": {
+          "t1x_closed_shell_formula:c4h7no": 373,
+          "t1x_closed_shell_formula:c4h8o2": 332,
+          "t1x_closed_shell_formula:c5h8o": 314,
+          "t1x_closed_shell_formula:c5h7no": 302,
+          "t1x_closed_shell_formula:c4h5no": 299,
+          "t1x_closed_shell_formula:c4h6o2": 285,
+          "t1x_closed_shell_formula:c5h10o": 253,
+          "t1x_closed_shell_formula:c5h8n2": 225,
+          "t1x_closed_shell_formula:c5h8o2": 218,
+          "t1x_closed_shell_formula:c5h9no": 218,
+          "t1x_closed_shell_formula:c4h7no2": 208,
+          "t1x_closed_shell_formula:c5h10o2": 202,
+          "t1x_closed_shell_formula:c6h10o": 202,
+          "t1x_closed_shell_formula:c4h6n2o": 186,
+          "t1x_closed_shell_formula:c6h8o": 181,
+          "t1x_closed_shell_formula:c6h12o": 180,
+          "t1x_closed_shell_formula:c3h4n2o": 174,
+          "t1x_closed_shell_formula:c3h5no2": 154,
+          "t1x_closed_shell_formula:c4h6n2": 154,
+          "t1x_closed_shell_formula:c4h5no2": 144,
+          "t1x_closed_shell_formula:c5h7n": 142,
+          "t1x_closed_shell_formula:c5h6o": 140,
+          "t1x_closed_shell_formula:c4h9no": 137,
+          "t1x_closed_shell_formula:c6h9n": 135,
+          "t1x_closed_shell_formula:c3h5n3": 124,
+          "t1x_closed_shell_formula:c5h6o2": 124,
+          "t1x_closed_shell_formula:c4h9no2": 100,
+          "t1x_closed_shell_formula:c3h6n2o": 94,
+          "t1x_closed_shell_formula:c4h8n2o": 89,
+          "t1x_closed_shell_formula:c5h11no": 80,
+          "t1x_closed_shell_formula:c4h8o": 74,
+          "t1x_closed_shell_formula:c5h5no": 72,
+          "t1x_closed_shell_formula:c3h5n3o": 71,
+          "t1x_closed_shell_formula:c3h7no2": 70,
+          "t1x_closed_shell_formula:c4h6o3": 69,
+          "t1x_closed_shell_formula:c4h10o2": 66,
+          "t1x_closed_shell_formula:c3h5no": 65,
+          "t1x_closed_shell_formula:c4h8o3": 64,
+          "t1x_closed_shell_formula:c6h10": 63,
+          "t1x_closed_shell_formula:c7h10": 61,
+          "t1x_closed_shell_formula:c4h7n3": 58,
+          "t1x_closed_shell_formula:c2h3n3o": 56,
+          "t1x_closed_shell_formula:c3h3no2": 55,
+          "t1x_closed_shell_formula:c2h4n4": 53,
+          "t1x_closed_shell_formula:c4h4n2o": 53,
+          "t1x_closed_shell_formula:c3h6o2": 52,
+          "t1x_closed_shell_formula:c4h5n3": 49,
+          "t1x_closed_shell_formula:c4h8n2": 49,
+          "t1x_closed_shell_formula:c3h4o3": 48,
+          "t1x_closed_shell_formula:c4h4o2": 47
+        }
+      },
+      "world_b": {
+        "n_records": 47,
+        "n_unique_ids": 47,
+        "duplicate_reaction_ids": 0,
+        "duplicate_ids_sample": [],
+        "n_empty_ids": 0,
+        "n_unique_topology_keys": 47,
+        "n_unique_parent_formulas": 34,
+        "n_unique_families": 3,
+        "n_open_shell": 47,
+        "n_closed_shell": 0,
+        "n_charged": 0,
+        "n_bimolecular": 0,
+        "n_quarantined": 0,
+        "n_missing_family": 0,
+        "n_formula_mismatch": 0,
+        "n_invalid_state": 0,
+        "n_atoms_range": [
+          9,
+          20
+        ],
+        "elements": [
+          1,
+          6,
+          7,
+          8
+        ],
+        "families_counts_top": {
+          "rdb7_rad:r_addition_multiplebond": 17,
+          "rdb7_rad:intra_r_add_endocyclic": 15,
+          "rdb7_rad:intra_r_add_exocyclic": 15
+        }
+      },
+      "world_c": {
+        "n_records": 32,
+        "n_unique_ids": 32,
+        "duplicate_reaction_ids": 0,
+        "duplicate_ids_sample": [],
+        "n_empty_ids": 0,
+        "n_unique_topology_keys": 32,
+        "n_unique_parent_formulas": 23,
+        "n_unique_families": 3,
+        "n_open_shell": 32,
+        "n_closed_shell": 0,
+        "n_charged": 0,
+        "n_bimolecular": 0,
+        "n_quarantined": 0,
+        "n_missing_family": 0,
+        "n_formula_mismatch": 0,
+        "n_invalid_state": 0,
+        "n_atoms_range": [
+          9,
+          20
+        ],
+        "elements": [
+          1,
+          6,
+          7,
+          8
+        ],
+        "families_counts_top": {
+          "rdb7_rad:intra_h_migration": 29,
+          "rdb7_rad:ketoenol": 2,
+          "rdb7_rad:r_addition_com": 1
+        }
+      },
+      "dev_hypothesis_radicals": {
+        "n_records": 15,
+        "n_unique_ids": 15,
+        "duplicate_reaction_ids": 0,
+        "duplicate_ids_sample": [],
+        "n_empty_ids": 0,
+        "n_unique_topology_keys": 15,
+        "n_unique_parent_formulas": 13,
+        "n_unique_families": 1,
+        "n_open_shell": 15,
+        "n_closed_shell": 0,
+        "n_charged": 0,
+        "n_bimolecular": 0,
+        "n_quarantined": 0,
+        "n_missing_family": 0,
+        "n_formula_mismatch": 0,
+        "n_invalid_state": 0,
+        "n_atoms_range": [
+          11,
+          31
+        ],
+        "elements": [
+          1,
+          6,
+          7,
+          8,
+          9,
+          16
+        ],
+        "families_counts_top": {
+          "bh9_01": 15
+        }
+      }
+    },
+    "pairwise": {
+      "world_a__vs__world_b": {
+        "n_left": 8520,
+        "n_right": 47,
+        "reaction_id_overlap": 0,
+        "overlapping_ids_sample": [],
+        "reactant_topology_overlap": 0,
+        "reactant_state_graph_overlap": 0,
+        "stored_reactant_graph_overlap": 0,
+        "reactant_graph_overlap": 0,
+        "overlapping_graph_keys_sample": [],
+        "parent_formula_overlap": 0,
+        "overlapping_formulas_sample": [],
+        "reaction_family_overlap": 0,
+        "overlapping_families_sample": [],
+        "zero_overlap_pass": true
+      },
+      "world_a__vs__world_c": {
+        "n_left": 8520,
+        "n_right": 32,
+        "reaction_id_overlap": 0,
+        "overlapping_ids_sample": [],
+        "reactant_topology_overlap": 0,
+        "reactant_state_graph_overlap": 0,
+        "stored_reactant_graph_overlap": 0,
+        "reactant_graph_overlap": 0,
+        "overlapping_graph_keys_sample": [],
+        "parent_formula_overlap": 0,
+        "overlapping_formulas_sample": [],
+        "reaction_family_overlap": 0,
+        "overlapping_families_sample": [],
+        "zero_overlap_pass": true
+      },
+      "world_a__vs__dev_hypothesis_radicals": {
+        "n_left": 8520,
+        "n_right": 15,
+        "reaction_id_overlap": 0,
+        "overlapping_ids_sample": [],
+        "reactant_topology_overlap": 0,
+        "reactant_state_graph_overlap": 0,
+        "stored_reactant_graph_overlap": 0,
+        "reactant_graph_overlap": 0,
+        "overlapping_graph_keys_sample": [],
+        "parent_formula_overlap": 0,
+        "overlapping_formulas_sample": [],
+        "reaction_family_overlap": 0,
+        "overlapping_families_sample": [],
+        "zero_overlap_pass": true
+      },
+      "world_b__vs__world_c": {
+        "n_left": 47,
+        "n_right": 32,
+        "reaction_id_overlap": 0,
+        "overlapping_ids_sample": [],
+        "reactant_topology_overlap": 0,
+        "reactant_state_graph_overlap": 0,
+        "stored_reactant_graph_overlap": 0,
+        "reactant_graph_overlap": 0,
+        "overlapping_graph_keys_sample": [],
+        "parent_formula_overlap": 0,
+        "overlapping_formulas_sample": [],
+        "reaction_family_overlap": 0,
+        "overlapping_families_sample": [],
+        "zero_overlap_pass": true
+      },
+      "world_b__vs__dev_hypothesis_radicals": {
+        "n_left": 47,
+        "n_right": 15,
+        "reaction_id_overlap": 0,
+        "overlapping_ids_sample": [],
+        "reactant_topology_overlap": 0,
+        "reactant_state_graph_overlap": 0,
+        "stored_reactant_graph_overlap": 0,
+        "reactant_graph_overlap": 0,
+        "overlapping_graph_keys_sample": [],
+        "parent_formula_overlap": 0,
+        "overlapping_formulas_sample": [],
+        "reaction_family_overlap": 0,
+        "overlapping_families_sample": [],
+        "zero_overlap_pass": true
+      },
+      "world_c__vs__dev_hypothesis_radicals": {
+        "n_left": 32,
+        "n_right": 15,
+        "reaction_id_overlap": 0,
+        "overlapping_ids_sample": [],
+        "reactant_topology_overlap": 0,
+        "reactant_state_graph_overlap": 0,
+        "stored_reactant_graph_overlap": 0,
+        "reactant_graph_overlap": 0,
+        "overlapping_graph_keys_sample": [],
+        "parent_formula_overlap": 0,
+        "overlapping_formulas_sample": [],
+        "reaction_family_overlap": 0,
+        "overlapping_families_sample": [],
+        "zero_overlap_pass": true
+      }
+    },
+    "checks": {
+      "all_pairwise_zero_id_overlap": true,
+      "all_pairwise_zero_graph_overlap": true,
+      "all_pairwise_zero_formula_overlap": true,
+      "all_pairwise_zero_family_overlap": true,
+      "zero_bimolecular_in_required_splits": true,
+      "zero_quarantined_in_required_splits": true,
+      "all_open_shell_in_required_splits": true,
+      "zero_duplicate_ids_within_splits": true,
+      "zero_missing_families_in_required_splits": true,
+      "zero_formula_mismatches_in_required_splits": true,
+      "zero_invalid_electronic_states": true,
+      "all_required_splits_non_empty": true
+    },
+    "failures": [],
+    "zero_leakage_pass": true
+  },
+  "electronic_feature_precompute": {
+    "skipped": false,
+    "n_computed": 79,
+    "n_records": 79,
+    "r_converged": 79,
+    "r_failed": 0,
+    "p_converged": 0,
+    "n_reused": 15
+  },
+  "resource_accounting": {
+    "ef_calls_consumed": 79,
+    "ef_call_cap": 7439,
+    "within_ef_cap": true,
+    "total_output_bytes": 98107,
+    "max_output_bytes": 2147483648,
+    "within_disk_cap": true,
+    "wall_sec": 307.979
+  },
+  "gate_failures": [],
+  "gate_v3_g0_data_pass": true
+}

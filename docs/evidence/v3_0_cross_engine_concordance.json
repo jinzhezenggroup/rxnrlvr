@@ -1,0 +1,68 @@
+{
+  "schema": "rxnrlvr-cross-engine-concordance/v1",
+  "issue": "#10 (V3-0 pilot post-hoc cross-engine concordance)",
+  "track_a_report": "/data/lhshen/rxnrlvr/runs/v3_0_pilot/v3_0_g4p_cost_pilot_36.json",
+  "track_b_report": "/data/lhshen/rxnrlvr/runs/v3_0_pilot/v3_0_gqc_pbe0_lanczos_1ts_06.json",
+  "track_a_method": "wb97x/def2-svp",
+  "track_b_method": "pbe0-d3(bj)/def2-svp",
+  "n_common_radicals": 1,
+  "n_pass_agree": 1,
+  "per_radical": [
+    {
+      "reaction_id": "BH9_01_1TS",
+      "track_a_passed": true,
+      "track_b_passed": true,
+      "pass_agree": true,
+      "ts_kabsch_rmsd_ang": 0.0062082638109592254,
+      "abs_d_nu1_cm1": 81.10273067841376,
+      "abs_d_nu2_cm1": 193.94735036050417,
+      "abs_d_barrier_fwd_kcal": 1.9582671074717437,
+      "abs_d_reaction_energy_kcal": 0.2583319968815787,
+      "track_a_calls": 46,
+      "track_b_calls": 68,
+      "track_a_wall_sec": 179.47,
+      "track_b_wall_sec": 187.55,
+      "speedup_a_over_b": 0.957
+    }
+  ],
+  "assembled_utc": "2026-12-18T09:05:00Z",
+  "repo_commit": "61a2609",
+  "true_cold_cache_comparison": {
+    "reaction_id": "BH9_01_1TS",
+    "formula": "C4H7",
+    "n_atoms": 11,
+    "track_a": {
+      "source_jobs": [
+        7005,
+        7012
+      ],
+      "method": "wb97x/def2-svp",
+      "hessian_method": "analytic_gpu4pyscf_uks",
+      "cold_cache_calls": 48,
+      "call_breakdown": "44 force + 4 analytic Hessians (2 TS + 2 R/P)",
+      "cold_cache_wall_sec": 485.0,
+      "raw_7005_plus_7012_wall_sec": 476.12,
+      "mean_sec_per_ef_call": 8.6,
+      "mean_sec_per_hessian_call": 36.63
+    },
+    "track_b": {
+      "source_jobs": [
+        7015,
+        7018
+      ],
+      "method": "pbe0-d3(bj)/def2-svp",
+      "hessian_method": "lanczos_fd_hvp_m12_unseeded",
+      "cold_cache_calls": 140,
+      "call_breakdown": "140 force calls (96 Lanczos FD-HVP [4x24] + 9 OptTS + 35 R/P descent)",
+      "cold_cache_wall_sec": 557.0,
+      "mean_sec_per_ef_call": 3.98
+    },
+    "per_call_ef_speedup_b_over_a": 2.16,
+    "end_to_end_speedup_b_over_a": 0.88,
+    "notes": [
+      "abs_d_nu1_cm1 (81.10 cm^-1: -707.23 vs -626.13 cm^-1) reflects the genuine functional difference between wB97X and PBE0-D3(BJ), consistent with the ~2.0 kcal/mol barrier difference (9.93 vs 7.98 kcal/mol fwd; 13.59 vs 11.38 kcal/mol rev).",
+      "abs_d_nu2_cm1 (193.95 cm^-1: +272.51 vs +466.46 cm^-1) reflects Cauchy-interlacing upward bias of unseeded m=12 standard Lanczos on the interior low-frequency positive mode.",
+      "Raw speedup_a_over_b (0.957) in per_radical compares cached incremental wall times (179.47s vs 187.55s); true cold-cache end-to-end is ~485s (Track A) vs ~557s (Track B)."
+    ]
+  }
+}

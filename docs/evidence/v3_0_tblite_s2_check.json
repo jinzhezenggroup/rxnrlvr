@@ -1,0 +1,65 @@
+{
+  "schema": "rxnrlvr-evidence/v3",
+  "issue": "#10 item 3 (tblite real <S^2> check)",
+  "host": "node2",
+  "python": "3.10.19",
+  "repo_commit": "unknown",
+  "electronic_temperature_k": 300.0,
+  "ef_calls_consumed": 4,
+  "probes": [
+    {
+      "label": "H2O_singlet_eq",
+      "charge": 0.0,
+      "uhf": 0,
+      "converged": true,
+      "energy_eh": -5.070369821863052,
+      "s2_expectation": 0.0,
+      "exact_s2": 0.0,
+      "spin_contamination": 0.0,
+      "s2_warning": null,
+      "error": null
+    },
+    {
+      "label": "OH_doublet_eq",
+      "charge": 0.0,
+      "uhf": 1,
+      "converged": true,
+      "energy_eh": -4.443205808108092,
+      "s2_expectation": 0.7530786115979344,
+      "exact_s2": 0.75,
+      "spin_contamination": 0.003078611597934433,
+      "s2_warning": null,
+      "error": null
+    },
+    {
+      "label": "OH_doublet_stretched",
+      "charge": 0.0,
+      "uhf": 1,
+      "converged": true,
+      "energy_eh": -4.3127269038730045,
+      "s2_expectation": 0.9506748928743622,
+      "exact_s2": 0.75,
+      "spin_contamination": 0.20067489287436224,
+      "s2_warning": null,
+      "error": null
+    },
+    {
+      "label": "CH3_doublet_eq",
+      "charge": 0.0,
+      "uhf": 1,
+      "converged": true,
+      "energy_eh": -3.5768161028836554,
+      "s2_expectation": 0.7614150685680952,
+      "exact_s2": 0.75,
+      "spin_contamination": 0.011415068568095155,
+      "s2_warning": null,
+      "error": null
+    }
+  ],
+  "h2o_exact_zero": true,
+  "open_shell_all_finite_no_warn": true,
+  "open_shell_differs_from_ideal_exact_s2": true,
+  "oh_stretched_gt_eq": true,
+  "pass": true,
+  "wall_sec": 0.01
+}

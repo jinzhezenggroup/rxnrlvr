@@ -1,0 +1,276 @@
+{
+  "schema": "rxnrlvr-gate-g0-ledger/v3",
+  "issue": "#10 (Gate V3-G0)",
+  "milestone": "v3: Self-Improving Physical Search (A-F MDE)",
+  "created_utc": "2026-12-18T09:05:00Z",
+  "repo_commit": "61a2609",
+  "gate_v3_g0_technical_checks_pass": true,
+  "capacity_decision_required_before_v3_1": true,
+  "capacity_decision_summary": "Track A (GPU4PySCF wB97X/def2-SVP, analytic Hessian) supports 63-70 unique candidates / 3,200 calls (~9.2-9.8 GPU-h at 11-14at, ~10.5-15.0 GPU-h scaled to RDB7-Rad N=9-20 <= 18.0 GPU-h). Track B (GenerativeQC 0.1.0+cu129 PBE0-D3(BJ)/def2-SVP, pure-CUDA Lanczos m=12) supports 22 unique candidates (25-29 with GFN2-seeded m=8-10) / 3,200 calls (~3.5 / 10.0 GPU-h), or ~70 if rebuilt from source with -DGENERATIVEQC_ENABLE_HESSIAN_AOT_LEAVES=ON.",
+  "budgets": {
+    "online_ef": {
+      "spent": 89,
+      "cap": 7446,
+      "remaining": 7357,
+      "breakdown": {
+        "pre_job_scout": 3,
+        "job_7000_tblite_s2": 4,
+        "job_7010_freeze_v3": 82
+      }
+    },
+    "track_a_dft_gpu4pyscf": {
+      "calls_spent": 256,
+      "calls_cap": 430,
+      "calls_remaining": 174,
+      "gpu_sec": 2085.9,
+      "gpu_hours_spent": 0.579,
+      "gpu_hours_cap": 4.0,
+      "breakdown_calls": {
+        "7002": 110,
+        "7005": 102,
+        "7012": 44
+      }
+    },
+    "track_b_dft_generativeqc": {
+      "calls_spent": 381,
+      "calls_cap": 430,
+      "calls_remaining": 49,
+      "gpu_sec": 1428.2,
+      "gpu_hours_spent": 0.397,
+      "gpu_hours_cap": 2.0,
+      "breakdown_calls": {
+        "7001": 66,
+        "7004": 34,
+        "7009": 34,
+        "7011": 74,
+        "7014": 2,
+        "7015": 126,
+        "7018": 45
+      }
+    },
+    "disk": {
+      "rxnrlvr_data_dir": "/data/lhshen/rxnrlvr",
+      "rxnrlvr_data_used": "262M",
+      "cap": "2 GiB",
+      "envs_dir_used": "4.1G"
+    }
+  },
+  "jobs_7000_to_7018": [
+    {
+      "job_id": 7000,
+      "run_id": "rxnrlvr-v30-tests-01",
+      "commit": "04fb1b4",
+      "track": "cpu",
+      "state": "COMPLETED",
+      "exit_code": "0:0",
+      "ef_calls": 4,
+      "dft_calls": 0,
+      "gpu_sec": 0.0,
+      "summary": "static PASS, 50/50 pytest, tblite <S^2> PASS (4 E/F), BH9 dry-run, se3d_seed0.pt schema"
+    },
+    {
+      "job_id": 7001,
+      "run_id": "rxnrlvr-v30-pilot-gqc-01",
+      "commit": "04fb1b4",
+      "track": "generativeqc",
+      "state": "COMPLETED",
+      "exit_code": "0:0",
+      "ef_calls": 0,
+      "dft_calls": 66,
+      "gpu_sec": 41.2,
+      "summary": "wb97x/def2-svp probe: rks FD PASS, uks NotImplementedError, CPU Hessian 128 MiB MemoryError"
+    },
+    {
+      "job_id": 7002,
+      "run_id": "rxnrlvr-v30-pilot-g4p-01",
+      "commit": "04fb1b4",
+      "track": "gpu4pyscf",
+      "state": "COMPLETED",
+      "exit_code": "0:0",
+      "ef_calls": 0,
+      "dft_calls": 110,
+      "gpu_sec": 546.7,
+      "summary": "wb97x/def2-svp: fd 4/4 PASS, hessian gr=True 2/2 PASS (0.810/1.652 cm^-1), gr=False cost_pilot failed"
+    },
+    {
+      "job_id": 7003,
+      "run_id": "rxnrlvr-v30-tests-02",
+      "commit": "1fec580",
+      "track": "cpu",
+      "state": "FAILED",
+      "exit_code": "1:0",
+      "ef_calls": 0,
+      "dft_calls": 0,
+      "gpu_sec": 0.0,
+      "summary": "static PASS, 77/77 pytest, se3d_seed0.pt A/D1/F load OK; inline ODE snippet missing device='cpu'"
+    },
+    {
+      "job_id": 7004,
+      "run_id": "rxnrlvr-v30-pilot-gqc-02",
+      "commit": "1fec580",
+      "track": "generativeqc",
+      "state": "COMPLETED",
+      "exit_code": "0:0",
+      "ef_calls": 0,
+      "dft_calls": 34,
+      "gpu_sec": 98.9,
+      "summary": "wb97m-v/def2-svp: 32/32 CUDA forces PASS (warm=2.56s); CPU Hessian hit max_nonlocal_pairs (VV10)"
+    },
+    {
+      "job_id": 7005,
+      "run_id": "rxnrlvr-v30-pilot-g4p-02",
+      "commit": "1fec580",
+      "track": "gpu4pyscf",
+      "state": "COMPLETED",
+      "exit_code": "0:0",
+      "ef_calls": 0,
+      "dft_calls": 102,
+      "gpu_sec": 1080.2,
+      "summary": "wb97x/def2-svp cost_pilot gr=True conn=16: 3/3 TS+one_R+P converged, all 3 stopped at r_grms 4.17-4.34 mEh"
+    },
+    {
+      "job_id": 7006,
+      "run_id": "rxnrlvr-v30-tests-03",
+      "commit": "1fec580",
+      "track": "cpu",
+      "state": "COMPLETED",
+      "exit_code": "0:0",
+      "ef_calls": 0,
+      "dft_calls": 0,
+      "gpu_sec": 0.0,
+      "summary": "se3d_seed0.pt bit-exact ODE parity (0.000e+00), RDB7-Rad convert (82/58), Option I dry-run PASS"
+    },
+    {
+      "job_id": 7009,
+      "run_id": "rxnrlvr-v30-pilot-gqc-03",
+      "commit": "f771285",
+      "track": "generativeqc",
+      "state": "COMPLETED",
+      "exit_code": "0:0",
+      "ef_calls": 0,
+      "dft_calls": 34,
+      "gpu_sec": 27.1,
+      "summary": "pbe0-d3(bj)/def2-svp: native_cpu_so=True, 32/32 CUDA forces PASS (warm=0.686s); numeric_budget 16<32 GiB"
+    },
+    {
+      "job_id": 7010,
+      "run_id": "rxnrlvr-v30-freeze-01",
+      "commit": "f771285",
+      "track": "cpu",
+      "state": "COMPLETED",
+      "exit_code": "0:0",
+      "ef_calls": 82,
+      "dft_calls": 0,
+      "gpu_sec": 0.0,
+      "summary": "Formal frozen_v3/ freeze: Option I 47p B / 32p C / 15p dev15 (79 E/F) + 10p BH9_04 OOD (3 E/F) + 54p CYCLO70 quarantine"
+    },
+    {
+      "job_id": 7011,
+      "run_id": "rxnrlvr-v30-pilot-gqc-04",
+      "commit": "f771285",
+      "track": "generativeqc",
+      "state": "CANCELLED",
+      "exit_code": "0:15",
+      "ef_calls": 0,
+      "dft_calls": 74,
+      "gpu_sec": 602.0,
+      "summary": "pbe0-d3(bj)/def2-svp: hessian 2/2 PASS (0.040/0.022 cm^-1), fd 4/4 PASS (warm=0.479s); cancelled during Stage 3 1-core CPU Hessian"
+    },
+    {
+      "job_id": 7012,
+      "run_id": "rxnrlvr-v30-pilot-g4p-03",
+      "commit": "f771285",
+      "track": "gpu4pyscf",
+      "state": "COMPLETED",
+      "exit_code": "0:0",
+      "ef_calls": 0,
+      "dft_calls": 44,
+      "gpu_sec": 459.0,
+      "summary": "wb97x/def2-svp cost_pilot gr=True conn=36: 2/3 PASSED (BH9_01_1TS, BH9_01_4TS); BH9_01_2TS actively descending"
+    },
+    {
+      "job_id": 7013,
+      "run_id": "rxnrlvr-v30-gqc-cpuh-01",
+      "commit": "f771285",
+      "track": "cpu",
+      "state": "FAILED",
+      "exit_code": "1:0",
+      "ef_calls": 0,
+      "dft_calls": 0,
+      "gpu_sec": 0.0,
+      "summary": "Aborted <1s (extra mol_id kwarg in inline probe); 0 calls"
+    },
+    {
+      "job_id": 7014,
+      "run_id": "rxnrlvr-v30-gqc-cpuh-02",
+      "commit": "f771285",
+      "track": "generativeqc_cpu",
+      "state": "FAILED",
+      "exit_code": "124:0",
+      "ef_calls": 0,
+      "dft_calls": 2,
+      "gpu_sec": 0.0,
+      "summary": "0-GPU probe: CPU E/F 7.03s (8.44 eff threads); BH9_01_1TS CPU Hessian timed out >1193s at ~1.05 eff cores"
+    },
+    {
+      "job_id": 7015,
+      "run_id": "rxnrlvr-v30-pilot-gqc-05",
+      "commit": "42c53b1",
+      "track": "generativeqc",
+      "state": "COMPLETED",
+      "exit_code": "0:0",
+      "ef_calls": 0,
+      "dft_calls": 126,
+      "gpu_sec": 470.0,
+      "summary": "Pure-CUDA Lanczos m=12: Stage A 2/2 PASS (0.116/0.697 cm^-1); BH9_01_1TS caught endpoint_r_not_minimum (-551.19 cm^-1)"
+    },
+    {
+      "job_id": 7018,
+      "run_id": "rxnrlvr-v30-pilot-gqc-06",
+      "commit": "61a2609",
+      "track": "generativeqc",
+      "state": "COMPLETED",
+      "exit_code": "0:0",
+      "ef_calls": 0,
+      "dft_calls": 45,
+      "gpu_sec": 189.0,
+      "summary": "BH9_01_1TS PASSED=True (1/1) after 599de9f ridge-escape guard (95 cache hits, 45 new calls)"
+    }
+  ],
+  "excluded_other_user_job_ids_in_range": [
+    7007,
+    7008,
+    7016,
+    7017
+  ],
+  "frozen_v3_artifacts_n2": {
+    "dev_hypothesis_radicals.npz": {
+      "n_records": 15,
+      "sha256": "03c313ef763ca48317b4063dc72200fc03c75886a171c5f59f12aa4b1983d44d"
+    },
+    "v3_radical_rl_pool.npz": {
+      "n_records": 47,
+      "sha256": "0138e93eceb5be0c56c30fd2a3a789fff025dd3b2aabf35d19dfcf5b6e6e1cf5"
+    },
+    "v3_radical_blind_test.npz": {
+      "n_records": 32,
+      "sha256": "76e2e174553b57836cc11f591d1cacbb7a679ab604a66ad199d7634331635720"
+    },
+    "v3_bh9_04_external_ood.npz": {
+      "n_records": 10,
+      "sha256": "30c7443ddb575d91c6cf9a62470f5092397e9a1be004a453eed053e40a88c03f"
+    },
+    "quarantined_cyclo70_bimolecular.npz": {
+      "n_records": 54,
+      "sha256": "7f09178703c6f5230b1759ead82c701fc5e1a2a392527f7dde35a349ce5e3cb1"
+    }
+  },
+  "archived_repo_files_sha256": {
+    "manifests/v3_radical_splits_v1.json": "f5e8250f2d461ac9a5b5b03fa50ed1177220e0352b1eacb53f01d77eb1cee20b",
+    "manifests/v3_bh9_04_external_ood_manifest.json": "158824a6f3917b41b6ac31d914be286e7bbf895ac2e571eda5c67596781de7d6",
+    "docs/evidence/v3_0_tblite_s2_check.json": "415e9622015d1dc530674c6525c279ee10647b406246b3b25bbc9a4e28c1c741",
+    "docs/evidence/v3_0_cross_engine_concordance.json": "de7ea77df8d16ee98e104431606e5be352ff3b38dc1a4b92cdf61ed740c054b5",
+    "docs/evidence/v3_0_cost_pilot_gpu4pyscf.json": "f6fecbc8aa33d546ef5aff3455e23309c125133474bdf6278cba0c68261e88d1",
+    "docs/evidence/v3_0_cost_pilot_generativeqc.json": "b344e83b4e270a4422fbe56e3427930eeafb5fd548258d56ebcca0f9dd2db89c"
+  }
+}

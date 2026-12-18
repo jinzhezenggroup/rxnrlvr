@@ -1,0 +1,945 @@
+{
+  "schema": "rxnrlvr-evidence/v3",
+  "issue": "#10 (Gate V3-G0 dual-engine DFT qualification & cost pilot \u2014 Track B canonical)",
+  "track": "generativeqc",
+  "engine_track": "generativeqc",
+  "fixed_v3_method": "pbe0-d3(bj)/def2-svp",
+  "s2_expectation_exposed_for_open_shell": false,
+  "assembled_utc": "2026-12-18T09:05:00Z",
+  "host": "node2",
+  "python": "3.11.17",
+  "repo_commit": "61a2609",
+  "dispatched_commits": {
+    "7001": "04fb1b4",
+    "7004": "1fec580",
+    "7009": "f771285",
+    "7011": "f771285",
+    "7014": "f771285",
+    "7015": "42c53b1",
+    "7018": "61a2609"
+  },
+  "stage_requested": "all (assembled from 7011 fd+cpu_hessian, 7015 lanczos_hessian, and 7018 lanczos cost_pilot)",
+  "cross_fallback_allowed": false,
+  "capability_aborted": false,
+  "budget_exhausted": false,
+  "boolean_normalization_note": "7015 and 7018 were generated with fixed _json_sanitize (real JSON booleans). Legacy 0/1 integer booleans in 7011 (fd_04, hess_04) and capability probe (7009) were restored to strict JSON booleans.",
+  "provenance": {
+    "engine_track": "generativeqc",
+    "engine_name": "generativeqc_cuda_pbe0-d3(bj)_def2-svp",
+    "method": "pbe0-d3(bj)/def2-svp",
+    "rks_method": "pbe0-d3(bj)-rks",
+    "uks_method": "pbe0-d3(bj)-uks",
+    "basis": "def2-svp",
+    "basis_representation": "spherical",
+    "device": "cuda",
+    "second_order_device": null,
+    "device_id": 0,
+    "density_fitting": "none",
+    "precision": "fp64",
+    "max_iterations": 120,
+    "energy_tolerance": 1e-08,
+    "density_tolerance": null,
+    "force_uks": false,
+    "use_prepare_batch": true,
+    "cache_dir": "/data/lhshen/rxnrlvr/runs/v3_0_pilot/cache_generativeqc_pbe0_d3bj",
+    "artifact_cache_dir": "/data/lhshen/rxnrlvr/runs/v3_0_pilot/cache_generativeqc_pbe0_d3bj/gqc_artifacts",
+    "second_order_budgets_bytes": {
+      "grid_budget_bytes": 8589934592,
+      "integral_budget_bytes": 4294967296,
+      "output_budget_bytes": 1073741824,
+      "response_budget_bytes": 4294967296,
+      "numeric_budget_bytes": 4294967296,
+      "max_nonlocal_pairs": null,
+      "max_eri_primitives": null,
+      "max_map_terms": null,
+      "block_size": null
+    },
+    "version": "0.1.0+cu129",
+    "executed_backends_seen": [
+      "cuda"
+    ],
+    "capability_metadata": {
+      "rks": {
+        "method": "pbe0-d3(bj)-rks",
+        "family": "density_functional",
+        "available": true,
+        "supports_batch": true,
+        "supported_properties": [
+          "energy",
+          "forces"
+        ],
+        "supported_second_order": [],
+        "device": "cuda"
+      },
+      "uks": {
+        "method": "pbe0-d3(bj)-uks",
+        "family": "density_functional",
+        "available": true,
+        "supports_batch": true,
+        "supported_properties": [
+          "energy",
+          "forces"
+        ],
+        "supported_second_order": [],
+        "device": "cuda"
+      }
+    },
+    "cross_fallback_allowed": false
+  },
+  "capability_probe": {
+    "cuda_only_7018": {
+      "rks": {
+        "ok": true,
+        "method": "pbe0-d3(bj)-rks",
+        "family": "density_functional",
+        "available": true,
+        "supports_batch": true,
+        "supported_properties": [
+          "energy",
+          "forces"
+        ],
+        "supported_second_order": [],
+        "device": "cuda"
+      },
+      "uks": {
+        "ok": true,
+        "method": "pbe0-d3(bj)-uks",
+        "family": "density_functional",
+        "available": true,
+        "supports_batch": true,
+        "supported_properties": [
+          "energy",
+          "forces"
+        ],
+        "supported_second_order": [],
+        "device": "cuda"
+      }
+    },
+    "hybrid_cuda_cpu_7009": {
+      "rks": {
+        "ok": true,
+        "method": "pbe0-d3(bj)-rks",
+        "family": "density_functional",
+        "available": true,
+        "supports_batch": true,
+        "supported_properties": [
+          "energy",
+          "forces"
+        ],
+        "supported_second_order": [],
+        "device": "cuda"
+      },
+      "rks_cpu": {
+        "ok": true,
+        "method": "pbe0-d3(bj)-rks",
+        "family": "density_functional",
+        "available": true,
+        "supports_batch": true,
+        "supported_properties": [
+          "energy",
+          "forces"
+        ],
+        "supported_second_order": [
+          "hessian",
+          "hvp"
+        ],
+        "device": "cpu"
+      },
+      "uks": {
+        "ok": true,
+        "method": "pbe0-d3(bj)-uks",
+        "family": "density_functional",
+        "available": true,
+        "supports_batch": true,
+        "supported_properties": [
+          "energy",
+          "forces"
+        ],
+        "supported_second_order": [],
+        "device": "cuda"
+      },
+      "uks_cpu": {
+        "ok": true,
+        "method": "pbe0-d3(bj)-uks",
+        "family": "density_functional",
+        "available": true,
+        "supports_batch": true,
+        "supported_properties": [
+          "energy",
+          "forces"
+        ],
+        "supported_second_order": [
+          "hessian",
+          "hvp"
+        ],
+        "device": "cpu"
+      }
+    }
+  },
+  "capability_boundaries_tested": {
+    "wheel": "generativeqc-0.1.0+cu129-py3-none-manylinux_2_28_x86_64.whl",
+    "wb97x_uks_cuda_forces": {
+      "job_id": 7001,
+      "supported": false,
+      "error": "NotImplementedError: automatic CUDA forces require a packaged native stationary profile and an admitted all-electron FP64 basis/context for every item",
+      "note": "wb97x is absent from STATIONARY_AOT_BUILD_PROFILES in v0.1.0+cu129; wb97x-rks succeeded (6.21e-6, 3.22e-7 Eh/bohr) while wb97x-uks failed pre-SCF (0.056s). Zero cross-fallback honored."
+    },
+    "wb97m_v_cpu_analytic_hessian": {
+      "job_id": 7004,
+      "cuda_forces_supported": true,
+      "cuda_forces_note": "32/32 wb97m-v & wb97m-v-uks CUDA analytic forces succeeded (cold=4.92s, warm=2.56s).",
+      "cpu_hessian_feasible": false,
+      "error": "ValueError: VV10 second-order work exceeds max_nonlocal_pairs (default 16,777,216) after clearing 128 MiB grid_budget_bytes default.",
+      "note": "Wheel audit confirmed _nonlocal_partials runs a single-threaded pure-Python double loop over 64x64 tiles on the full SCF grid (pairs=count^2 -> 3.6e9-3.2e10 pairs, ~1e8-1e9 tiles/Hessian for N=11-15), infeasible on 64 CPUs."
+    },
+    "pbe0_d3bj_cpu_analytic_hessian_scaling": {
+      "job_ids": [
+        7011,
+        7014
+      ],
+      "small_mol_accurate": true,
+      "small_mol_note": "OH_doublet_eq 0.040 cm^-1 (17.64s), H2O_singlet_eq 0.022 cm^-1 (25.36s).",
+      "medium_mol_feasible_single_job": false,
+      "error": "timeout 1200 (ExitCode=124) on 11-atom C4H7* BH9_01_1TS (>1,193s).",
+      "note": "Runs at ~1.05 effective CPU cores even with OMP=OPENBLAS=MKL_NUM_THREADS=32 (v0.1.0+cu129 wheel has no OpenMP for linked native CPU KS Hessian and no runtime CPU thread env var; CPU E/F took 7.03s at 8.44 eff threads)."
+    },
+    "cuda_aot_hessian_leaves": {
+      "present_in_v0_1_0_cu129_wheel": false,
+      "supported_second_order_cuda": [],
+      "note": "Build-time opt-in ONLY (-DGENERATIVEQC_ENABLE_HESSIAN_AOT_LEAVES=ON, default OFF; C++20/CUDA 20, CUDAToolkit >= 12.9). Not shipped in any GitHub release asset of v0.1.0. Pure-CUDA calls fail closed with 0 calls."
+    }
+  },
+  "accounting": {
+    "engine_track": "generativeqc",
+    "engine_name": "generativeqc_cuda_pbe0-d3(bj)_def2-svp",
+    "total_calls": 45,
+    "n_energy_calls": 0,
+    "n_force_calls": 45,
+    "n_hessian_calls": 0,
+    "n_hvp_calls": 0,
+    "hessian_call_weight": 1,
+    "hvp_call_weight": 1,
+    "n_cache_hits": 95,
+    "n_failures": 0,
+    "n_warm_starts": 42,
+    "n_cold_starts": 3,
+    "sp_gpu_sec": 186.503567,
+    "hessian_gpu_sec": 0.0,
+    "hvp_gpu_sec": 0.0,
+    "total_gpu_sec": 186.503567,
+    "cold_call_sec": 2.273442,
+    "warm_call_sec_mean": 4.187048,
+    "max_calls": 94,
+    "max_hessian_calls": null,
+    "max_hvp_calls": null,
+    "remaining_calls": 49,
+    "prior_track_calls_spent": 336,
+    "cumulative_track_calls": 381
+  },
+  "accounting_cumulative": {
+    "total_dft_calls": 381,
+    "issue_10_call_cap": 430,
+    "remaining_calls": 49,
+    "total_gpu_sec_slurm": 1428.2,
+    "total_gpu_hours": 0.397,
+    "issue_10_gpu_hour_cap": 2.0,
+    "per_job": [
+      {
+        "job_id": 7001,
+        "run_id": "rxnrlvr-v30-pilot-gqc-01",
+        "commit": "04fb1b4",
+        "method": "wb97x/def2-svp",
+        "total_calls": 66,
+        "breakdown": "34 fd + 32 hessian",
+        "gpu_sec": 41.2,
+        "note": "wb97x-rks FD PASS; wb97x-uks NotImplementedError; CPU Hessian 128 MiB MemoryError."
+      },
+      {
+        "job_id": 7004,
+        "run_id": "rxnrlvr-v30-pilot-gqc-02",
+        "commit": "1fec580",
+        "method": "wb97m-v/def2-svp",
+        "total_calls": 34,
+        "breakdown": "32 CUDA force (cached) + 2 CPU hessian",
+        "gpu_sec": 98.9,
+        "note": "32/32 wb97m-v/wb97m-v-uks CUDA forces PASS (warm=2.56s); CPU Hessian hit max_nonlocal_pairs (VV10)."
+      },
+      {
+        "job_id": 7009,
+        "run_id": "rxnrlvr-v30-pilot-gqc-03",
+        "commit": "f771285",
+        "method": "pbe0-d3(bj)/def2-svp",
+        "total_calls": 34,
+        "breakdown": "32 CUDA force (cached) + 2 CPU hessian",
+        "gpu_sec": 27.1,
+        "note": "32/32 CUDA forces PASS (warm=0.686s); CPU Hessian failed reservation check (grid 24 + integral 8 > numeric 16 GiB)."
+      },
+      {
+        "job_id": 7011,
+        "run_id": "rxnrlvr-v30-pilot-gqc-04",
+        "commit": "f771285",
+        "method": "pbe0-d3(bj)/def2-svp",
+        "total_calls": 74,
+        "breakdown": "2 CPU hessian + 70 CUDA fd + 1 BH9_01_1TS CUDA SP + 1 aborted CPU hessian",
+        "gpu_sec": 602.0,
+        "note": "Stage 1 hessian 2/2 PASS (0.040/0.022 cm^-1); Stage 2 fd 4/4 PASS (warm=0.479s); cancelled during Stage 3 1-core CPU Hessian (~8.5m)."
+      },
+      {
+        "job_id": 7014,
+        "run_id": "rxnrlvr-v30-gqc-cpuh-02",
+        "commit": "f771285",
+        "method": "pbe0-d3(bj)/def2-svp",
+        "total_calls": 2,
+        "breakdown": "1 CPU E/F (cached, 7.03s) + 1 timed-out CPU hessian (>1193s)",
+        "gpu_sec": 0.0,
+        "note": "0-GPU probe (32 CPUs, OMP=OPENBLAS=MKL=32); confirmed single-core (~1.05 eff threads) CPU Hessian exceeds 1200s on 11-atom C4H7*."
+      },
+      {
+        "job_id": 7015,
+        "run_id": "rxnrlvr-v30-pilot-gqc-05",
+        "commit": "42c53b1",
+        "method": "pbe0-d3(bj)/def2-svp",
+        "total_calls": 126,
+        "breakdown": "8 lanczos_hess_05 + 118 lanczos_1ts_05",
+        "gpu_sec": 470.0,
+        "note": "Pure-CUDA Lanczos m=12: Stage A 2/2 PASS (0.116/0.697 cm^-1); BH9_01_1TS TS+P PASS, caught endpoint_r_not_minimum (r_min_nu1=-551.19 cm^-1, dE=0.101 kcal/mol)."
+      },
+      {
+        "job_id": 7018,
+        "run_id": "rxnrlvr-v30-pilot-gqc-06",
+        "commit": "61a2609",
+        "method": "pbe0-d3(bj)/def2-svp",
+        "total_calls": 45,
+        "breakdown": "45 CUDA force (95 cache hits: 57 TS + 37 P + 1 R start)",
+        "gpu_sec": 189.0,
+        "note": "BH9_01_1TS PASSED=True (1/1) after cache-preserving certify.py ridge-escape guard (599de9f)."
+      }
+    ]
+  },
+  "capacity_projection_true_cold_cache": {
+    "issue_12_call_cap_per_track": 3200,
+    "issue_12_gpu_hour_cap_track_b": 10.0,
+    "n_radicals_piloted_end_to_end": 1,
+    "remaining_track_calls": 49,
+    "piloted_radical": {
+      "reaction_id": "BH9_01_1TS",
+      "formula": "C4H7",
+      "n_atoms": 11,
+      "passed": true,
+      "cold_cache_calls": 140,
+      "call_breakdown": "96 Lanczos FD-HVP (4x24, m=12 unseeded) + 9 OptTS + 35 R/P descent",
+      "pooled_sec_per_force": 3.98,
+      "est_cold_cache_wall_sec": 557.0
+    },
+    "unseeded_lanczos_m12": {
+      "calls_per_candidate": 140,
+      "projected_unique_candidates_3200": 22,
+      "est_gpu_hours_for_3200_calls": 3.5
+    },
+    "gfn2_seeded_lanczos_m8_10_est": {
+      "calls_per_candidate_range": [
+        108,
+        124
+      ],
+      "projected_unique_candidates_3200_range": [
+        25,
+        29
+      ],
+      "note": "Requires passing lowest 4-6 GFN2 modes via --seed-modes-npz (0 DFT calls); also guards against Cauchy-interlacing false positives on weak 2nd imaginary modes."
+    },
+    "source_rebuild_cuda_aot_hessian_est": {
+      "cmake_flag": "-DGENERATIVEQC_ENABLE_HESSIAN_AOT_LEAVES=ON -DGENERATIVEQC_CUDA_ARCHITECTURES=120",
+      "projected_unique_candidates_3200": 70,
+      "note": "Matches Track A analytic Hessian call efficiency (~45.5 calls/cand -> ~70 cands) if rebuilt from source with C++20/CUDA 20/CUDA 12.9."
+    },
+    "note": "prebuilt wheel call capacity (22-29 cands) is ~2.4x below Track A (63-70 cands) due to Lanczos FD-HVP vs analytic Hessian; GPU-h headroom is ample (3.5 / 10.0 GPU-h)"
+  },
+  "prior_runs": {
+    "7015_bh9_01_1ts_pre_ridge_fix": {
+      "passed": false,
+      "failure_reason": "endpoint_r_not_minimum",
+      "r_min_nu1_cm1": -551.19,
+      "r_grad_rms_meh": 1.351,
+      "dft_barrier_fwd_kcal": 0.1,
+      "dft_barrier_rev_kcal": 11.38,
+      "note": "Motivated cache-preserving ridge-escape guard in commit 599de9f."
+    }
+  },
+  "stages": {
+    "fd": {
+      "stage": "fd",
+      "delta_bohr": 0.001,
+      "tol_eh_bohr": 0.0005,
+      "probes": [
+        {
+          "label": "OH_doublet",
+          "charge": 0.0,
+          "uhf": 1,
+          "multiplicity": 2,
+          "n_atoms": 2,
+          "converged": true,
+          "energy_eh": -75.58685093765172,
+          "s2_expectation": null,
+          "exact_s2": 0.75,
+          "delta_bohr": 0.001,
+          "n_components": 6,
+          "n_calls": 13,
+          "max_abs_err_eh_bohr": 0.000158834978440707,
+          "rms_err_eh_bohr": 0.00010261007222306029,
+          "wrong_sign_max_err_eh_bohr": 0.057741409478291546,
+          "sign_cosine": 0.9999846196437343,
+          "sign_matches_neg_grad": true,
+          "tol_eh_bohr": 0.0005,
+          "pass": true,
+          "wall_sec": 25.4027
+        },
+        {
+          "label": "CH3_doublet",
+          "charge": 0.0,
+          "uhf": 1,
+          "multiplicity": 2,
+          "n_atoms": 4,
+          "converged": true,
+          "energy_eh": -39.753601267277524,
+          "s2_expectation": null,
+          "exact_s2": 0.75,
+          "delta_bohr": 0.001,
+          "n_components": 12,
+          "n_calls": 25,
+          "max_abs_err_eh_bohr": 1.9562328674310736e-07,
+          "rms_err_eh_bohr": 8.801961151509524e-08,
+          "wrong_sign_max_err_eh_bohr": 0.019009758642960166,
+          "sign_cosine": 0.9999999998775678,
+          "sign_matches_neg_grad": true,
+          "tol_eh_bohr": 0.0005,
+          "pass": true,
+          "wall_sec": 5.4008
+        },
+        {
+          "label": "H2O_singlet",
+          "charge": 0.0,
+          "uhf": 0,
+          "multiplicity": 1,
+          "n_atoms": 3,
+          "converged": true,
+          "energy_eh": -76.27511078376635,
+          "s2_expectation": 0.0,
+          "exact_s2": 0.0,
+          "delta_bohr": 0.001,
+          "n_components": 9,
+          "n_calls": 19,
+          "max_abs_err_eh_bohr": 6.8332424180053e-07,
+          "rms_err_eh_bohr": 2.9364986344707655e-07,
+          "wrong_sign_max_err_eh_bohr": 0.07482667089522091,
+          "sign_cosine": 0.9999999998630229,
+          "sign_matches_neg_grad": true,
+          "tol_eh_bohr": 0.0005,
+          "pass": true,
+          "wall_sec": 3.3883
+        },
+        {
+          "label": "OH_anion",
+          "charge": -1.0,
+          "uhf": 0,
+          "multiplicity": 1,
+          "n_atoms": 2,
+          "converged": true,
+          "energy_eh": -75.57953801711054,
+          "s2_expectation": 0.0,
+          "exact_s2": 0.0,
+          "delta_bohr": 0.001,
+          "n_components": 6,
+          "n_calls": 13,
+          "max_abs_err_eh_bohr": 2.559532940298731e-07,
+          "rms_err_eh_bohr": 1.477615574339377e-07,
+          "wrong_sign_max_err_eh_bohr": 0.03085735365873879,
+          "sign_cosine": 0.999999999999869,
+          "sign_matches_neg_grad": true,
+          "tol_eh_bohr": 0.0005,
+          "pass": true,
+          "wall_sec": 5.9977
+        }
+      ],
+      "hvp_probes": [],
+      "max_abs_err_eh_bohr": 0.000158834978440707,
+      "budget_exhausted": false,
+      "capability_aborted": false,
+      "pass": true,
+      "source_job_id": 7011,
+      "s2_expectation_note": "GenerativeQC 0.1.0+cu129 Result leaves s2_expectation=null for open-shell probes; exact_s2=0.75 recorded."
+    },
+    "hessian": {
+      "stage": "hessian",
+      "delta_bohr": 0.002,
+      "freq_tol_cm1": 2.0,
+      "comparisons": [
+        {
+          "label": "OH_doublet_eq",
+          "charge": 0.0,
+          "uhf": 1,
+          "grid_response": true,
+          "analytic_method": "analytic_generativeqc_pbe0-d3(bj)-uks",
+          "analytic_converged": true,
+          "fd_converged": true,
+          "analytic_freqs_cm1": [
+            3837.086718531697
+          ],
+          "fd_freqs_cm1": [
+            3837.0466197758337
+          ],
+          "max_abs_freq_diff_cm1": 0.040098755863255064,
+          "raw_asymmetry_max": 1.6715536790667545e-13,
+          "analytic_gpu_sec": 17.6396,
+          "fd_hessian_sec": 0.004,
+          "fd_calls": 0,
+          "passes_2cm1_gate": true
+        },
+        {
+          "label": "H2O_singlet_eq",
+          "charge": 0.0,
+          "uhf": 0,
+          "grid_response": true,
+          "analytic_method": "analytic_generativeqc_pbe0-d3(bj)-rks",
+          "analytic_converged": true,
+          "fd_converged": true,
+          "analytic_freqs_cm1": [
+            1611.8186165567024,
+            3933.5552400524093,
+            4044.33120351931
+          ],
+          "fd_freqs_cm1": [
+            1611.8075086621511,
+            3933.5585597263266,
+            4044.3090849898153
+          ],
+          "max_abs_freq_diff_cm1": 0.022118529494491668,
+          "raw_asymmetry_max": 1.4424972327731211e-10,
+          "analytic_gpu_sec": 25.3574,
+          "fd_hessian_sec": 0.0049,
+          "fd_calls": 0,
+          "passes_2cm1_gate": true
+        }
+      ],
+      "lanczos_checks": [
+        {
+          "label": "OH_doublet_eq",
+          "method": "lanczos_fd_hvp",
+          "n_lanczos": 12,
+          "converged": true,
+          "calls": 2,
+          "sec": 5.1937,
+          "lanczos_freqs_cm1": [
+            3837.1625717265442
+          ],
+          "fd_lowest_cm1": [
+            3837.0466197758337
+          ],
+          "max_abs_lowest_diff_cm1": 0.11595195071049602,
+          "passes_5cm1_gate": true
+        },
+        {
+          "label": "H2O_singlet_eq",
+          "method": "lanczos_fd_hvp",
+          "n_lanczos": 12,
+          "converged": true,
+          "calls": 6,
+          "sec": 1.9866,
+          "lanczos_freqs_cm1": [
+            1612.3812047456381,
+            3934.2552925751743,
+            4045.5806017685068
+          ],
+          "fd_lowest_cm1": [
+            1611.8075086621511,
+            3933.5585597263266
+          ],
+          "max_abs_lowest_diff_cm1": 0.6967328488476596,
+          "passes_5cm1_gate": true
+        }
+      ],
+      "analytic_hessian_available": true,
+      "analytic_2cm1_gate_pass": true,
+      "budget_exhausted": false,
+      "capability_aborted": false,
+      "analytic_source_job_id": 7011,
+      "analytic_device": "cpu",
+      "lanczos_source_job_id": 7015,
+      "lanczos_device": "cuda",
+      "lanczos_truncation_note": "OH_doublet_eq (d_int=1) and H2O_singlet_eq (d_int=3) span the full internal space for m=12 (2 + 6 = 8 calls total); they confirm central-FD Lanczos correctness vs FD Hessian (0.116 / 0.697 cm^-1) but do not probe Krylov truncation at larger N.",
+      "cuda_analytic_comparisons_7015": [
+        {
+          "label": "OH_doublet_eq",
+          "grid_response": true,
+          "analytic_supported": false,
+          "analytic_converged": false,
+          "fd_converged": true,
+          "fd_freqs_cm1": [
+            3837.0466197758337
+          ],
+          "analytic_gpu_sec": 0.0001,
+          "error": "analytic_hessian_unsupported: 'pbe0-d3(bj)-uks' supported_second_order=[]"
+        },
+        {
+          "label": "H2O_singlet_eq",
+          "grid_response": true,
+          "analytic_supported": false,
+          "analytic_converged": false,
+          "fd_converged": true,
+          "fd_freqs_cm1": [
+            1611.8075086621511,
+            3933.5585597263266,
+            4044.3090849898153
+          ],
+          "analytic_gpu_sec": 0.0001,
+          "error": "analytic_hessian_unsupported: 'pbe0-d3(bj)-rks' supported_second_order=[]"
+        }
+      ],
+      "note": "Native C++ CPU analytic Hessian passes < 2 cm^-1 on OH_doublet_eq (0.040 cm^-1, 17.64s) and H2O_singlet_eq (0.022 cm^-1, 25.36s), but is inherently single-core and >1193s on 11-atom C4H7* (Job 7014). CUDA analytic Hessian is absent from the v0.1.0+cu129 wheel (supported_second_order=[], fails closed with 0 calls). Pure-CUDA central-FD Lanczos (m=12) passes < 5 cm^-1 on both probes (0.116 / 0.697 cm^-1) and was used for cost_pilot."
+    },
+    "cost_pilot": {
+      "stage": "cost_pilot",
+      "dev_source_npz": "/data/lhshen/xtbflow-v2/frozen/bh9_blind_test.npz",
+      "dev_source_sha256": "cb43c9b3ef1e7ee85ebcf920c943cb5c23acb9e19f198fb92a6720c2e7a1eb35",
+      "selected_reaction_ids": [
+        "BH9_01_1TS"
+      ],
+      "hessian_method_requested": "lanczos",
+      "results": [
+        {
+          "reaction_id": "BH9_01_1TS",
+          "formula": "C4H7",
+          "n_atoms": 11,
+          "charge": 0.0,
+          "uhf": 1,
+          "budget_exhausted": false,
+          "certification": {
+            "step_id": "BH9_01_1TS_pilot",
+            "passed_full_certification": true,
+            "optts_converged": true,
+            "ts_is_index1": true,
+            "ts_nu1_cm1": -626.1265525791327,
+            "ts_nu2_cm1": 466.45765797758514,
+            "ts_n_imag": 1,
+            "ts_grad_rms_meh": 0.6527425585150726,
+            "ts_grad_max_meh": 2.075701152414164,
+            "ts_energy_eh": -156.2290748894795,
+            "ts_spin_contamination": null,
+            "irc_label": "one_R",
+            "irc_connects_discovered_r": true,
+            "irc_connects_discovered_p": true,
+            "endpoint_a_key": "graph_bcd4d976de6e05f7",
+            "endpoint_b_key": "graph_0dc8f10ebacc26b3",
+            "r_dft_energy_eh": -156.24178631074278,
+            "p_dft_energy_eh": -156.24720473077912,
+            "r_min_nu1_cm1": 185.4708448252495,
+            "p_min_nu1_cm1": 254.4962380978785,
+            "r_is_minimum": true,
+            "p_is_minimum": true,
+            "dft_barrier_fwd_kcal": 7.9765372715129415,
+            "dft_barrier_rev_kcal": 11.376647178766602,
+            "dft_reaction_energy_kcal": -3.40010990725366,
+            "ts_coords_dft_ang": [
+              [
+                0.6511916848357129,
+                0.7738249176377134,
+                -0.4075082864063763
+              ],
+              [
+                1.2790179735216198,
+                -0.41006653091262435,
+                0.21260271838134295
+              ],
+              [
+                -0.5182997872263646,
+                -0.14564421106793132,
+                -0.44384060227730765
+              ],
+              [
+                -1.5559563851227973,
+                -0.14193865027212482,
+                0.4661660386751116
+              ],
+              [
+                1.0459872514380326,
+                1.073666714495763,
+                -1.3862971236709822
+              ],
+              [
+                0.5229783150926006,
+                1.6417856547597012,
+                0.2519570904708226
+              ],
+              [
+                1.805105713324705,
+                -1.1518891433570388,
+                -0.390394820159289
+              ],
+              [
+                1.270652472756153,
+                -0.5334290998726079,
+                1.2958965236513582
+              ],
+              [
+                -2.3544770297130504,
+                -0.884313906132895,
+                0.41336036331166215
+              ],
+              [
+                -1.5770783203678838,
+                0.5670193737157289,
+                1.298801497626664
+              ],
+              [
+                -0.5763574024615924,
+                -0.8200427839946105,
+                -1.303704372394273
+              ]
+            ],
+            "r_coords_dft_ang": [
+              [
+                0.6102214604205178,
+                0.5676049636360547,
+                -0.3403666143161842
+              ],
+              [
+                1.6310295254019038,
+                -0.3434631336861341,
+                0.26326406765054344
+              ],
+              [
+                -0.709023203590091,
+                -0.1513101657912586,
+                -0.4836507979231033
+              ],
+              [
+                -1.692092415388966,
+                -0.10394561035688345,
+                0.4194713980260478
+              ],
+              [
+                0.9401459034628867,
+                0.9340784611521642,
+                -1.3280196095608054
+              ],
+              [
+                0.45841005989236755,
+                1.4579006317149938,
+                0.29212081648680877
+              ],
+              [
+                2.1473155465224902,
+                -1.0903450878122045,
+                -0.345637239061064
+              ],
+              [
+                1.6520973442059295,
+                -0.49041164769740725,
+                1.3475003463910167
+              ],
+              [
+                -2.6116960659267496,
+                -0.6768095663776325,
+                0.2848723773628533
+              ],
+              [
+                -1.618115599677774,
+                0.5345024500936618,
+                1.3057960593608648
+              ],
+              [
+                -0.8311322998833987,
+                -0.7902138415410778,
+                -1.3669267231597684
+              ]
+            ],
+            "p_coords_dft_ang": [
+              [
+                0.6749562476965991,
+                0.8374679277599983,
+                -0.4299065851043854
+              ],
+              [
+                1.0776774841859564,
+                -0.46267357620236743,
+                0.17754385974024592
+              ],
+              [
+                -0.35123119576628287,
+                -0.26933219747458775,
+                -0.3628689793045561
+              ],
+              [
+                -1.5228305228819339,
+                -0.16114759496879058,
+                0.49613155454416685
+              ],
+              [
+                1.0703072246033156,
+                1.107191502503394,
+                -1.4101199461902505
+              ],
+              [
+                0.5232852184728499,
+                1.6800766524740331,
+                0.24710362128134886
+              ],
+              [
+                1.747373375941482,
+                -1.117475352458259,
+                -0.3892536515484369
+              ],
+              [
+                1.2262653324042008,
+                -0.5092594526402623,
+                1.2602353412019451
+              ],
+              [
+                -2.344650241970858,
+                -0.8743020402935517,
+                0.40400340526710316
+              ],
+              [
+                -1.5686685338284219,
+                0.568923426342881,
+                1.3076961066696717
+              ],
+              [
+                -0.5355061067871196,
+                -0.7977179568359589,
+                -1.3047013976750277
+              ]
+            ],
+            "dft_calls_optts_hess": 9,
+            "dft_calls_irc_minima": 59,
+            "total_dft_calls": 68,
+            "wall_sec": 187.55,
+            "r_grad_rms_meh": 1.1514452566830637,
+            "p_grad_rms_meh": 1.3334340039908739,
+            "endpoint_a_grad_rms_meh": 1.1514452566830637,
+            "endpoint_b_grad_rms_meh": 1.3334340039908739,
+            "r_grad_converged": true,
+            "p_grad_converged": true,
+            "max_endpoint_grad_rms_meh": 1.5,
+            "r_has_no_imag_strict": true,
+            "p_has_no_imag_strict": true,
+            "ts_nu2_positive": true,
+            "connectivity_method": "bidirectional_endpoint_connectivity",
+            "bidirectional_endpoint_connectivity_label": "one_R",
+            "bidirectional_endpoint_connectivity_connects_r": true,
+            "bidirectional_endpoint_connectivity_connects_p": true,
+            "hessian_method_requested": "lanczos",
+            "hessian_method_ts": "lanczos_fd_hvp",
+            "hessian_method_r": "lanczos_fd_hvp",
+            "hessian_method_p": "lanczos_fd_hvp",
+            "engine_track": "generativeqc",
+            "engine_name": "generativeqc_cuda_pbe0-d3(bj)_def2-svp",
+            "engine_method": "pbe0-d3(bj)/def2-svp",
+            "engine_provenance": {
+              "engine_track": "generativeqc",
+              "engine_name": "generativeqc_cuda_pbe0-d3(bj)_def2-svp",
+              "method": "pbe0-d3(bj)/def2-svp",
+              "rks_method": "pbe0-d3(bj)-rks",
+              "uks_method": "pbe0-d3(bj)-uks",
+              "basis": "def2-svp",
+              "basis_representation": "spherical",
+              "device": "cuda",
+              "second_order_device": null,
+              "device_id": 0,
+              "density_fitting": "none",
+              "precision": "fp64",
+              "max_iterations": 120,
+              "energy_tolerance": 1e-08,
+              "density_tolerance": null,
+              "force_uks": false,
+              "use_prepare_batch": true,
+              "cache_dir": "/data/lhshen/rxnrlvr/runs/v3_0_pilot/cache_generativeqc_pbe0_d3bj",
+              "artifact_cache_dir": "/data/lhshen/rxnrlvr/runs/v3_0_pilot/cache_generativeqc_pbe0_d3bj/gqc_artifacts",
+              "second_order_budgets_bytes": {
+                "grid_budget_bytes": 8589934592,
+                "integral_budget_bytes": 4294967296,
+                "output_budget_bytes": 1073741824,
+                "response_budget_bytes": 4294967296,
+                "numeric_budget_bytes": 4294967296,
+                "max_nonlocal_pairs": null,
+                "max_eri_primitives": null,
+                "max_map_terms": null,
+                "block_size": null
+              },
+              "version": "0.1.0+cu129",
+              "executed_backends_seen": [
+                "cuda"
+              ],
+              "capability_metadata": {
+                "rks": {
+                  "method": "pbe0-d3(bj)-rks",
+                  "family": "density_functional",
+                  "available": true,
+                  "supports_batch": true,
+                  "supported_properties": [
+                    "energy",
+                    "forces"
+                  ],
+                  "supported_second_order": [],
+                  "device": "cuda"
+                },
+                "uks": {
+                  "method": "pbe0-d3(bj)-uks",
+                  "family": "density_functional",
+                  "available": true,
+                  "supports_batch": true,
+                  "supported_properties": [
+                    "energy",
+                    "forces"
+                  ],
+                  "supported_second_order": [],
+                  "device": "cuda"
+                }
+              },
+              "cross_fallback_allowed": false
+            },
+            "hessian_calls": 0,
+            "hvp_calls": 0,
+            "hessian_gpu_sec": 0.0,
+            "hvp_gpu_sec": 0.0,
+            "cache_hits": 95,
+            "uncached_dft_calls": 45,
+            "budget_exhausted": false,
+            "failure_reason": null
+          }
+        }
+      ],
+      "n_passed": 1,
+      "n_attempted": 1,
+      "budget_exhausted": false,
+      "capacity_projection": {
+        "issue_12_call_cap_per_track": 3200,
+        "n_completed_pilot_radicals": 1,
+        "mean_calls_per_candidate": 68.0,
+        "mean_uncached_calls_per_candidate": 45.0,
+        "median_calls_per_candidate": 68.0,
+        "max_calls_per_candidate": 68,
+        "mean_hessian_calls_per_candidate": 0.0,
+        "mean_wall_sec_per_candidate": 187.55,
+        "projected_unique_candidates_at_mean": 47,
+        "projected_unique_candidates_at_median": 47,
+        "projected_unique_candidates_conservative_max": 47,
+        "projected_gpu_hours_for_cap_at_mean": 2.45,
+        "projected_parent_radicals_by_unique_cands_per_parent": {
+          "1": 47,
+          "2": 23,
+          "4": 11,
+          "6": 7,
+          "8": 5,
+          "12": 3
+        },
+        "cold_call_sec": 2.273442,
+        "warm_call_sec_mean": 4.187048
+      },
+      "capability_aborted": false,
+      "source_job_id": 7018,
+      "connectivity_steps": 36,
+      "lanczos_m": 12,
+      "cached_total_dft_calls_caveat": "In 7018, capacity_projection reports 68 cached calls / 187.55s because TS (57) and P (37) Lanczos/descent calls from 7015 hit disk cache (returning 0 in compute_hessian_mw_for_oracle). True cold-cache total is 95 + 45 = 140 force calls (~557s). See capacity_projection_true_cold_cache."
+    }
+  }
+}
