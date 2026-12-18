@@ -1525,3 +1525,126 @@ def test_gqc_second_order_budgets_and_uks_first_fail_fast(
     )
     assert o_n.compute_hessian_cart(mol_oh).converged is True
     assert seen_caps[-1] == {"pairs": 500_000_000, "eri": 10**10, "map": 10**13, "block": None}
+
+
+def test_connectivity_ridge_escape_and_provenance_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flat TS ridge (g_rms < 1.5 mEh, dE < 0.5 kcal/mol) must escape into the true minimum."""
+    from rxnrlvr.geometry import HARTREE_TO_KCAL_MOL
+
+    z = np.array([1, 1], dtype=np.int64)
+    r_ts_bohr = 2.0
+    ts_ang = np.array([[0.0, 0.0, 0.0], [r_ts_bohr / BOHR_PER_ANGSTROM, 0.0, 0.0]], dtype=np.float64)
+    mode_unit = np.array([[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float64) / np.sqrt(2.0)
+    mol_ts = MoleculeInput(z, ts_ang, charge=0.0, uhf=0)
+
+    class _DoubleWellBondOracle:
+        name = "double_well_mock"
+        supports_open_shell = True
+
+        def __init__(self, a: float, u_min: float) -> None:
+            self.a = float(a)
+            self.b = float(a) / (float(u_min) ** 2)
+            self.visited_ang: list[np.ndarray] = []
+
+        def evaluate_one(self, mol: MoleculeInput, want_forces: bool = True):
+            self.visited_ang.append(mol.coords_ang.copy())
+            rb = mol.coords_ang * BOHR_PER_ANGSTROM
+            diff = rb[1] - rb[0]
+            dist = float(np.linalg.norm(diff))
+            ehat = diff / max(dist, 1.0e-12)
+            u = (dist - r_ts_bohr) / np.sqrt(2.0)
+            e = -0.5 * self.a * u * u + 0.25 * self.b * (u**4)
+            dedu = -self.a * u + self.b * (u**3)
+            f = np.zeros_like(rb)
+            f[1] = -dedu * ehat / np.sqrt(2.0)
+            f[0] = +dedu * ehat / np.sqrt(2.0)
+            return float(e), (f if want_forces else None), True, 0.0
+
+        def evaluate_batch(self, molecules: list[MoleculeInput], *, want_forces: bool = True):
+            from rxnrlvr.oracles import OracleBatchResult
+
+            outs = [self.evaluate_one(m, want_forces=want_forces) for m in molecules]
+            return OracleBatchResult(
+                energies_eh=np.array([o[0] for o in outs], dtype=np.float64),
+                forces_eh_bohr=[o[1] for o in outs] if want_forces else None,
+                converged=np.array([o[2] for o in outs], dtype=bool),
+                s2_expectation=np.array([o[3] for o in outs], dtype=np.float64),
+                calls_consumed=len(molecules),
+            )
+
+    # 1. Flat TS ridge: at init_disp_bohr=0.08, g_rms ~ 0.816 mEh < 1.5 and dE ~ 0.05 kcal/mol < 0.5
+    ridge_ora = _DoubleWellBondOracle(a=0.025, u_min=0.9)
+    pos_0 = ts_ang + (0.08 / BOHR_PER_ANGSTROM) * mode_unit
+    e0, f0, _, _ = ridge_ora.evaluate_one(MoleculeInput(z, pos_0, charge=0.0, uhf=0))
+    assert float(np.sqrt(np.mean(f0 * f0))) < 1.5e-3
+    assert (-e0) * HARTREE_TO_KCAL_MOL < 0.5
+    ridge_ora.visited_ang.clear()
+
+    mol_min, e_min, g_min, calls = certify_mod.bidirectional_endpoint_connectivity_direction(
+        ridge_ora, mol_ts, mode_unit, +1.0, n_steps=36, e_ts_eh=0.0
+    )
+    assert calls > 2
+    assert (-e_min) * HARTREE_TO_KCAL_MOL > 2.5
+    assert g_min <= 1.5e-3
+    _, _, _, freqs_min, ok_h, _ = compute_exact_hessian_mw(ridge_ora, mol_min)  # type: ignore[arg-type]
+    assert ok_h and float(freqs_min[0]) > 0.0
+
+    # 2. Post-L-BFGS guard also rescues when 1.5 < g_rms < 2.0 hands off to L-BFGS and L-BFGS
+    # stops early while still on the ridge (dE < 0.5 kcal/mol), while preserving pos_0 handoff.
+    border_ora = _DoubleWellBondOracle(a=0.050, u_min=0.9)
+    e0_b, f0_b, _, _ = border_ora.evaluate_one(MoleculeInput(z, pos_0, charge=0.0, uhf=0))
+    rms0_b = float(np.sqrt(np.mean(f0_b * f0_b)))
+    assert 1.5e-3 < rms0_b < 2.0e-3 and (-e0_b) * HARTREE_TO_KCAL_MOL < 0.5
+    real_lbfgs = certify_mod.relax_minimum_lbfgs
+    lbfgs_starts: list[np.ndarray] = []
+
+    def _early_stop_once(ora, mol_init, **kw):
+        lbfgs_starts.append(mol_init.coords_ang.copy())
+        if len(lbfgs_starts) == 1:
+            e_s, _, _, _ = ora.evaluate_one(mol_init, want_forces=True)
+            return mol_init, float(e_s), 1.0e-3, 2
+        return real_lbfgs(ora, mol_init, **kw)
+
+    monkeypatch.setattr(certify_mod, "relax_minimum_lbfgs", _early_stop_once)
+    _, e_min_b, g_min_b, _ = certify_mod.bidirectional_endpoint_connectivity_direction(
+        border_ora, mol_ts, mode_unit, +1.0, n_steps=64, e_ts_eh=0.0
+    )
+    monkeypatch.setattr(certify_mod, "relax_minimum_lbfgs", real_lbfgs)
+    assert len(lbfgs_starts) >= 2
+    np.testing.assert_allclose(lbfgs_starts[0], pos_0, atol=1.0e-12)
+    assert (-e_min_b) * HARTREE_TO_KCAL_MOL > 0.5 and e_min_b < e0_b
+
+    # 3. Genuine shallow minimum (barrier ~0.04 kcal/mol < 0.5) stops cleanly without burning all 36 steps
+    shallow_ora = _DoubleWellBondOracle(a=0.004, u_min=0.25)
+    _, _, _, calls_sh = certify_mod.bidirectional_endpoint_connectivity_direction(
+        shallow_ora, mol_ts, mode_unit, +1.0, n_steps=36, e_ts_eh=0.0
+    )
+    assert calls_sh <= 16
+
+    # 4. Steep descending branch (rms_f >= 2.0e-3) preserves exact first & second cached coordinates
+    steep_ora = _DoubleWellBondOracle(a=0.5, u_min=0.8)
+    _, f_steep0, _, _ = steep_ora.evaluate_one(MoleculeInput(z, pos_0, charge=0.0, uhf=0))
+    assert float(np.sqrt(np.mean(f_steep0 * f_steep0))) >= 2.0e-3
+    max_f0 = float(np.max(np.linalg.norm(f_steep0, axis=1)))
+    expected_pos_1 = pos_0 + f_steep0 * min(0.07 / max(max_f0, 1.0e-12), 0.8)
+    steep_ora.visited_ang.clear()
+    certify_mod.bidirectional_endpoint_connectivity_direction(
+        steep_ora, mol_ts, mode_unit, +1.0, n_steps=24, e_ts_eh=0.0
+    )
+    np.testing.assert_allclose(steep_ora.visited_ang[0], pos_0, atol=1.0e-12)
+    np.testing.assert_allclose(steep_ora.visited_ang[1], expected_pos_1, atol=1.0e-12)
+
+    # 5. certify_step_full_dft refreshes nested engine_provenance after execution
+    _, syn_ora, syn_step = _make_synthetic_step(seed=0)
+    backends: list[str] = []
+    orig_eval = syn_ora.evaluate_one
+
+    def _wrapped_eval(mol: MoleculeInput, want_forces: bool = True):
+        if "cuda" not in backends:
+            backends.append("cuda")
+        return orig_eval(mol, want_forces=want_forces)
+
+    syn_ora.evaluate_one = _wrapped_eval  # type: ignore[method-assign]
+    syn_ora.get_provenance = lambda: {"method": "mock-dft", "executed_backends_seen": list(backends)}  # type: ignore[attr-defined]
+    cert = certify_step_full_dft(syn_ora, syn_step, max_prfo_steps=20, irc_steps=20, verify_endpoint_hessians=False)
+    assert cert.engine_provenance["executed_backends_seen"] == ["cuda"]
