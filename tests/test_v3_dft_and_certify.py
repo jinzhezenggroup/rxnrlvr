@@ -1454,7 +1454,16 @@ def test_gqc_second_order_budgets_and_uks_first_fail_fast(
         text=True,
         check=True,
     )
-    assert json.loads(ok.stdout)["fd_probes"][0] == "OH_doublet"
+    dry_data = json.loads(ok.stdout)
+    assert dry_data["fd_probes"][0] == "OH_doublet"
+    assert dry_data["dry_run"] is True and type(dry_data["dry_run"]) is bool
+    assert pilot_mod._json_sanitize(True) is True
+    assert pilot_mod._json_sanitize(np.bool_(False)) is False
+    assert type(pilot_mod._json_sanitize(np.int64(1))) is int
+    rt = json.loads(
+        json.dumps(pilot_mod._json_sanitize({"pass": True, "budget_exhausted": np.bool_(False), "n": np.int64(2)}))
+    )
+    assert rt["pass"] is True and rt["budget_exhausted"] is False and type(rt["n"]) is int
 
     # PySCFDftOracle defaults hessian_grid_response=True (required on GPU4PySCF 1.8.1 wb97x)
     assert PySCFDftOracle().hessian_grid_response is True
