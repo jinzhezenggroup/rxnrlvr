@@ -2079,15 +2079,24 @@ def load_records_npz(
     max_reactions: int | None = None,
     seed: int = 0,
     require_single_ended: bool = False,
+    include_targets: bool = True,
 ) -> list[ReactionRecord]:
     """Load serialized ReactionRecord items from compressed NPZ (Gate G0 and v3 compatible).
+
+    Eagerly hoists each needed array from the lazy :class:`numpy.lib.npyio.NpzFile` **once**
+    before iterating over records (avoiding repeated zip decompression), and closes the archive
+    before building records.
 
     Requires explicit ``charges`` and ``uhfs`` arrays (never defaults electronic state).
     Legacy Gate G0 records tagged with ``cycloaddition_bimol`` are automatically flagged
     ``quarantined=True`` on load. When ``require_single_ended=True``, raises ``ValueError``
     if any key in :data:`FORBIDDEN_SINGLE_ENDED_NPZ_KEYS` is present or any record is quarantined.
+    When ``include_targets=False`` (or ``require_single_ended=True``), target/forbidden keys are
+    never read from the archive and all product/TS/barrier fields are returned as ``None``.
     """
     path = Path(npz_path)
+    load_targets = bool(include_targets) and not bool(require_single_ended)
+
     with np.load(path, allow_pickle=True) as d:
         files = set(d.files)
         if "charges" not in files or "uhfs" not in files:
@@ -2106,73 +2115,109 @@ def load_records_npz(
         if max_reactions is not None and n > max_reactions:
             rng = np.random.default_rng(seed)
             indices = np.sort(rng.choice(n, size=max_reactions, replace=False))
+        if len(indices) == 0:
+            return []
 
-        has_parent = "parent_groups" in files
-        has_re_e = "r_energies_eh" in files
-        has_pe_e = "p_energies_eh" in files
-        has_p_arr = "has_p" in files and "p_coords_ang" in files
-        has_ts_arr = "has_ts" in files and "ts_coords_ang" in files
-        has_bp_arr = "has_bp" in files and "b_p" in files
-        has_re_arr = "has_re" in files and "r_elec_cond" in files
-        has_pe_arr = "has_pe" in files and "p_elec_cond" in files
-        has_bar_fwd = "bar_fwd" in files
-        has_bar_rev = "bar_rev" in files
-        has_n_comp = "n_components_r" in files
-        has_fam = "reaction_families" in files
-        has_quar = "quarantined" in files
-        has_quar_reason = "quarantine_reasons" in files
+        # Required reactant-side & metadata arrays (each read at most once)
+        z_all = d["atomic_numbers"]
+        r_coords_all = d["r_coords_ang"]
+        b_r_all = d["b_r"]
+        reaction_ids = d["reaction_ids"]
+        datasets = d["datasets"]
+        charges = d["charges"]
+        uhfs = d["uhfs"]
+        mechs = d["mech"]
+        formulas = d["formulas"]
+        r_graph_keys = d["r_graph_keys"]
 
-        records: list[ReactionRecord] = []
-        for idx_np in indices:
-            i = int(idx_np)
-            a0, a1 = int(atom_off[i]), int(atom_off[i + 1])
-            p0, p1 = int(pair_off[i]), int(pair_off[i + 1])
-            na = a1 - a0
-            bf = float(d["bar_fwd"][i]) if has_bar_fwd else float("nan")
-            br = float(d["bar_rev"][i]) if has_bar_rev else float("nan")
-            re_eh = float(d["r_energies_eh"][i]) if has_re_e else float("nan")
-            pe_eh = float(d["p_energies_eh"][i]) if has_pe_e else float("nan")
-            rid = str(d["reaction_ids"][i])
-            ds = str(d["datasets"][i])
-            mech = str(d["mech"][i])
-            quar = bool(d["quarantined"][i]) if has_quar else ("bimol" in mech.lower())
-            q_reason = str(d["quarantine_reasons"][i]) if has_quar_reason else ""
-            if quar and not q_reason:
-                if ds.upper().startswith("CYCLO70") or rid.upper().startswith("CYCLO70"):
-                    q_reason = QUARANTINE_BIMOL_PRODUCT_ALIGNED
-                else:
-                    q_reason = "legacy_bimolecular_mechanism_class"
-            if require_single_ended and quar:
-                raise ValueError(
-                    f"NPZ archive {path} contains quarantined record {rid!r} ({q_reason})"
-                )
-            rec = ReactionRecord(
-                reaction_id=rid,
-                dataset=ds,
-                atomic_numbers=d["atomic_numbers"][a0:a1].astype(np.int32).copy(),
-                r_coords_ang=d["r_coords_ang"][a0:a1].astype(np.float64).copy(),
-                p_coords_ang=d["p_coords_ang"][a0:a1].astype(np.float64).copy() if (has_p_arr and bool(d["has_p"][i])) else None,
-                ts_coords_ang=d["ts_coords_ang"][a0:a1].astype(np.float64).copy() if (has_ts_arr and bool(d["has_ts"][i])) else None,
-                b_r=d["b_r"][p0:p1].reshape(na, na).astype(np.float32).copy(),
-                b_p=d["b_p"][p0:p1].reshape(na, na).astype(np.float32).copy() if (has_bp_arr and bool(d["has_bp"][i])) else None,
-                r_elec_cond=d["r_elec_cond"][a0:a1].astype(np.float32).copy() if (has_re_arr and bool(d["has_re"][i])) else None,
-                p_elec_cond=d["p_elec_cond"][a0:a1].astype(np.float32).copy() if (has_pe_arr and bool(d["has_pe"][i])) else None,
-                charge=d["charges"][i].item() if hasattr(d["charges"][i], "item") else d["charges"][i],
-                uhf=d["uhfs"][i].item() if hasattr(d["uhfs"][i], "item") else d["uhfs"][i],
-                ref_barrier_fwd_kcal=None if np.isnan(bf) else bf,
-                ref_barrier_rev_kcal=None if np.isnan(br) else br,
-                mechanism_class=mech,
-                formula=str(d["formulas"][i]),
-                reactant_graph_key=str(d["r_graph_keys"][i]),
-                parent_group=str(d["parent_groups"][i]) if has_parent else str(d["formulas"][i]),
-                r_energy_eh=None if np.isnan(re_eh) else re_eh,
-                p_energy_eh=None if np.isnan(pe_eh) else pe_eh,
-                n_components_r=int(d["n_components_r"][i]) if has_n_comp else 0,
-                reaction_family=str(d["reaction_families"][i]) if has_fam else "",
-                quarantined=quar,
-                quarantine_reason=q_reason,
+        # Optional reactant-side & quarantine metadata arrays
+        parent_groups = d["parent_groups"] if "parent_groups" in files else formulas
+        r_energies_eh = d["r_energies_eh"] if "r_energies_eh" in files else None
+        has_re_flags = d["has_re"] if ("has_re" in files and "r_elec_cond" in files) else None
+        r_elec_all = d["r_elec_cond"] if (has_re_flags is not None and bool(np.any(has_re_flags[indices]))) else None
+        n_components_r = d["n_components_r"] if "n_components_r" in files else None
+        reaction_families = d["reaction_families"] if "reaction_families" in files else None
+        quarantined_arr = d["quarantined"] if "quarantined" in files else None
+        quarantine_reasons = d["quarantine_reasons"] if "quarantine_reasons" in files else None
+
+        # Target-side arrays: NEVER read when include_targets=False or require_single_ended=True
+        bar_fwd = None
+        bar_rev = None
+        p_energies_eh = None
+        has_p_flags = None
+        p_coords_all = None
+        has_ts_flags = None
+        ts_coords_all = None
+        has_bp_flags = None
+        b_p_all = None
+        has_pe_flags = None
+        p_elec_all = None
+        if load_targets:
+            bar_fwd = d["bar_fwd"] if "bar_fwd" in files else None
+            bar_rev = d["bar_rev"] if "bar_rev" in files else None
+            p_energies_eh = d["p_energies_eh"] if "p_energies_eh" in files else None
+            has_p_flags = d["has_p"] if ("has_p" in files and "p_coords_ang" in files) else None
+            p_coords_all = d["p_coords_ang"] if (has_p_flags is not None and bool(np.any(has_p_flags[indices]))) else None
+            has_ts_flags = d["has_ts"] if ("has_ts" in files and "ts_coords_ang" in files) else None
+            ts_coords_all = d["ts_coords_ang"] if (has_ts_flags is not None and bool(np.any(has_ts_flags[indices]))) else None
+            has_bp_flags = d["has_bp"] if ("has_bp" in files and "b_p" in files) else None
+            b_p_all = d["b_p"] if (has_bp_flags is not None and bool(np.any(has_bp_flags[indices]))) else None
+            has_pe_flags = d["has_pe"] if ("has_pe" in files and "p_elec_cond" in files) else None
+            p_elec_all = d["p_elec_cond"] if (has_pe_flags is not None and bool(np.any(has_pe_flags[indices]))) else None
+
+    records: list[ReactionRecord] = []
+    for idx_np in indices:
+        i = int(idx_np)
+        a0, a1 = int(atom_off[i]), int(atom_off[i + 1])
+        p0, p1 = int(pair_off[i]), int(pair_off[i + 1])
+        na = a1 - a0
+        bf = float(bar_fwd[i]) if bar_fwd is not None else float("nan")
+        br = float(bar_rev[i]) if bar_rev is not None else float("nan")
+        re_eh = float(r_energies_eh[i]) if r_energies_eh is not None else float("nan")
+        pe_eh = float(p_energies_eh[i]) if p_energies_eh is not None else float("nan")
+        rid = str(reaction_ids[i])
+        ds = str(datasets[i])
+        mech = str(mechs[i])
+        quar = bool(quarantined_arr[i]) if quarantined_arr is not None else ("bimol" in mech.lower())
+        q_reason = str(quarantine_reasons[i]) if quarantine_reasons is not None else ""
+        if quar and not q_reason:
+            if ds.upper().startswith("CYCLO70") or rid.upper().startswith("CYCLO70"):
+                q_reason = QUARANTINE_BIMOL_PRODUCT_ALIGNED
+            else:
+                q_reason = "legacy_bimolecular_mechanism_class"
+        if require_single_ended and quar:
+            raise ValueError(
+                f"NPZ archive {path} contains quarantined record {rid!r} ({q_reason})"
             )
-            records.append(rec)
+        chg_raw = charges[i]
+        uhf_raw = uhfs[i]
+        rec = ReactionRecord(
+            reaction_id=rid,
+            dataset=ds,
+            atomic_numbers=z_all[a0:a1].astype(np.int32).copy(),
+            r_coords_ang=r_coords_all[a0:a1].astype(np.float64).copy(),
+            p_coords_ang=p_coords_all[a0:a1].astype(np.float64).copy() if (p_coords_all is not None and has_p_flags is not None and bool(has_p_flags[i])) else None,
+            ts_coords_ang=ts_coords_all[a0:a1].astype(np.float64).copy() if (ts_coords_all is not None and has_ts_flags is not None and bool(has_ts_flags[i])) else None,
+            b_r=b_r_all[p0:p1].reshape(na, na).astype(np.float32).copy(),
+            b_p=b_p_all[p0:p1].reshape(na, na).astype(np.float32).copy() if (b_p_all is not None and has_bp_flags is not None and bool(has_bp_flags[i])) else None,
+            r_elec_cond=r_elec_all[a0:a1].astype(np.float32).copy() if (r_elec_all is not None and has_re_flags is not None and bool(has_re_flags[i])) else None,
+            p_elec_cond=p_elec_all[a0:a1].astype(np.float32).copy() if (p_elec_all is not None and has_pe_flags is not None and bool(has_pe_flags[i])) else None,
+            charge=chg_raw.item() if hasattr(chg_raw, "item") else chg_raw,
+            uhf=uhf_raw.item() if hasattr(uhf_raw, "item") else uhf_raw,
+            ref_barrier_fwd_kcal=None if np.isnan(bf) else bf,
+            ref_barrier_rev_kcal=None if np.isnan(br) else br,
+            mechanism_class=mech,
+            formula=str(formulas[i]),
+            reactant_graph_key=str(r_graph_keys[i]),
+            parent_group=str(parent_groups[i]),
+            r_energy_eh=None if np.isnan(re_eh) else re_eh,
+            p_energy_eh=None if np.isnan(pe_eh) else pe_eh,
+            n_components_r=int(n_components_r[i]) if n_components_r is not None else 0,
+            reaction_family=str(reaction_families[i]) if reaction_families is not None else "",
+            quarantined=quar,
+            quarantine_reason=q_reason,
+        )
+        records.append(rec)
     return records
 
 
