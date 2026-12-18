@@ -165,19 +165,19 @@ class ReactantOnlyMultiMockOracle(QuantumOracle):
 
     def evaluate_batch(
         self,
-        mols: list[MoleculeInput],
+        molecules: list[MoleculeInput],
         *,
         want_forces: bool = True,
         want_electronic: bool = False,
     ) -> OracleBatchResult:
         _ = want_electronic
-        n_m = len(mols)
+        n_m = len(molecules)
         self.total_calls += n_m
         energies = np.zeros(n_m, dtype=np.float64)
         converged = np.zeros(n_m, dtype=bool)
         s2_exp = np.zeros(n_m, dtype=np.float64)
         forces: list[np.ndarray] | None = [] if want_forces else None
-        for idx, mol in enumerate(mols):
+        for idx, mol in enumerate(molecules):
             key = (mol.n_atoms, tuple(int(v) for v in mol.atomic_numbers.tolist()))
             well = self._wells.get(key) or self._register_reactant(mol.atomic_numbers, mol.coords_ang)
             sub = well.evaluate_batch([mol], want_forces=want_forces)
@@ -247,6 +247,13 @@ def verify_gate_v3_g0_passed(
         if label == "manifest":
             if data.get("gate_v3_g0_data_pass") is not True:
                 failures.append(f"manifest gate_v3_g0_data_pass is not True ({data.get('gate_v3_g0_data_pass')!r})")
+            if data.get("dry_run") is True:
+                failures.append(f"manifest ({p}) has dry_run=True (must be a formal frozen split)")
+            for audit_key in ("four_way_zero_overlap_audit", "reloaded_four_way_audit"):
+                audit = data.get(audit_key)
+                if audit is not None:
+                    if not isinstance(audit, dict) or audit.get("zero_leakage_pass") is not True:
+                        failures.append(f"manifest {audit_key}.zero_leakage_pass is not True")
         else:
             if data.get("capability_aborted") is True:
                 failures.append(f"{label} ({p}) has top-level capability_aborted=True")
@@ -254,9 +261,42 @@ def verify_gate_v3_g0_passed(
             if not isinstance(stages, dict) or not stages:
                 failures.append(f"{label} ({p}) has empty/missing 'stages' section")
             else:
-                for st_name, st_val in stages.items():
-                    if isinstance(st_val, dict) and st_val.get("capability_aborted") is True:
+                for extra_name, extra_val in stages.items():
+                    if isinstance(extra_val, dict) and extra_val.get("capability_aborted") is True and extra_name not in ("fd", "hessian", "cost_pilot"):
+                        failures.append(f"{label} stage '{extra_name}' has capability_aborted=True")
+                for st_name in ("fd", "hessian", "cost_pilot"):
+                    st_val = stages.get(st_name)
+                    if not isinstance(st_val, dict):
+                        failures.append(f"{label} ({p}) missing required stage '{st_name}'")
+                        continue
+                    if st_val.get("capability_aborted") is True:
                         failures.append(f"{label} stage '{st_name}' has capability_aborted=True")
+                    if st_val.get("budget_exhausted") is True:
+                        failures.append(f"{label} stage '{st_name}' has budget_exhausted=True")
+                fd = stages.get("fd")
+                if isinstance(fd, dict) and fd.get("pass") is not True:
+                    failures.append(f"{label} stage 'fd' did not pass (pass={fd.get('pass')!r})")
+                hess = stages.get("hessian")
+                if isinstance(hess, dict):
+                    an_ok = hess.get("analytic_2cm1_gate_pass") is True
+                    l_checks = hess.get("lanczos_checks")
+                    lan_ok = (
+                        isinstance(l_checks, list)
+                        and len(l_checks) > 0
+                        and all(isinstance(c, dict) and c.get("passes_5cm1_gate") is True for c in l_checks)
+                    )
+                    if not (an_ok or lan_ok):
+                        failures.append(
+                            f"{label} stage 'hessian' failed (neither analytic_2cm1_gate_pass nor lanczos_checks passed)"
+                        )
+                cp = stages.get("cost_pilot")
+                if isinstance(cp, dict):
+                    n_att = int(cp.get("n_attempted", 0) or 0)
+                    n_pas = int(cp.get("n_passed", 0) or 0)
+                    if n_att <= 0 or n_pas <= 0:
+                        failures.append(
+                            f"{label} stage 'cost_pilot' did not certify any candidate (n_passed={n_pas}, n_attempted={n_att})"
+                        )
 
     if failures:
         raise RuntimeError(
@@ -471,6 +511,10 @@ def run(argv: list[str] | None = None) -> int:
         raise ValueError("Arm A (Frozen_SFT) is strictly 0-call frozen baseline; use --mode offline or auto.")
     if canon_arm == "F0" and args.mode == "online":
         raise ValueError("Arm F0 (Factorized_NoRL_Control) is strictly offline (0 extra online calls).")
+    if is_offline and canon_arm not in {"A", "D0", "D1", "F0"}:
+        raise ValueError(
+            f"Arm {canon_arm} cannot run in --mode offline; only A, D0, D1, F0 support offline execution."
+        )
 
     out_dir: Path = args.out_dir if args.out_dir is not None else (DEFAULT_OUT_BASE / f"arm_{canon_arm}")
     if args.skip_g0_check:
@@ -614,9 +658,12 @@ def run(argv: list[str] | None = None) -> int:
 
     if canon_arm == "A":
         # Frozen 0k baseline: 0 oracle calls, preserve exact se3d_seed0.pt bytes & SHA-256 alongside ckpt_0k.pt.
-        shutil.copy2(args.init_ckpt, final_ckpt_path)
+        init_res = args.init_ckpt.resolve()
+        if init_res != final_ckpt_path.resolve():
+            shutil.copy2(args.init_ckpt, final_ckpt_path)
         ckpt_0k = out_dir / "ckpt_0k.pt"
-        shutil.copy2(args.init_ckpt, ckpt_0k)
+        if init_res != ckpt_0k.resolve():
+            shutil.copy2(args.init_ckpt, ckpt_0k)
         final_sha = file_sha256(final_ckpt_path)
         assert final_sha == init_ckpt_sha
         milestone_records = [

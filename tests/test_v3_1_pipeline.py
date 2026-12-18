@@ -249,13 +249,33 @@ def v3_fixtures(tmp_path: Path) -> dict[str, Any]:
     }
 
 
-def _write_g0_files(base: Path, *, data_pass: bool = True, abort_stage: bool = False) -> tuple[Path, Path, Path]:
+def _valid_pilot(*, abort_stage: bool = False) -> dict[str, Any]:
+    return {
+        "stages": {
+            "fd": {"pass": True, "capability_aborted": False, "budget_exhausted": False, "max_abs_err_eh_bohr": 1.0e-7},
+            "hessian": {"analytic_2cm1_gate_pass": True, "capability_aborted": abort_stage, "budget_exhausted": False},
+            "cost_pilot": {"n_attempted": 3, "n_passed": 3, "capability_aborted": False, "budget_exhausted": False},
+        }
+    }
+
+
+def _write_g0_files(base: Path, *, data_pass: bool = True, abort_stage: bool = False, dry_run: bool = False) -> tuple[Path, Path, Path]:
+    base.mkdir(parents=True, exist_ok=True)
     m = base / "manifest.json"
     p1 = base / "pilot_g4p.json"
     p2 = base / "pilot_gqc.json"
-    m.write_text(json.dumps({"gate_v3_g0_data_pass": data_pass}), encoding="utf-8")
-    p1.write_text(json.dumps({"stages": {"s0": {"capability_aborted": False}}}), encoding="utf-8")
-    p2.write_text(json.dumps({"stages": {"s0": {"capability_aborted": abort_stage}}}), encoding="utf-8")
+    m.write_text(
+        json.dumps(
+            {
+                "gate_v3_g0_data_pass": data_pass,
+                "dry_run": dry_run,
+                "four_way_zero_overlap_audit": {"zero_leakage_pass": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+    p1.write_text(json.dumps(_valid_pilot(abort_stage=False)), encoding="utf-8")
+    p2.write_text(json.dumps(_valid_pilot(abort_stage=abort_stage)), encoding="utf-8")
     return m, p1, p2
 
 
@@ -336,21 +356,54 @@ def test_g0_guard_enforced_when_not_skipped(train_mod: ModuleType, eval_mod: Mod
             ]
         )
 
-    (tmp / "g0_bad_data").mkdir()
     m_bad, p1, p2_ok = _write_g0_files(tmp / "g0_bad_data", data_pass=False, abort_stage=False)
     with pytest.raises(RuntimeError, match="gate_v3_g0_data_pass"):
         train_mod.verify_gate_v3_g0_passed(
             manifest_path=m_bad, pilot_gpu4pyscf_path=p1, pilot_generativeqc_path=p2_ok
         )
 
-    (tmp / "g0_bad_abort").mkdir()
+    m_dry, p1_d, p2_d = _write_g0_files(tmp / "g0_dry", dry_run=True)
+    with pytest.raises(RuntimeError, match="dry_run"):
+        train_mod.verify_gate_v3_g0_passed(manifest_path=m_dry, pilot_gpu4pyscf_path=p1_d, pilot_generativeqc_path=p2_d)
+
     m_ok, p1_ok, p2_ab = _write_g0_files(tmp / "g0_bad_abort", data_pass=True, abort_stage=True)
     with pytest.raises(RuntimeError, match="capability_aborted"):
         eval_mod.verify_gate_v3_g0_passed(
             manifest_path=m_ok, pilot_gpu4pyscf_path=p1_ok, pilot_generativeqc_path=p2_ab
         )
 
-    (tmp / "g0_good").mkdir()
+    # Failed fd, missing cost_pilot, n_passed=0, failed hessian, and failed zero_leakage_pass all rejected.
+    m_f, p1_f, p2_f = _write_g0_files(tmp / "g0_bad_stages")
+    p1_data = _valid_pilot()
+    p1_data["stages"]["fd"]["pass"] = False
+    p1_f.write_text(json.dumps(p1_data), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="fd"):
+        train_mod.verify_gate_v3_g0_passed(manifest_path=m_f, pilot_gpu4pyscf_path=p1_f, pilot_generativeqc_path=p2_f)
+
+    p1_data = _valid_pilot()
+    p1_data["stages"]["cost_pilot"]["n_passed"] = 0
+    p1_f.write_text(json.dumps(p1_data), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="cost_pilot"):
+        eval_mod.verify_gate_v3_g0_passed(manifest_path=m_f, pilot_gpu4pyscf_path=p1_f, pilot_generativeqc_path=p2_f)
+
+    p1_data = _valid_pilot()
+    del p1_data["stages"]["hessian"]
+    p1_f.write_text(json.dumps(p1_data), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="missing required stage 'hessian'"):
+        train_mod.verify_gate_v3_g0_passed(manifest_path=m_f, pilot_gpu4pyscf_path=p1_f, pilot_generativeqc_path=p2_f)
+
+    # Lanczos fallback passes when analytic_2cm1_gate_pass is False and all lanczos_checks pass.
+    p1_data = _valid_pilot()
+    p1_data["stages"]["hessian"] = {"analytic_2cm1_gate_pass": False, "lanczos_checks": [{"passes_5cm1_gate": True}]}
+    p1_f.write_text(json.dumps(p1_data), encoding="utf-8")
+    assert train_mod.verify_gate_v3_g0_passed(manifest_path=m_f, pilot_gpu4pyscf_path=p1_f, pilot_generativeqc_path=p2_f)["passed"] is True
+
+    m_data = json.loads(m_f.read_text(encoding="utf-8"))
+    m_data["four_way_zero_overlap_audit"]["zero_leakage_pass"] = False
+    m_f.write_text(json.dumps(m_data), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="zero_leakage_pass"):
+        train_mod.verify_gate_v3_g0_passed(manifest_path=m_f, pilot_gpu4pyscf_path=p1_f, pilot_generativeqc_path=p2_f)
+
     mg, pg1, pg2 = _write_g0_files(tmp / "g0_good", data_pass=True, abort_stage=False)
     info = train_mod.verify_gate_v3_g0_passed(manifest_path=mg, pilot_gpu4pyscf_path=pg1, pilot_generativeqc_path=pg2)
     assert info["passed"] is True
@@ -608,7 +661,14 @@ def test_export_queue_clustering_blinding_bijection_and_evidence(
     ]
     for arm_name, cands in (("A", arm_a_cands), ("D1", arm_d1_cands), ("Classical_SE_GAD", arm_segad_cands)):
         (wc_dir / f"world_c_arm_{arm_name}.json").write_text(
-            json.dumps({"schema": "rxnrlvr-v3-1-world-c-arm/v1", "arm": arm_name, "candidates": cands}),
+            json.dumps(
+                {
+                    "schema": "rxnrlvr-v3-1-world-c-arm/v1",
+                    "arm": arm_name,
+                    "blind_npz_sha256": "deadbeef" * 8,
+                    "candidates": cands,
+                }
+            ),
             encoding="utf-8",
         )
     (wc_dir / "v3_1_world_c_summary.json").write_text(
@@ -699,3 +759,242 @@ def test_export_queue_clustering_blinding_bijection_and_evidence(
         renamed.append(cc)
     anon_renamed, _, _ = eval_mod.cluster_and_blind_candidates(list(reversed(renamed)), rmsd_tol_ang=0.05, shuffle_seed=99)
     assert anon_renamed == anon
+
+    # Exact-tie rotated identical geometries are invariant to input order reversal.
+    tie_a = _cand("A", "rxn_000", "chan_0011223344556677", ts_base, k_idx=0, grad_rms=1.0e-4, barrier=20.0)
+    tie_b = _cand("D1", "rxn_000", "chan_0011223344556677", (ts_base @ rot.T) + np.array([1.0, 2.0, 3.0]), k_idx=0, grad_rms=1.0e-4, barrier=20.0)
+    a1, _, _ = eval_mod.cluster_and_blind_candidates([tie_a, tie_b], rmsd_tol_ang=0.05, shuffle_seed=7)
+    a2, _, _ = eval_mod.cluster_and_blind_candidates([tie_b, tie_a], rmsd_tol_ang=0.05, shuffle_seed=7)
+    assert a1 == a2
+
+    # Mirror-image enantiomers stay separate under default SO(3) and merge under O(3).
+    ts_chiral = np.array([[0.0, 0.0, 0.0], [1.1, 0.0, 0.0], [0.0, 1.3, 0.0], [0.0, 0.0, 1.5]], dtype=np.float64)
+    ts_mirror = -ts_chiral
+    en_a = _cand("A", "rxn_000", "chan_0011223344556677", ts_chiral, k_idx=0, grad_rms=1.0e-4, barrier=20.0)
+    en_b = _cand("D1", "rxn_000", "chan_0011223344556677", ts_mirror, k_idx=0, grad_rms=1.0e-4, barrier=20.0)
+    so3_q, _, _ = eval_mod.cluster_and_blind_candidates([en_a, en_b], rmsd_tol_ang=0.05, allow_improper_reflection=False)
+    o3_q, _, _ = eval_mod.cluster_and_blind_candidates([en_a, en_b], rmsd_tol_ang=0.05, allow_improper_reflection=True)
+    assert so3_q["n_candidates"] == 2 and so3_q["dedup_alignment_group"] == "SO(3)"
+    assert o3_q["n_candidates"] == 1 and o3_q["dedup_alignment_group"] == "O(3)"
+
+    # WL3 channel_display with hex 'f0'/'d0'/'d1' & BH9/rdb7 IDs pass; _HEX_KEY_RE prefix bypasses fail.
+    wl3_cand = dict(anon["candidates"][0])
+    wl3_cand["reactant_id"] = "BH9_01_1TS"
+    wl3_cand["canonical_channel_key"] = "chan_d0d1f03d8ea3e5e3"
+    wl3_cand["channel_display"] = "WL3:aabbccddeeff,f03d8ea3e5e3 [B=[]|F=[(1, 6)]]"
+    eval_mod.assert_queue_json_blinded(
+        {"schema": "blind-quantum-audit-queue/v1", "candidates": [wl3_cand]},
+        observed_arm_labels={"A", "D0", "D1", "F0", "Classical_SE_GAD"},
+    )
+    for bad_key in ("from_d1_0011223344556677", "d0_0011223344556677"):
+        bad = dict(wl3_cand, canonical_channel_key=bad_key)
+        with pytest.raises(AssertionError, match="Blind queue assertion FAILED"):
+            eval_mod.assert_queue_json_blinded(
+                {"schema": "blind-quantum-audit-queue/v1", "candidates": [bad]},
+                observed_arm_labels={"D0", "D1"},
+            )
+    bad_wl3 = dict(wl3_cand, channel_display="WL3:aabbccddeeff [B=from_D1|F=[]]")
+    with pytest.raises(AssertionError, match="Blind queue assertion FAILED"):
+        eval_mod.assert_queue_json_blinded({"schema": "blind-quantum-audit-queue/v1", "candidates": [bad_wl3]})
+
+    # Resolved-path dedup, wrong schema, duplicate arm, mismatched blind_npz_sha256, and non-zero DFT in evidence.
+    out_dedup = tmp_path / "exported_dedup"
+    rel_a = wc_dir / "." / "world_c_arm_A.json"
+    assert eval_mod.run([
+        "--mode", "export_queue",
+        "--world-c-dir", str(wc_dir),
+        "--arm-eval-json", str(rel_a),
+        "--out-dir", str(out_dedup),
+    ]) == 0
+    assert json.loads((out_dedup / "v3_1_export_summary.json").read_text())["n_raw_candidates"] == 6
+
+    bad_dir = tmp_path / "wc_bad"
+    bad_dir.mkdir()
+    (bad_dir / "world_c_arm_A.json").write_text(json.dumps({"schema": "WRONG/v9", "arm": "A", "blind_npz_sha256": "aa", "candidates": []}))
+    with pytest.raises(ValueError, match="Invalid schema"):
+        eval_mod.run(["--mode", "export_queue", "--world-c-dir", str(bad_dir)])
+
+    dup_dir = tmp_path / "wc_dup"
+    dup_dir.mkdir()
+    (dup_dir / "world_c_arm_A.json").write_text(json.dumps({"schema": "rxnrlvr-v3-1-world-c-arm/v1", "arm": "A", "blind_npz_sha256": "aa", "candidates": []}))
+    (dup_dir / "world_c_arm_A_copy.json").write_text(json.dumps({"schema": "rxnrlvr-v3-1-world-c-arm/v1", "arm": "A", "blind_npz_sha256": "aa", "candidates": []}))
+    with pytest.raises(ValueError, match="Duplicate arm"):
+        eval_mod.run(["--mode", "export_queue", "--world-c-dir", str(dup_dir)])
+
+    sha_dir = tmp_path / "wc_sha"
+    sha_dir.mkdir()
+    (sha_dir / "world_c_arm_A.json").write_text(json.dumps({"schema": "rxnrlvr-v3-1-world-c-arm/v1", "arm": "A", "blind_npz_sha256": "aa", "candidates": []}))
+    (sha_dir / "world_c_arm_B.json").write_text(json.dumps({"schema": "rxnrlvr-v3-1-world-c-arm/v1", "arm": "B", "blind_npz_sha256": "bb", "candidates": []}))
+    with pytest.raises(ValueError, match="Mismatched blind_npz_sha256"):
+        eval_mod.run(["--mode", "export_queue", "--world-c-dir", str(sha_dir)])
+
+    (wc_dir / "v3_1_world_c_summary.json").write_text(
+        json.dumps({"schema": "rxnrlvr-v3-1-world-c-summary/v1", "total_oracle_calls": 10, "dft_calls_used": 999, "arms": {}, "paired_vs_A": {}})
+    )
+    with pytest.raises(AssertionError, match="Non-zero dft_calls_used"):
+        eval_mod._assemble_online_evidence(
+            train_runs_dir=None, dev_curve_json=None, fixed_x0_json=None, world_c_dir=wc_dir, export_summary=esum
+        )
+
+
+def test_review_85_regressions(
+    train_mod: ModuleType, eval_mod: ModuleType, v3_fixtures: dict[str, Any]
+) -> None:
+    from rxnrlvr.oracles import MoleculeInput
+
+    tmp = v3_fixtures["tmp_path"]
+    sft = v3_fixtures["sft_ckpt"]
+    d1 = v3_fixtures["d1_ckpt"]
+    f_ck = v3_fixtures["f_ckpt"]
+    blind_npz = v3_fixtures["blind_npz"]
+    buf_path = v3_fixtures["buf_path"]
+    se_recs = v3_fixtures["se_recs"]
+
+    # #5: reject --mode offline on B, C, E, F.
+    for arm in ("B", "C", "E", "F"):
+        with pytest.raises(ValueError, match="cannot run in --mode offline"):
+            train_mod.run([
+                "--arm", arm, "--mode", "offline", "--device", "cpu", "--oracle", "mock",
+                "--init-ckpt", str(sft), "--offline-buffer", str(buf_path), "--skip-g0-check", "--dry-run",
+            ])
+
+    # Minor: ReactantOnlyMultiMockOracle accepts `molecules=` keyword argument matching QuantumOracle.
+    mol = MoleculeInput(se_recs[0].atomic_numbers, se_recs[0].r_coords_ang, charge=0.0, uhf=1)
+    for mod in (train_mod, eval_mod):
+        ora = mod.ReactantOnlyMultiMockOracle()
+        res = ora.evaluate_batch(molecules=[mol], want_forces=False)
+        assert res.calls_consumed == 1
+
+    # Minor: Arm A in-place init_ckpt == out_dir/ckpt_final.pt does not raise SameFileError.
+    same_dir = tmp / "arm_A_inplace"
+    same_dir.mkdir()
+    same_ckpt = same_dir / "ckpt_final.pt"
+    same_ckpt.write_bytes(sft.read_bytes())
+    assert train_mod.run([
+        "--arm", "A", "--device", "cpu", "--oracle", "mock",
+        "--init-ckpt", str(same_ckpt), "--out-dir", str(same_dir), "--skip-g0-check",
+    ]) == 0
+    assert (same_dir / "ckpt_0k.pt").read_bytes() == sft.read_bytes()
+
+    # Minor: symlink to blind_test or bh9_04_external_ood rejected by dev_curve.
+    sym_blind = tmp / "totally_innocent_dev.npz"
+    sym_blind.symlink_to(blind_npz)
+    with pytest.raises(ValueError, match="blind-test/OOD"):
+        eval_mod.run([
+            "--mode", "dev_curve", "--device", "cpu", "--oracle", "mock",
+            "--dev-npz", str(sym_blind), "--ckpt-spec", f"A:0k:{sft}", "--skip-g0-check",
+        ])
+
+    # #7: _precompute_reactant_energies clears foreign NPZ r_energy_eh and recomputes with active oracle.
+    for r in se_recs:
+        r.r_energy_eh = -100.0
+    ora = eval_mod.ReactantOnlyMultiMockOracle([(r.atomic_numbers, r.r_coords_ang) for r in se_recs])
+    sp_n = eval_mod._precompute_reactant_energies(se_recs, ora)
+    assert sp_n == len(se_recs)
+    assert all(r.r_energy_eh is not None and abs(r.r_energy_eh - (-100.0)) > 1.0 for r in se_recs)
+
+    # #7: Position-independent eval seed (D1 alone vs A + D1).
+    wc_solo = tmp / "wc_solo"
+    wc_pair = tmp / "wc_pair"
+    assert eval_mod.run([
+        "--mode", "world_c", "--device", "cpu", "--oracle", "mock",
+        "--blind-npz", str(blind_npz), "--arm-ckpt", f"D1:{d1}",
+        "--k-max", "2", "--n-ode-steps", "2", "--gad-steps", "1",
+        "--n-lanczos", "2", "--irc-steps", "2", "--max-oracle-calls", "600",
+        "--seed", "777", "--out-dir", str(wc_solo), "--skip-g0-check",
+    ]) == 0
+    assert eval_mod.run([
+        "--mode", "world_c", "--device", "cpu", "--oracle", "mock",
+        "--blind-npz", str(blind_npz), "--arm-ckpt", f"A:{sft}", "--arm-ckpt", f"D1:{d1}",
+        "--k-max", "2", "--n-ode-steps", "2", "--gad-steps", "1",
+        "--n-lanczos", "2", "--irc-steps", "2", "--max-oracle-calls", "600",
+        "--seed", "777", "--out-dir", str(wc_pair), "--skip-g0-check",
+    ]) == 0
+    d1_solo = json.loads((wc_solo / "world_c_arm_D1.json").read_text())
+    d1_pair = json.loads((wc_pair / "world_c_arm_D1.json").read_text())
+    assert d1_solo["seed"] == d1_pair["seed"]
+
+    # #3 & #8 & minor: persistent SP cache across partial/full resume, stale ckpt/hyperparam rejected,
+    # comparable event_entropy_nats, SE-GAD db_sig=None, and equal_budget_vs_A_Kmax when segad_trials > k_max.
+    wc_r = tmp / "wc_resume"
+    assert eval_mod.run([
+        "--mode", "world_c", "--device", "cpu", "--oracle", "mock",
+        "--blind-npz", str(blind_npz), "--arm-ckpt", f"A:{sft}",
+        "--k-max", "2", "--n-ode-steps", "2", "--gad-steps", "1",
+        "--n-lanczos", "2", "--irc-steps", "2", "--max-oracle-calls", "1000",
+        "--out-dir", str(wc_r), "--skip-g0-check",
+    ]) == 0
+    s1 = json.loads((wc_r / "v3_1_world_c_summary.json").read_text())
+    assert s1["shared_reactant_sp_calls"] == 2
+    assert s1["new_reactant_sp_calls_this_run"] == 2
+    assert (wc_r / "shared_reactant_energies.json").is_file()
+
+    # Partial resume adding F + SE-GAD (segad_trials=4 > k_max=2): SP is NOT re-charged.
+    assert eval_mod.run([
+        "--mode", "world_c", "--device", "cpu", "--oracle", "mock",
+        "--blind-npz", str(blind_npz), "--arm-ckpt", f"A:{sft}", "--arm-ckpt", f"F:{f_ck}",
+        "--include-segad", "--segad-trials", "4",
+        "--k-max", "2", "--n-ode-steps", "2", "--gad-steps", "1",
+        "--n-lanczos", "2", "--irc-steps", "2", "--max-oracle-calls", "1000",
+        "--resume", "--out-dir", str(wc_r), "--skip-g0-check",
+    ]) == 0
+    s2 = json.loads((wc_r / "v3_1_world_c_summary.json").read_text())
+    assert "A" in s2["resumed_arms"]
+    assert s2["shared_reactant_sp_calls"] == 2
+    assert s2["new_reactant_sp_calls_this_run"] == 0
+    assert s2["arms"]["Classical_SE_GAD"]["metrics_by_k"]["K=2"]["event_entropy_nats"] is None
+    assert s2["arms"]["Classical_SE_GAD"]["metrics_by_k"]["K=2"]["empirical_delta_b_entropy_nats"] is None
+    f_k2 = s2["arms"]["F"]["metrics_by_k"]["K=2"]
+    assert f_k2["event_entropy_nats"] == f_k2["empirical_delta_b_entropy_nats"]
+    assert f_k2["policy_event_entropy_nats"] is not None
+    assert "equal_budget_vs_A_Kmax" in s2["paired_vs_A"]["Classical_SE_GAD"]
+
+    # Full resume preserves shared_reactant_sp_calls == 2 and total_oracle_calls.
+    assert eval_mod.run([
+        "--mode", "world_c", "--device", "cpu", "--oracle", "mock",
+        "--blind-npz", str(blind_npz), "--arm-ckpt", f"A:{sft}", "--arm-ckpt", f"F:{f_ck}",
+        "--include-segad", "--segad-trials", "4",
+        "--k-max", "2", "--n-ode-steps", "2", "--gad-steps", "1",
+        "--n-lanczos", "2", "--irc-steps", "2", "--max-oracle-calls", "1000",
+        "--resume", "--out-dir", str(wc_r), "--skip-g0-check",
+    ]) == 0
+    s3 = json.loads((wc_r / "v3_1_world_c_summary.json").read_text())
+    assert set(s3["resumed_arms"]) == {"A", "F", "Classical_SE_GAD"}
+    assert s3["shared_reactant_sp_calls"] == 2
+    assert s3["total_oracle_calls"] == s2["total_oracle_calls"]
+
+    # Stale resume rejected when checkpoint or n_ode_steps changes.
+    assert eval_mod.run([
+        "--mode", "world_c", "--device", "cpu", "--oracle", "mock",
+        "--blind-npz", str(blind_npz), "--arm-ckpt", f"A:{d1}",
+        "--k-max", "2", "--n-ode-steps", "2", "--gad-steps", "1",
+        "--n-lanczos", "2", "--irc-steps", "2", "--max-oracle-calls", "1000",
+        "--resume", "--out-dir", str(wc_r), "--skip-g0-check",
+    ]) == 0
+    s4 = json.loads((wc_r / "v3_1_world_c_summary.json").read_text())
+    assert "A" not in s4["resumed_arms"]
+    assert s4["arms"]["A"]["checkpoint_sha256"] == file_sha256(d1)
+
+    assert eval_mod.run([
+        "--mode", "world_c", "--device", "cpu", "--oracle", "mock",
+        "--blind-npz", str(blind_npz), "--arm-ckpt", f"A:{d1}",
+        "--k-max", "2", "--n-ode-steps", "3", "--gad-steps", "1",
+        "--n-lanczos", "2", "--irc-steps", "2", "--max-oracle-calls", "1000",
+        "--resume", "--out-dir", str(wc_r), "--skip-g0-check",
+    ]) == 0
+    s5 = json.loads((wc_r / "v3_1_world_c_summary.json").read_text())
+    assert "A" not in s5["resumed_arms"]
+    assert s5["arms"]["A"]["n_ode_steps"] == 3
+
+    # Minor: _assemble_online_evidence rejects duplicate (arm, tag) training summaries.
+    tr_dup = tmp / "tr_dup"
+    (tr_dup / "d1").mkdir(parents=True)
+    (tr_dup / "d2").mkdir(parents=True)
+    stub = {"arm": "A", "tag": None, "oracle_calls_used": 0, "dft_calls_used": 0}
+    (tr_dup / "d1" / "arm_A_summary.json").write_text(json.dumps(stub))
+    (tr_dup / "d2" / "arm_A_summary.json").write_text(json.dumps(stub))
+    with pytest.raises(ValueError, match="Duplicate training summary key"):
+        eval_mod._assemble_online_evidence(
+            train_runs_dir=tr_dup, dev_curve_json=None, fixed_x0_json=None, world_c_dir=None,
+            export_summary={"dft_calls_used": 0},
+        )

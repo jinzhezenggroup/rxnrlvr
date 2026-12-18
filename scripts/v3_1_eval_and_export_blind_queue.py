@@ -110,7 +110,10 @@ FORBIDDEN_DFT_ORACLES: frozenset[str] = frozenset(
 )
 
 _UUID_V4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
-_HEX_KEY_RE = re.compile(r"^[a-z0-9_]*[0-9a-f]{12,}$")
+_HEX_KEY_RE = re.compile(r"^(?:chan|graph)_[0-9a-f]{12,64}$")
+_WL3_DISPLAY_RE = re.compile(
+    r"^WL3:[0-9a-f]{12}(?:,[0-9a-f]{12})*(?: \[B=\[(?:\(\d+, \d+\)(?:, \(\d+, \d+\))*)?\]\|F=\[(?:\(\d+, \d+\)(?:, \(\d+, \d+\))*)?\]\])?$"
+)
 
 FORBIDDEN_ANON_KEY_EXACT: frozenset[str] = frozenset(
     {
@@ -221,7 +224,10 @@ FORBIDDEN_ANON_VALUE_TOKENS: tuple[str, ...] = (
     "distill",
 )
 
-_SHORT_ARM_BOUNDARY_RE = re.compile(r"\b(arm[\s_-]*(?:a|b|c|d0?|d1|e|f0?)|d0|d1|f0|sft|gad)\b", re.IGNORECASE)
+_SHORT_ARM_BOUNDARY_RE = re.compile(
+    r"(?:^|[^a-z0-9])(arm[\s_-]*(?:a|b|c|d0?|d1|e|f0?)|d0|d1|f0|sft|gad)(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
 _SINGLE_ARM_LETTER_RE = re.compile(r"^[ABCDEF]$")
 
 
@@ -300,19 +306,19 @@ class ReactantOnlyMultiMockOracle(QuantumOracle):
 
     def evaluate_batch(
         self,
-        mols: list[MoleculeInput],
+        molecules: list[MoleculeInput],
         *,
         want_forces: bool = True,
         want_electronic: bool = False,
     ) -> OracleBatchResult:
         _ = want_electronic
-        n_m = len(mols)
+        n_m = len(molecules)
         self.total_calls += n_m
         energies = np.zeros(n_m, dtype=np.float64)
         converged = np.zeros(n_m, dtype=bool)
         s2_exp = np.zeros(n_m, dtype=np.float64)
         forces: list[np.ndarray] | None = [] if want_forces else None
-        for idx, mol in enumerate(mols):
+        for idx, mol in enumerate(molecules):
             key = (mol.n_atoms, tuple(int(v) for v in mol.atomic_numbers.tolist()))
             well = self._wells.get(key) or self._register_reactant(mol.atomic_numbers, mol.coords_ang)
             sub = well.evaluate_batch([mol], want_forces=want_forces)
@@ -381,6 +387,13 @@ def verify_gate_v3_g0_passed(
         if label == "manifest":
             if data.get("gate_v3_g0_data_pass") is not True:
                 failures.append(f"manifest gate_v3_g0_data_pass is not True ({data.get('gate_v3_g0_data_pass')!r})")
+            if data.get("dry_run") is True:
+                failures.append(f"manifest ({p}) has dry_run=True (must be a formal frozen split)")
+            for audit_key in ("four_way_zero_overlap_audit", "reloaded_four_way_audit"):
+                audit = data.get(audit_key)
+                if audit is not None:
+                    if not isinstance(audit, dict) or audit.get("zero_leakage_pass") is not True:
+                        failures.append(f"manifest {audit_key}.zero_leakage_pass is not True")
         else:
             if data.get("capability_aborted") is True:
                 failures.append(f"{label} ({p}) has top-level capability_aborted=True")
@@ -388,9 +401,42 @@ def verify_gate_v3_g0_passed(
             if not isinstance(stages, dict) or not stages:
                 failures.append(f"{label} ({p}) has empty/missing 'stages' section")
             else:
-                for st_name, st_val in stages.items():
-                    if isinstance(st_val, dict) and st_val.get("capability_aborted") is True:
+                for extra_name, extra_val in stages.items():
+                    if isinstance(extra_val, dict) and extra_val.get("capability_aborted") is True and extra_name not in ("fd", "hessian", "cost_pilot"):
+                        failures.append(f"{label} stage '{extra_name}' has capability_aborted=True")
+                for st_name in ("fd", "hessian", "cost_pilot"):
+                    st_val = stages.get(st_name)
+                    if not isinstance(st_val, dict):
+                        failures.append(f"{label} ({p}) missing required stage '{st_name}'")
+                        continue
+                    if st_val.get("capability_aborted") is True:
                         failures.append(f"{label} stage '{st_name}' has capability_aborted=True")
+                    if st_val.get("budget_exhausted") is True:
+                        failures.append(f"{label} stage '{st_name}' has budget_exhausted=True")
+                fd = stages.get("fd")
+                if isinstance(fd, dict) and fd.get("pass") is not True:
+                    failures.append(f"{label} stage 'fd' did not pass (pass={fd.get('pass')!r})")
+                hess = stages.get("hessian")
+                if isinstance(hess, dict):
+                    an_ok = hess.get("analytic_2cm1_gate_pass") is True
+                    l_checks = hess.get("lanczos_checks")
+                    lan_ok = (
+                        isinstance(l_checks, list)
+                        and len(l_checks) > 0
+                        and all(isinstance(c, dict) and c.get("passes_5cm1_gate") is True for c in l_checks)
+                    )
+                    if not (an_ok or lan_ok):
+                        failures.append(
+                            f"{label} stage 'hessian' failed (neither analytic_2cm1_gate_pass nor lanczos_checks passed)"
+                        )
+                cp = stages.get("cost_pilot")
+                if isinstance(cp, dict):
+                    n_att = int(cp.get("n_attempted", 0) or 0)
+                    n_pas = int(cp.get("n_passed", 0) or 0)
+                    if n_att <= 0 or n_pas <= 0:
+                        failures.append(
+                            f"{label} stage 'cost_pilot' did not certify any candidate (n_passed={n_pas}, n_attempted={n_att})"
+                        )
     if failures:
         raise RuntimeError(
             "Gate V3-G0 pre-check FAILED (refusing to start #11 eval; pass --skip-g0-check ONLY for unit tests/mocks):\n"
@@ -450,6 +496,12 @@ def _safe_slug(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", text.strip()) or "item"
 
 
+def _derive_eval_seed(base_seed: int, label: str) -> int:
+    """Position-independent deterministic 31-bit seed keyed by ``(base_seed, label)``."""
+    digest = hashlib.sha256(f"v3_1_eval_seed:{int(base_seed)}:{label}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], "little") & 0x7FFFFFFF
+
+
 def _shannon_entropy_nats(counts: dict[Any, int]) -> float:
     total = sum(int(v) for v in counts.values() if v > 0)
     if total <= 0:
@@ -490,11 +542,13 @@ def _k_reporting_list(k_max: int) -> list[int]:
 def _load_strict_single_ended(npz_path: Path, *, forbid_blind_name: bool = False) -> tuple[list[Any], str]:
     if not npz_path.is_file():
         raise FileNotFoundError(f"Dataset NPZ not found: {npz_path}")
-    if forbid_blind_name and "blind_test" in str(npz_path).lower():
-        raise ValueError(
-            f"Refusing to run dev-only evaluation on blind-test path {npz_path!s}. "
-            "Pass --allow-custom-dev-path only if intentionally testing a renamed synthetic file."
-        )
+    if forbid_blind_name:
+        for cand_str in (str(npz_path).lower(), str(npz_path.resolve()).lower()):
+            if "blind_test" in cand_str or "bh9_04_external_ood" in cand_str:
+                raise ValueError(
+                    f"Refusing to run dev-only evaluation on blind-test/OOD path {npz_path!s} (resolved: {npz_path.resolve()!s}). "
+                    "Pass --allow-custom-dev-path only if intentionally testing a renamed synthetic file."
+                )
     recs = load_records_npz(npz_path, require_single_ended=True)
     for rec in recs:
         if rec.p_coords_ang is not None or rec.ts_coords_ang is not None or rec.b_p is not None:
@@ -508,8 +562,26 @@ def _precompute_reactant_energies(
     oracle: QuantumOracle,
     *,
     max_calls: int | None = None,
+    clear_existing: bool = True,
+    cached_energies: dict[str, float | None] | None = None,
+    evaluated_ids: set[str] | None = None,
 ) -> int:
-    missing = [r for r in records if r.r_energy_eh is None]
+    """Compute reactant single-point energies strictly with the active oracle.
+
+    When ``clear_existing=True`` (default), any pre-populated ``r_energy_eh`` loaded from the NPZ
+    is cleared first so foreign-PES energies can never corrupt barrier computation.
+    """
+    if clear_existing:
+        for r in records:
+            r.r_energy_eh = None
+    if cached_energies is not None:
+        for r in records:
+            rid = str(r.reaction_id)
+            if rid in cached_energies:
+                val = cached_energies[rid]
+                r.r_energy_eh = float(val) if (val is not None and math.isfinite(float(val))) else None
+    skip_ids = evaluated_ids or set()
+    missing = [r for r in records if r.r_energy_eh is None and str(r.reaction_id) not in skip_ids]
     if not missing:
         return 0
     if max_calls is not None and len(missing) > max_calls:
@@ -752,7 +824,8 @@ def _summarize_k_metrics(
         uniq_per_rxn: list[int] = []
         min_bars: list[float] = []
         chan_counter: Counter[tuple[str, str]] = Counter()
-        db_sig_counter: Counter[tuple[str, str]] = Counter()
+        per_rxn_chan_ents: list[float] = []
+        per_rxn_db_ents: list[float] = []
         pol_ents: list[float] = []
         per_rxn: list[dict[str, Any]] = []
 
@@ -760,6 +833,8 @@ def _summarize_k_metrics(
             grp = by_rec[r_i][:k_eval]
             n_cands += len(grp)
             chans: set[str] = set()
+            rxn_chan_counter: Counter[str] = Counter()
+            rxn_db_counter: Counter[str] = Counter()
             valid_bars: list[float] = []
             has_idx1 = False
             for it in grp:
@@ -778,11 +853,18 @@ def _summarize_k_metrics(
                     assert ver.channel_key is not None
                     chans.add(ver.channel_key)
                     chan_counter[(rec.reaction_id, ver.channel_key)] += 1
+                    rxn_chan_counter[ver.channel_key] += 1
                     valid_bars.append(float(ver.barrier_fwd_kcal))
-                db_sig_counter[(rec.reaction_id, str(it["db_sig"]))] += 1
+                db_sig_val = it.get("db_sig")
+                if db_sig_val is not None:
+                    rxn_db_counter[str(db_sig_val)] += 1
                 pe = it.get("policy_entropy")
                 if pe is not None and math.isfinite(float(pe)):
                     pol_ents.append(float(pe))
+            if rxn_chan_counter:
+                per_rxn_chan_ents.append(_shannon_entropy_nats(rxn_chan_counter))
+            if rxn_db_counter:
+                per_rxn_db_ents.append(_shannon_entropy_nats(rxn_db_counter))
 
             nc = len(chans)
             any_idx1 += int(has_idx1)
@@ -806,6 +888,7 @@ def _summarize_k_metrics(
             )
 
         total_uniq = int(sum(uniq_per_rxn))
+        emp_db_ent = float(np.mean(per_rxn_db_ents)) if per_rxn_db_ents else None
         out[f"K={k_eval}"] = {
             "n_reactants": n_rxn,
             "n_candidates": n_cands,
@@ -825,8 +908,10 @@ def _summarize_k_metrics(
             "mean_unique_channels_per_reactant": float(np.mean(uniq_per_rxn)) if uniq_per_rxn else 0.0,
             "unique_channels_per_1k_calls": float(1000.0 * total_uniq / max(calls_k, 1)),
             "channel_entropy_nats": _shannon_entropy_nats(chan_counter),
-            "event_entropy_nats": float(np.mean(pol_ents)) if (is_factorized and pol_ents) else _shannon_entropy_nats(db_sig_counter),
-            "empirical_delta_b_entropy_nats": _shannon_entropy_nats(db_sig_counter),
+            "mean_per_reactant_channel_entropy_nats": float(np.mean(per_rxn_chan_ents)) if per_rxn_chan_ents else 0.0,
+            # Comparable mean per-reactant empirical ΔB entropy across all ΔB-producing arms (None for SE-GAD).
+            "event_entropy_nats": emp_db_ent,
+            "empirical_delta_b_entropy_nats": emp_db_ent,
             "policy_event_entropy_nats": float(np.mean(pol_ents)) if (is_factorized and pol_ents) else None,
             "median_min_barrier_kcal": float(np.median(min_bars)) if min_bars else None,
             "mean_search_cost_evals": float(np.mean(executed_costs)) if executed_costs else 0.0,
@@ -1083,7 +1168,8 @@ def _evaluate_classical_segad_on_records(
                 {
                     "r_idx": r_idx,
                     "k_index": k_i,
-                    "db_sig": f"segad_{k_i}",
+                    # Classical SE-GAD has no ΔB event head; leave None so empirical_delta_b_entropy is not inflated.
+                    "db_sig": None,
                     "policy_entropy": None,
                 }
             )
@@ -1139,10 +1225,48 @@ def _evaluate_classical_segad_on_records(
     }
 
 
+def _paired_stats_pair(base_block: dict[str, Any], oth_block: dict[str, Any]) -> dict[str, Any] | None:
+    b_map = {d["reactant_id"]: d for d in base_block.get("per_reactant", [])}
+    o_map = {d["reactant_id"]: d for d in oth_block.get("per_reactant", [])}
+    shared_ids = sorted(set(b_map.keys()) & set(o_map.keys()))
+    if not shared_ids:
+        return None
+    b_ge1 = [bool(b_map[i]["has_ge_1_channel"]) for i in shared_ids]
+    o_ge1 = [bool(o_map[i]["has_ge_1_channel"]) for i in shared_ids]
+    b_ge2 = [bool(b_map[i]["has_ge_2_channels"]) for i in shared_ids]
+    o_ge2 = [bool(o_map[i]["has_ge_2_channels"]) for i in shared_ids]
+    b_idx = [bool(b_map[i]["any_index1"]) for i in shared_ids]
+    o_idx = [bool(o_map[i]["any_index1"]) for i in shared_ids]
+    b_cnt = [float(b_map[i]["n_unique_channels"]) for i in shared_ids]
+    o_cnt = [float(o_map[i]["n_unique_channels"]) for i in shared_ids]
+    bar_ids = [
+        i for i in shared_ids
+        if b_map[i].get("min_barrier_kcal") is not None and o_map[i].get("min_barrier_kcal") is not None
+    ]
+    bar_test = (
+        paired_wilcoxon_pvalue(
+            [float(b_map[i]["min_barrier_kcal"]) for i in bar_ids],
+            [float(o_map[i]["min_barrier_kcal"]) for i in bar_ids],
+        )
+        if bar_ids
+        else None
+    )
+    return {
+        "n_shared_reactants": len(shared_ids),
+        "mcnemar_ge_1_channel": exact_mcnemar_pvalue(b_ge1, o_ge1),
+        "mcnemar_ge_2_channels": exact_mcnemar_pvalue(b_ge2, o_ge2),
+        "mcnemar_any_index1": exact_mcnemar_pvalue(b_idx, o_idx),
+        "wilcoxon_unique_channels": paired_wilcoxon_pvalue(b_cnt, o_cnt),
+        "wilcoxon_min_barrier_kcal": bar_test,
+    }
+
+
 def _paired_stats_vs_baseline(
     baseline_rep: dict[str, Any],
     other_rep: dict[str, Any],
     k_values: list[int],
+    *,
+    extra_other_k: int | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {}
     base_mk = baseline_rep.get("metrics_by_k", {})
@@ -1151,40 +1275,18 @@ def _paired_stats_vs_baseline(
         kk = f"K={k_eval}"
         if kk not in base_mk or kk not in oth_mk:
             continue
-        b_map = {d["reactant_id"]: d for d in base_mk[kk].get("per_reactant", [])}
-        o_map = {d["reactant_id"]: d for d in oth_mk[kk].get("per_reactant", [])}
-        shared_ids = sorted(set(b_map.keys()) & set(o_map.keys()))
-        if not shared_ids:
-            continue
-        b_ge1 = [bool(b_map[i]["has_ge_1_channel"]) for i in shared_ids]
-        o_ge1 = [bool(o_map[i]["has_ge_1_channel"]) for i in shared_ids]
-        b_ge2 = [bool(b_map[i]["has_ge_2_channels"]) for i in shared_ids]
-        o_ge2 = [bool(o_map[i]["has_ge_2_channels"]) for i in shared_ids]
-        b_idx = [bool(b_map[i]["any_index1"]) for i in shared_ids]
-        o_idx = [bool(o_map[i]["any_index1"]) for i in shared_ids]
-        b_cnt = [float(b_map[i]["n_unique_channels"]) for i in shared_ids]
-        o_cnt = [float(o_map[i]["n_unique_channels"]) for i in shared_ids]
-
-        bar_ids = [
-            i for i in shared_ids
-            if b_map[i].get("min_barrier_kcal") is not None and o_map[i].get("min_barrier_kcal") is not None
-        ]
-        bar_test = (
-            paired_wilcoxon_pvalue(
-                [float(b_map[i]["min_barrier_kcal"]) for i in bar_ids],
-                [float(o_map[i]["min_barrier_kcal"]) for i in bar_ids],
-            )
-            if bar_ids
-            else None
-        )
-        out[kk] = {
-            "n_shared_reactants": len(shared_ids),
-            "mcnemar_ge_1_channel": exact_mcnemar_pvalue(b_ge1, o_ge1),
-            "mcnemar_ge_2_channels": exact_mcnemar_pvalue(b_ge2, o_ge2),
-            "mcnemar_any_index1": exact_mcnemar_pvalue(b_idx, o_idx),
-            "wilcoxon_unique_channels": paired_wilcoxon_pvalue(b_cnt, o_cnt),
-            "wilcoxon_min_barrier_kcal": bar_test,
-        }
+        pair = _paired_stats_pair(base_mk[kk], oth_mk[kk])
+        if pair is not None:
+            out[kk] = pair
+    if extra_other_k is not None and k_values:
+        base_k = f"K={max(k_values)}"
+        oth_k = f"K={extra_other_k}"
+        if base_k in base_mk and oth_k in oth_mk and oth_k != base_k:
+            pair = _paired_stats_pair(base_mk[base_k], oth_mk[oth_k])
+            if pair is not None:
+                pair["baseline_k"] = base_k
+                pair["other_k"] = oth_k
+                out["equal_budget_vs_A_Kmax"] = pair
     return out
 
 
@@ -1262,6 +1364,15 @@ def _parse_arm_ckpts(arm_ckpts: list[str] | None, runs_dir: Path | None, sft_ckp
 # ---------------------------------------------------------------------------
 
 
+def _centered_coord_digest(coords: np.ndarray) -> str:
+    """Deterministic CoM-centered coordinate digest (breaks exact E(3) ties without input-order dependence)."""
+    arr = np.asarray(coords, dtype=np.float64)
+    if arr.size == 0:
+        return hashlib.sha256(b"").hexdigest()
+    c = arr - arr.mean(axis=0, keepdims=True)
+    return hashlib.sha256(np.round(c, 6).tobytes()).hexdigest()
+
+
 def _e3_invariant_coord_digest(coords: np.ndarray) -> str:
     """E(3)-invariant tie-breaker digest computed solely from sorted pairwise distances."""
     arr = np.asarray(coords, dtype=np.float64)
@@ -1326,16 +1437,18 @@ def assert_queue_json_blinded(
                 if not _UUID_V4_RE.match(val):
                     violations.append(f"candidate_uuid {val!r} at {path} is not a strict lowercase RFC-4122 v4 UUID")
                 return
-            is_hex_key = field_name == "canonical_channel_key" and bool(_HEX_KEY_RE.match(vl))
-            if not is_hex_key:
+            is_hex_key = field_name == "canonical_channel_key" and bool(_HEX_KEY_RE.match(val))
+            is_wl3_display = field_name == "channel_display" and bool(_WL3_DISPLAY_RE.match(val))
+            allow_short_hex = is_hex_key or is_wl3_display
+            if not allow_short_hex:
                 if _SINGLE_ARM_LETTER_RE.match(val) and val.upper() in short_obs:
                     violations.append(f"standalone arm letter {val!r} at {path}")
                 m = _SHORT_ARM_BOUNDARY_RE.search(val)
                 if m is not None:
-                    violations.append(f"forbidden short arm/method token {m.group(0)!r} in {val!r} at {path}")
+                    violations.append(f"forbidden short arm/method token {m.group(1)!r} in {val!r} at {path}")
             for tok in extra_tokens:
-                # Avoid false-positive on 2-3 char hex pairs like 'd0','d1','f0' inside a pure hex channel key hash.
-                if is_hex_key and len(tok) <= 3 and all(ch in "0123456789abcdef" for ch in tok):
+                # Exempt 2-3 char pure-hex tokens (e.g. 'd0','d1','f0') inside strict lowercase SHA-256 hex hashes.
+                if allow_short_hex and len(tok) <= 3 and all(ch in "0123456789abcdef" for ch in tok):
                     continue
                 if tok in vl:
                     violations.append(f"forbidden token {tok!r} in {val!r} at {path}")
@@ -1361,8 +1474,14 @@ def cluster_and_blind_candidates(
     rmsd_tol_ang: float = 0.05,
     shuffle_seed: int = 20261218,
     salt: str = "rxnrlvr-v3-1-blind-queue-v1",
+    allow_improper_reflection: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    """Cluster verified candidates across arms using an arm-label-free ordering and blind them."""
+    """Cluster verified candidates across arms using an arm-label-free ordering and blind them.
+
+    By default (``allow_improper_reflection=False``), alignment uses proper-rotation Kabsch RMSD
+    (``det(R) = +1``), so mirror-image enantiomers remain distinct clusters (set
+    ``allow_improper_reflection=True`` for ``O(3)`` dedup).
+    """
     if rmsd_tol_ang <= 0.0:
         raise ValueError(f"rmsd_tol_ang must be > 0, got {rmsd_tol_ang}")
 
@@ -1386,6 +1505,7 @@ def cluster_and_blind_candidates(
             _safe_float(cand.get("gfn2_barrier_fwd_kcal"), float("inf")),
             _safe_float(cand.get("gfn2_nu1_cm1"), 0.0),
             _e3_invariant_coord_digest(ts_arr),
+            _centered_coord_digest(ts_arr),
         )
         indexed.append((sort_key, ts_arr, cand))
     indexed.sort(key=lambda t: t[0])
@@ -1403,6 +1523,10 @@ def cluster_and_blind_candidates(
             if rep_ts.shape != ts_arr.shape:
                 continue
             r_val = float(kabsch_rmsd(ts_arr, rep_ts))
+            if allow_improper_reflection:
+                r_ref = float(kabsch_rmsd(-ts_arr, rep_ts))
+                if r_ref < r_val:
+                    r_val = r_ref
             if r_val < rmsd_tol_ang:
                 matched = cl
                 matched_rmsd = r_val
@@ -1518,6 +1642,7 @@ def cluster_and_blind_candidates(
             "mode_vector": "mass_weighted_unit",
         },
         "dedup_rmsd_tol_ang": float(rmsd_tol_ang),
+        "dedup_alignment_group": "O(3)" if allow_improper_reflection else "SO(3)",
         "k_min_convention": "1_based",
         "n_candidates": len(anon_candidates),
         "n_reactants": len(reactants_seen),
@@ -1541,6 +1666,7 @@ def cluster_and_blind_candidates(
         "warning": "DO NOT expose to any black-box DFT auditor until after all audits are frozen.",
         "shuffle_seed": int(shuffle_seed),
         "dedup_rmsd_tol_ang": float(rmsd_tol_ang),
+        "dedup_alignment_group": "O(3)" if allow_improper_reflection else "SO(3)",
         "n_raw_candidates": n_raw,
         "n_unique_candidates": n_uniq,
         "dedup_ratio": dedup_ratio,
@@ -1623,7 +1749,7 @@ def _run_dev_curve(args: argparse.Namespace, g0_info: dict[str, Any], dev: torch
                 n_ode_steps=int(args.n_ode_steps),
                 gad_steps=int(args.gad_steps),
                 use_mode_seed=args.use_mode_seed,
-                seed=int(args.seed) + 37 * s_idx,
+                seed=_derive_eval_seed(int(args.seed), f"dev:{arm_n}@{stage}"),
                 max_calls=per_cap,
                 strict_hard_budget=not bool(args.no_strict_hard_budget),
                 verify_call_reserve=args.verify_call_reserve,
@@ -1752,7 +1878,7 @@ def _run_fixed_x0(args: argparse.Namespace, g0_info: dict[str, Any], dev: torch.
         check_irc=True,
         irc_steps=int(args.irc_steps),
     )
-    sp_calls = _precompute_reactant_energies(records, oracle)
+    sp_calls = _precompute_reactant_energies(records, oracle, max_calls=args.max_oracle_calls)
 
     d1_model, _ = load_checkpoint(args.d1_ckpt, device=dev, use_ema=True)
     d1_model.eval()
@@ -1814,7 +1940,37 @@ def _run_world_c(args: argparse.Namespace, g0_info: dict[str, Any], dev: torch.d
     resumed_arms: set[str] = set()
     total_calls = 0
 
-    def _try_resume(arm_name: str) -> bool:
+    sp_cache_path = out_dir / "shared_reactant_energies.json"
+    cached_sp_energies: dict[str, float | None] = {}
+    cached_sp_eval_ids: set[str] = set()
+    cumulative_sp_calls = 0
+    if args.resume and sp_cache_path.is_file():
+        try:
+            sp_data = json.loads(sp_cache_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(sp_data, dict)
+                and sp_data.get("schema") == "rxnrlvr-v3-1-shared-reactant-sp/v1"
+                and sp_data.get("blind_npz_sha256") == blind_sha
+                and sp_data.get("oracle") == oracle_name
+            ):
+                raw_e = sp_data.get("energies_eh", {})
+                if isinstance(raw_e, dict):
+                    cached_sp_energies = {str(k): (None if v is None else float(v)) for k, v in raw_e.items()}
+                    cached_sp_eval_ids = set(str(k) for k in sp_data.get("evaluated_ids", raw_e.keys()))
+                cumulative_sp_calls = int(sp_data.get("cumulative_sp_calls", 0))
+                total_calls += cumulative_sp_calls
+        except Exception:
+            cached_sp_energies = {}
+            cached_sp_eval_ids = set()
+            cumulative_sp_calls = 0
+
+    seg_trials_eff = int(args.segad_trials) if args.segad_trials is not None else max(k_max, 1)
+    seg_gad_eff = max(1, int(args.gad_steps))
+    arm_ckpt_shas: dict[str, str] = {}
+    for arm_n, ckpt_p in arm_entries:
+        arm_ckpt_shas[arm_n] = file_sha256(ckpt_p) if ckpt_p.is_file() else ""
+
+    def _try_resume(arm_name: str, *, expected_ckpt_sha: str | None, expected_seed: int) -> bool:
         nonlocal total_calls
         if not args.resume:
             return False
@@ -1825,27 +1981,47 @@ def _run_world_c(args: argparse.Namespace, g0_info: dict[str, Any], dev: torch.d
             data = json.loads(fp.read_text(encoding="utf-8"))
         except Exception:
             return False
-        if (
-            isinstance(data, dict)
-            and data.get("schema") == "rxnrlvr-v3-1-world-c-arm/v1"
+        if not isinstance(data, dict):
+            return False
+        is_seg = arm_name == SEGAD_ARM_NAME
+        exp_k = seg_trials_eff if is_seg else k_max
+        exp_ode = 0 if is_seg else int(args.n_ode_steps)
+        exp_gad = seg_gad_eff if is_seg else int(args.gad_steps)
+        ok = (
+            data.get("schema") == "rxnrlvr-v3-1-world-c-arm/v1"
+            and data.get("arm") == arm_name
             and data.get("blind_npz_sha256") == blind_sha
-            and int(data.get("k_max", -1)) == (int(args.segad_trials or k_max) if arm_name == SEGAD_ARM_NAME else k_max)
-        ):
+            and data.get("oracle") == oracle_name
+            and int(data.get("k_max", -1)) == exp_k
+            and int(data.get("n_ode_steps", -1)) == exp_ode
+            and int(data.get("gad_steps", -1)) == exp_gad
+            and int(data.get("n_lanczos", -1)) == int(args.n_lanczos)
+            and int(data.get("irc_steps", -1)) == int(args.irc_steps)
+            and data.get("seed") == expected_seed
+            and data.get("checkpoint_sha256") == expected_ckpt_sha
+            and (is_seg or data.get("use_mode_seed") == args.use_mode_seed)
+        )
+        if ok:
             arm_reports[arm_name] = data
             resumed_arms.add(arm_name)
             total_calls += int(data.get("oracle_calls", 0))
             return True
         return False
 
+    arm_seeds: dict[str, int] = {
+        arm_n: _derive_eval_seed(int(args.seed), f"world_c:{arm_n}") for arm_n, _ in arm_entries
+    }
+    seg_seed = _derive_eval_seed(int(args.seed), f"world_c:{SEGAD_ARM_NAME}")
+
     for arm_n, _ in arm_entries:
-        _try_resume(arm_n)
+        _try_resume(arm_n, expected_ckpt_sha=arm_ckpt_shas[arm_n], expected_seed=arm_seeds[arm_n])
     if args.include_segad:
-        _try_resume(SEGAD_ARM_NAME)
+        _try_resume(SEGAD_ARM_NAME, expected_ckpt_sha=None, expected_seed=seg_seed)
 
     need_run = any(arm_n not in resumed_arms for arm_n, _ in arm_entries) or (
         args.include_segad and SEGAD_ARM_NAME not in resumed_arms
     )
-    sp_calls = 0
+    new_sp_calls = 0
     if need_run:
         ref_reactants = [(r.atomic_numbers, r.r_coords_ang) for r in records]
         oracle = build_v3_1_oracle(oracle_name, reference_reactants=ref_reactants)
@@ -1857,8 +2033,33 @@ def _run_world_c(args: argparse.Namespace, g0_info: dict[str, Any], dev: torch.d
             irc_steps=int(args.irc_steps),
         )
         rem_sp = max(0, max_total - total_calls)
-        sp_calls = _precompute_reactant_energies(records, oracle, max_calls=rem_sp)
-        total_calls += sp_calls
+        before_missing = [str(r.reaction_id) for r in records if str(r.reaction_id) not in cached_sp_eval_ids][:rem_sp]
+        new_sp_calls = _precompute_reactant_energies(
+            records,
+            oracle,
+            max_calls=rem_sp,
+            clear_existing=True,
+            cached_energies=cached_sp_energies,
+            evaluated_ids=cached_sp_eval_ids,
+        )
+        total_calls += new_sp_calls
+        cumulative_sp_calls += new_sp_calls
+        cached_sp_eval_ids.update(before_missing[:new_sp_calls])
+        for r in records:
+            rid = str(r.reaction_id)
+            if rid in cached_sp_eval_ids:
+                cached_sp_energies[rid] = None if r.r_energy_eh is None else float(r.r_energy_eh)
+        _atomic_write_json(
+            sp_cache_path,
+            {
+                "schema": "rxnrlvr-v3-1-shared-reactant-sp/v1",
+                "blind_npz_sha256": blind_sha,
+                "oracle": oracle_name,
+                "cumulative_sp_calls": int(cumulative_sp_calls),
+                "evaluated_ids": sorted(cached_sp_eval_ids),
+                "energies_eh": cached_sp_energies,
+            },
+        )
 
         eff_workers = 1 if oracle_name == "mock" else max(1, int(args.workers))
         executor: ProcessPoolExecutor | None = None
@@ -1878,7 +2079,7 @@ def _run_world_c(args: argparse.Namespace, g0_info: dict[str, Any], dev: torch.d
                 initargs=(oracle_name, {}, v_kwargs),
             )
         try:
-            for a_idx, (arm_n, ckpt_p) in enumerate(arm_entries):
+            for arm_n, ckpt_p in arm_entries:
                 if arm_n in resumed_arms:
                     continue
                 rem = max(0, max_total - total_calls)
@@ -1893,7 +2094,7 @@ def _run_world_c(args: argparse.Namespace, g0_info: dict[str, Any], dev: torch.d
                     n_ode_steps=int(args.n_ode_steps),
                     gad_steps=int(args.gad_steps),
                     use_mode_seed=args.use_mode_seed,
-                    seed=int(args.seed) + 131 * a_idx,
+                    seed=arm_seeds[arm_n],
                     max_calls=per_cap,
                     strict_hard_budget=not bool(args.no_strict_hard_budget),
                     verify_call_reserve=args.verify_call_reserve,
@@ -1903,6 +2104,11 @@ def _run_world_c(args: argparse.Namespace, g0_info: dict[str, Any], dev: torch.d
                     collect_candidates=True,
                 )
                 rep["schema"] = "rxnrlvr-v3-1-world-c-arm/v1"
+                rep["oracle"] = oracle_name
+                rep["n_lanczos"] = int(args.n_lanczos)
+                rep["irc_steps"] = int(args.irc_steps)
+                rep["seed"] = int(arm_seeds[arm_n])
+                rep["use_mode_seed"] = args.use_mode_seed
                 rep["blind_npz_path"] = str(args.blind_npz)
                 rep["blind_npz_sha256"] = blind_sha
                 rep["timestamp_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1916,7 +2122,7 @@ def _run_world_c(args: argparse.Namespace, g0_info: dict[str, Any], dev: torch.d
                 )
 
             if args.include_segad and SEGAD_ARM_NAME not in resumed_arms:
-                seg_trials = int(args.segad_trials) if args.segad_trials is not None else max(k_max, 1)
+                seg_trials = seg_trials_eff
                 neural_calls = [
                     int(rep["oracle_calls"]) for an, rep in arm_reports.items() if an != SEGAD_ARM_NAME
                 ]
@@ -1933,8 +2139,8 @@ def _run_world_c(args: argparse.Namespace, g0_info: dict[str, Any], dev: torch.d
                     records,
                     verifier,
                     n_trials=seg_trials,
-                    gad_steps=int(args.gad_steps),
-                    seed=int(args.seed) + 9973,
+                    gad_steps=seg_gad_eff,
+                    seed=seg_seed,
                     max_calls=seg_cap,
                     strict_hard_budget=not bool(args.no_strict_hard_budget),
                     verify_call_reserve=args.verify_call_reserve,
@@ -1944,6 +2150,11 @@ def _run_world_c(args: argparse.Namespace, g0_info: dict[str, Any], dev: torch.d
                     collect_candidates=True,
                 )
                 rep["schema"] = "rxnrlvr-v3-1-world-c-arm/v1"
+                rep["oracle"] = oracle_name
+                rep["n_lanczos"] = int(args.n_lanczos)
+                rep["irc_steps"] = int(args.irc_steps)
+                rep["seed"] = int(seg_seed)
+                rep["use_mode_seed"] = "never"
                 rep["blind_npz_path"] = str(args.blind_npz)
                 rep["blind_npz_sha256"] = blind_sha
                 rep["equal_budget_target_calls"] = seg_cap
@@ -1966,7 +2177,8 @@ def _run_world_c(args: argparse.Namespace, g0_info: dict[str, Any], dev: torch.d
         for arm_n, rep in sorted(arm_reports.items()):
             if arm_n == "A":
                 continue
-            paired_vs_a[arm_n] = _paired_stats_vs_baseline(arm_reports["A"], rep, k_values)
+            extra_k = int(rep.get("k_max", 0)) if (arm_n == SEGAD_ARM_NAME and int(rep.get("k_max", 0)) > k_max) else None
+            paired_vs_a[arm_n] = _paired_stats_vs_baseline(arm_reports["A"], rep, k_values, extra_other_k=extra_k)
 
     compact_arms = {
         arm_n: {k: v for k, v in rep.items() if k != "candidates"}
@@ -1987,7 +2199,8 @@ def _run_world_c(args: argparse.Namespace, g0_info: dict[str, Any], dev: torch.d
         "k_max": k_max,
         "gad_steps": int(args.gad_steps),
         "max_oracle_calls": max_total,
-        "shared_reactant_sp_calls": sp_calls,
+        "shared_reactant_sp_calls": int(cumulative_sp_calls),
+        "new_reactant_sp_calls_this_run": int(new_sp_calls),
         "total_oracle_calls": int(total_calls),
         "dft_calls_used": 0,
         "resumed_arms": sorted(resumed_arms),
@@ -2012,17 +2225,25 @@ def _assemble_online_evidence(
 ) -> dict[str, Any]:
     train_summaries: dict[str, Any] = {}
     train_calls = 0
+    train_dft = 0
     if train_runs_dir is not None and train_runs_dir.is_dir():
         for fp in sorted(train_runs_dir.glob("**/arm_*_summary.json")):
             data = json.loads(fp.read_text(encoding="utf-8"))
             key = f"{data.get('arm')}{'_' + data['tag'] if data.get('tag') else ''}"
+            if key in train_summaries:
+                raise ValueError(
+                    f"Duplicate training summary key {key!r}: {train_summaries[key]['summary_path']} and {fp}"
+                )
+            d_dft = int(data.get("dft_calls_used", 0))
+            if d_dft != 0:
+                raise AssertionError(f"Non-zero dft_calls_used ({d_dft}) in {fp}")
             train_summaries[key] = {
                 "summary_path": str(fp),
                 "summary_sha256": file_sha256(fp),
                 "arm": data.get("arm"),
                 "mode": data.get("mode"),
                 "oracle_calls_used": int(data.get("oracle_calls_used", 0)),
-                "dft_calls_used": int(data.get("dft_calls_used", 0)),
+                "dft_calls_used": d_dft,
                 "all_fail_non_one_r_pos_adv_frac": data.get("all_fail_non_one_r_pos_adv_frac"),
                 "cumulative_status_counts": data.get("cumulative_status_counts"),
                 "final_checkpoint_sha256": data.get("final_checkpoint_sha256"),
@@ -2031,52 +2252,68 @@ def _assemble_online_evidence(
                 "wall_sec": data.get("wall_sec"),
                 "gpu_sec": data.get("gpu_sec"),
             }
-            if int(data.get("dft_calls_used", 0)) != 0:
-                raise AssertionError(f"Non-zero dft_calls_used in {fp}")
             train_calls += int(data.get("oracle_calls_used", 0))
+            train_dft += d_dft
 
     dev_obj = None
     dev_calls = 0
+    dev_dft = 0
     if dev_curve_json is not None and dev_curve_json.is_file():
         d = json.loads(dev_curve_json.read_text(encoding="utf-8"))
         dev_calls = int(d.get("total_oracle_calls", 0))
+        dev_dft = int(d.get("dft_calls_used", 0))
+        if dev_dft != 0:
+            raise AssertionError(f"Non-zero dft_calls_used ({dev_dft}) in {dev_curve_json}")
         dev_obj = {
             "path": str(dev_curve_json),
             "sha256": file_sha256(dev_curve_json),
             "total_oracle_calls": dev_calls,
-            "dft_calls_used": int(d.get("dft_calls_used", 0)),
+            "dft_calls_used": dev_dft,
             "n_entries": len(d.get("entries", [])),
             "entries": d.get("entries", []),
         }
 
     fx_obj = None
     fx_calls = 0
+    fx_dft = 0
     if fixed_x0_json is not None and fixed_x0_json.is_file():
         d = json.loads(fixed_x0_json.read_text(encoding="utf-8"))
         fx_calls = int(d.get("total_oracle_calls", 0))
+        fx_dft = int(d.get("dft_calls_used", 0))
+        if fx_dft != 0:
+            raise AssertionError(f"Non-zero dft_calls_used ({fx_dft}) in {fixed_x0_json}")
         fx_obj = {
             "path": str(fixed_x0_json),
             "sha256": file_sha256(fixed_x0_json),
             "total_oracle_calls": fx_calls,
-            "dft_calls_used": int(d.get("dft_calls_used", 0)),
+            "dft_calls_used": fx_dft,
             "frozen_x0_sha256": d.get("frozen_x0_sha256"),
             "control_result": d.get("control_result"),
         }
 
     wc_obj = None
     wc_calls = 0
+    wc_dft = 0
     if world_c_dir is not None and (world_c_dir / "v3_1_world_c_summary.json").is_file():
         wfp = world_c_dir / "v3_1_world_c_summary.json"
         d = json.loads(wfp.read_text(encoding="utf-8"))
         wc_calls = int(d.get("total_oracle_calls", 0))
+        wc_dft = int(d.get("dft_calls_used", 0))
+        if wc_dft != 0:
+            raise AssertionError(f"Non-zero dft_calls_used ({wc_dft}) in {wfp}")
         wc_obj = {
             "path": str(wfp),
             "sha256": file_sha256(wfp),
             "total_oracle_calls": wc_calls,
-            "dft_calls_used": int(d.get("dft_calls_used", 0)),
+            "dft_calls_used": wc_dft,
             "arms": d.get("arms"),
             "paired_vs_A": d.get("paired_vs_A"),
         }
+
+    export_dft = int(export_summary.get("dft_calls_used", 0))
+    if export_dft != 0:
+        raise AssertionError(f"Non-zero dft_calls_used ({export_dft}) in export_summary")
+    total_dft = train_dft + dev_dft + fx_dft + wc_dft + export_dft
 
     return {
         "schema": "rxnrlvr-v3-1-six-arm-matrix-online/v1",
@@ -2089,7 +2326,7 @@ def _assemble_online_evidence(
             "fixed_x0_calls": fx_calls,
             "world_c_calls": wc_calls,
             "grand_total_oracle_calls": train_calls + dev_calls + fx_calls + wc_calls,
-            "total_dft_calls": 0,
+            "total_dft_calls": total_dft,
         },
         "training_runs": train_summaries,
         "dev_curve": dev_obj,
@@ -2101,34 +2338,63 @@ def _assemble_online_evidence(
 
 def _run_export_queue(args: argparse.Namespace, t0: float) -> int:
     input_files: list[Path] = []
+    seen_resolved: set[Path] = set()
+    raw_paths: list[Path] = []
     if args.arm_eval_json:
-        input_files.extend(Path(p) for p in args.arm_eval_json)
+        raw_paths.extend(Path(p) for p in args.arm_eval_json)
     if args.world_c_dir is not None and args.world_c_dir.is_dir():
-        for fp in sorted(args.world_c_dir.glob("world_c_arm_*.json")):
-            if fp not in input_files:
-                input_files.append(fp)
+        raw_paths.extend(sorted(args.world_c_dir.glob("world_c_arm_*.json")))
+    for fp in raw_paths:
+        res = fp.resolve()
+        if res not in seen_resolved:
+            seen_resolved.add(res)
+            input_files.append(fp)
     if not input_files:
         raise ValueError("export_queue requires --world-c-dir containing world_c_arm_*.json or --arm-eval-json.")
 
     raw_candidates: list[dict[str, Any]] = []
     source_files_meta: list[dict[str, Any]] = []
+    seen_arms: dict[str, Path] = {}
+    expected_blind_sha: str | None = None
     for fp in input_files:
         if not fp.is_file():
             raise FileNotFoundError(f"Arm evaluation JSON not found: {fp}")
         data = json.loads(fp.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("schema") != "rxnrlvr-v3-1-world-c-arm/v1":
+            raise ValueError(
+                f"Invalid schema in {fp}: expected 'rxnrlvr-v3-1-world-c-arm/v1', got {data.get('schema') if isinstance(data, dict) else type(data).__name__!r}"
+            )
+        arm_name = data.get("arm")
+        if not isinstance(arm_name, str) or not arm_name.strip():
+            raise ValueError(f"Missing/empty 'arm' field in {fp}")
+        if arm_name in seen_arms:
+            raise ValueError(f"Duplicate arm {arm_name!r} across {seen_arms[arm_name]} and {fp}")
+        seen_arms[arm_name] = fp
+        b_sha = data.get("blind_npz_sha256")
+        if not isinstance(b_sha, str) or not b_sha.strip():
+            raise ValueError(f"Missing/empty 'blind_npz_sha256' in {fp}")
+        if expected_blind_sha is None:
+            expected_blind_sha = b_sha
+        elif b_sha != expected_blind_sha:
+            raise ValueError(
+                f"Mismatched blind_npz_sha256 in {fp}: expected {expected_blind_sha!r}, got {b_sha!r}"
+            )
         cands = list(data.get("candidates", []))
-        arm_fallback = data.get("arm")
         for c in cands:
-            if "arm" not in c and arm_fallback is not None:
+            c_arm = c.get("arm")
+            if c_arm is None:
                 c = dict(c)
-                c["arm"] = arm_fallback
+                c["arm"] = arm_name
+            elif str(c_arm) != arm_name:
+                raise ValueError(f"Candidate arm {c_arm!r} does not match file arm {arm_name!r} in {fp}")
             raw_candidates.append(c)
-        source_files_meta.append({"path": str(fp), "sha256": file_sha256(fp), "arm": arm_fallback, "n_candidates": len(cands)})
+        source_files_meta.append({"path": str(fp), "sha256": file_sha256(fp), "arm": arm_name, "n_candidates": len(cands)})
 
     anon_queue, mapping_key, stats = cluster_and_blind_candidates(
         raw_candidates,
         rmsd_tol_ang=float(args.rmsd_tol_ang),
         shuffle_seed=int(args.shuffle_seed),
+        allow_improper_reflection=bool(args.allow_improper_reflection_dedup),
     )
 
     out_dir = args.out_dir if args.out_dir is not None else (args.world_c_dir or (DEFAULT_RUNS_DIR / "blind_queue"))
@@ -2244,6 +2510,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--world-c-dir", type=Path, default=None)
     ap.add_argument("--arm-eval-json", type=Path, action="append", default=None)
     ap.add_argument("--rmsd-tol-ang", type=float, default=0.05)
+    ap.add_argument(
+        "--allow-improper-reflection-dedup",
+        action="store_true",
+        help="Use O(3) Kabsch RMSD (also merges mirror-image enantiomers); default is SO(3) proper rotations only.",
+    )
     ap.add_argument("--shuffle-seed", type=int, default=20261218)
     ap.add_argument("--out-evidence", type=Path, default=None)
     ap.add_argument("--train-runs-dir", type=Path, default=None)
