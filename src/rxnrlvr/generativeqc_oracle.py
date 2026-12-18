@@ -21,6 +21,7 @@ Hard physical & isolation contracts (Issue #10 / v3.2):
 """
 from __future__ import annotations
 
+import inspect
 import os
 import sys
 import time
@@ -46,8 +47,13 @@ from rxnrlvr.oracles import (
     _to_numpy_f64,
 )
 
-DEFAULT_GQC_METHOD: str = "wb97x"
+DEFAULT_GQC_METHOD: str = "wb97m-v"
 DEFAULT_GQC_BASIS: str = "def2-svp"
+DEFAULT_GQC_GRID_BUDGET_BYTES: int = 8 * (1024**3)
+DEFAULT_GQC_INTEGRAL_BUDGET_BYTES: int = 4 * (1024**3)
+DEFAULT_GQC_OUTPUT_BUDGET_BYTES: int = 1 * (1024**3)
+DEFAULT_GQC_RESPONSE_BUDGET_BYTES: int = 4 * (1024**3)
+DEFAULT_GQC_NUMERIC_BUDGET_BYTES: int = 4 * (1024**3)
 
 _EXACT_SPIN_PAIRS: dict[str, tuple[str, str]] = {
     "rhf": ("rhf", "uhf"),
@@ -176,6 +182,42 @@ def _parse_opt_float_env(name: str) -> float | None:
     return float(raw) if raw is not None and raw.strip() != "" else None
 
 
+def _filter_second_order_kwargs(
+    fn: Callable[..., Any],
+    calc: Any,
+    budget_kwargs: dict[str, int | None],
+) -> dict[str, Any]:
+    """Filter second-order memory-budget kwargs to those accepted by ``fn`` and ``calc``.
+
+    GenerativeQC's ``Calculator.hessian`` / ``hessian_vector_product`` reject
+    ``numeric_budget_bytes`` and ``response_budget_bytes`` with ``NotImplementedError``
+    unless ``calc._native_cpu_second_order`` is ``True`` (e.g. Python composite CPU
+    Hessians such as ``wb97m-v`` or CUDA paths do not accept those two kwargs).
+    """
+    allow_native_cpu_budgets = (
+        bool(getattr(calc, "_native_cpu_second_order"))
+        if hasattr(calc, "_native_cpu_second_order")
+        else True
+    )
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        sig = None
+    accepts_var_kw = sig is not None and any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    out: dict[str, Any] = {}
+    for key, val in budget_kwargs.items():
+        if val is None:
+            continue
+        if key in ("numeric_budget_bytes", "response_budget_bytes") and not allow_native_cpu_budgets:
+            continue
+        if sig is not None and (not accepts_var_kw) and key not in sig.parameters:
+            continue
+        out[key] = int(val)
+    return out
+
+
 class GenerativeQCOracle(QuantumOracle):
     """Independent non-circular hybrid-DFT auditor (Track B: ``jinzhezenggroup/generativeqc``).
 
@@ -213,6 +255,11 @@ class GenerativeQCOracle(QuantumOracle):
         max_hvp_calls: int | None = None,
         hessian_call_weight: int = 1,
         hvp_call_weight: int = 1,
+        grid_budget_bytes: int | None = None,
+        integral_budget_bytes: int | None = None,
+        output_budget_bytes: int | None = None,
+        response_budget_bytes: int | None = None,
+        numeric_budget_bytes: int | None = None,
         gqc_python: str | Path | None = None,
         calculator_factory: Callable[..., Any] | None = None,
     ) -> None:
@@ -275,6 +322,45 @@ class GenerativeQCOracle(QuantumOracle):
         self.max_hvp_calls = int(max_hvp_calls) if max_hvp_calls is not None else None
         self.hessian_call_weight = int(hessian_call_weight)
         self.hvp_call_weight = int(hvp_call_weight)
+        self.grid_budget_bytes = (
+            int(grid_budget_bytes)
+            if grid_budget_bytes is not None
+            else _parse_int_env("RXNRLVR_GQC_GRID_BUDGET_BYTES", DEFAULT_GQC_GRID_BUDGET_BYTES)
+        )
+        self.integral_budget_bytes = (
+            int(integral_budget_bytes)
+            if integral_budget_bytes is not None
+            else _parse_int_env("RXNRLVR_GQC_INTEGRAL_BUDGET_BYTES", DEFAULT_GQC_INTEGRAL_BUDGET_BYTES)
+        )
+        self.output_budget_bytes = (
+            int(output_budget_bytes)
+            if output_budget_bytes is not None
+            else _parse_int_env("RXNRLVR_GQC_OUTPUT_BUDGET_BYTES", DEFAULT_GQC_OUTPUT_BUDGET_BYTES)
+        )
+        self.response_budget_bytes = (
+            int(response_budget_bytes)
+            if response_budget_bytes is not None
+            else _parse_int_env("RXNRLVR_GQC_RESPONSE_BUDGET_BYTES", DEFAULT_GQC_RESPONSE_BUDGET_BYTES)
+        )
+        self.numeric_budget_bytes = (
+            int(numeric_budget_bytes)
+            if numeric_budget_bytes is not None
+            else _parse_int_env("RXNRLVR_GQC_NUMERIC_BUDGET_BYTES", DEFAULT_GQC_NUMERIC_BUDGET_BYTES)
+        )
+        for bname, bval in (
+            ("grid_budget_bytes", self.grid_budget_bytes),
+            ("integral_budget_bytes", self.integral_budget_bytes),
+            ("output_budget_bytes", self.output_budget_bytes),
+            ("response_budget_bytes", self.response_budget_bytes),
+            ("numeric_budget_bytes", self.numeric_budget_bytes),
+        ):
+            if bval < 1:
+                raise ValueError(f"{bname} must be >= 1, got {bval}")
+        if self.response_budget_bytes > self.numeric_budget_bytes:
+            raise ValueError(
+                f"response_budget_bytes ({self.response_budget_bytes}) must be <= "
+                f"numeric_budget_bytes ({self.numeric_budget_bytes})."
+            )
         env_py = os.environ.get("RXNRLVR_GQC_PYTHON")
         self.gqc_python = Path(gqc_python) if gqc_python is not None else (Path(env_py) if env_py else None)
         self._calculator_factory = calculator_factory
@@ -551,6 +637,13 @@ class GenerativeQCOracle(QuantumOracle):
             "use_prepare_batch": self.use_prepare_batch,
             "cache_dir": str(self.cache_dir) if self.cache_dir is not None else None,
             "artifact_cache_dir": str(self.artifact_cache_dir),
+            "second_order_budgets_bytes": {
+                "grid_budget_bytes": self.grid_budget_bytes,
+                "integral_budget_bytes": self.integral_budget_bytes,
+                "output_budget_bytes": self.output_budget_bytes,
+                "response_budget_bytes": self.response_budget_bytes,
+                "numeric_budget_bytes": self.numeric_budget_bytes,
+            },
             "version": version,
             "executed_backends_seen": sorted(self.executed_backends_seen),
             "capability_metadata": dict(self.capability_metadata),
@@ -972,11 +1065,23 @@ class GenerativeQCOracle(QuantumOracle):
         self.artifact_cache_dir.mkdir(parents=True, exist_ok=True)
         t0 = time.perf_counter()
         try:
+            extra_kw = _filter_second_order_kwargs(
+                calc.hessian,
+                calc,
+                {
+                    "grid_budget_bytes": self.grid_budget_bytes,
+                    "integral_budget_bytes": self.integral_budget_bytes,
+                    "output_budget_bytes": self.output_budget_bytes,
+                    "response_budget_bytes": self.response_budget_bytes,
+                    "numeric_budget_bytes": self.numeric_budget_bytes,
+                },
+            )
             h_res = calc.hessian(
                 atoms,
                 charge=q_int,
                 multiplicity=mult,
                 cache=str(self.artifact_cache_dir),
+                **extra_kw,
             )
             elapsed = time.perf_counter() - t0
             self.hessian_gpu_sec += elapsed
@@ -1114,12 +1219,23 @@ class GenerativeQCOracle(QuantumOracle):
         self.artifact_cache_dir.mkdir(parents=True, exist_ok=True)
         t0 = time.perf_counter()
         try:
+            extra_kw = _filter_second_order_kwargs(
+                calc.hessian_vector_product,
+                calc,
+                {
+                    "grid_budget_bytes": self.grid_budget_bytes,
+                    "integral_budget_bytes": self.integral_budget_bytes,
+                    "response_budget_bytes": self.response_budget_bytes,
+                    "numeric_budget_bytes": self.numeric_budget_bytes,
+                },
+            )
             r_obj = calc.hessian_vector_product(
                 atoms,
                 dir_arr,
                 charge=q_int,
                 multiplicity=mult,
                 cache=str(self.artifact_cache_dir),
+                **extra_kw,
             )
             elapsed = time.perf_counter() - t0
             self.hvp_gpu_sec += elapsed
@@ -1168,7 +1284,12 @@ class GenerativeQCOracle(QuantumOracle):
 
 __all__ = [
     "DEFAULT_GQC_BASIS",
+    "DEFAULT_GQC_GRID_BUDGET_BYTES",
+    "DEFAULT_GQC_INTEGRAL_BUDGET_BYTES",
     "DEFAULT_GQC_METHOD",
+    "DEFAULT_GQC_NUMERIC_BUDGET_BYTES",
+    "DEFAULT_GQC_OUTPUT_BUDGET_BYTES",
+    "DEFAULT_GQC_RESPONSE_BUDGET_BYTES",
     "GenerativeQCOracle",
     "resolve_gqc_spin_methods",
 ]
