@@ -1024,4 +1024,73 @@ def test_freeze_exclude_family_and_extra_provenance_fail_closed(tmp_path: Path) 
     assert m["sources"]["extra::rdb7_rad"]["source"]["doi"] == "10.5281/zenodo.8199849"
 
 
+def test_load_records_npz_hoists_keys_once_and_skips_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections import Counter
+    from numpy.lib.npyio import NpzFile
+
+    recs = [
+        _make_record(f"rec_{i:02d}", [6, 7], family=f"fam_{i % 3}", with_targets=True)
+        for i in range(12)
+    ]
+    full_npz = tmp_path / "full.npz"
+    save_records_npz(recs, full_npz, single_ended_only=False)
+
+    se_recs = [r.strip_targets_for_single_ended(require_unimolecular=True) for r in recs]
+    se_npz = tmp_path / "se.npz"
+    save_records_npz(se_recs, se_npz, single_ended_only=True, require_unimolecular=True)
+
+    counts: Counter[str] = Counter()
+    orig_getitem = NpzFile.__getitem__
+
+    def _spy_getitem(self: NpzFile, key: str) -> Any:
+        counts[key] += 1
+        return orig_getitem(self, key)
+
+    monkeypatch.setattr(NpzFile, "__getitem__", _spy_getitem)
+
+    # 1. Full load (include_targets=True): every accessed key is read at most once across 12 records
+    counts.clear()
+    loaded_full = load_records_npz(full_npz)
+    assert len(loaded_full) == 12
+    assert all(r.p_coords_ang is not None and r.ts_coords_ang is not None for r in loaded_full)
+    assert all(c == 1 for c in counts.values()), f"Repeated NpzFile reads: {dict(counts)}"
+    assert counts["r_coords_ang"] == 1 and counts["charges"] == 1 and counts["p_coords_ang"] == 1
+
+    # 2. include_targets=False on a full NPZ: target/forbidden keys are NEVER read, all fields None
+    counts.clear()
+    loaded_no_t = load_records_npz(full_npz, include_targets=False)
+    assert len(loaded_no_t) == 12
+    assert set(counts.keys()).isdisjoint(FORBIDDEN_SINGLE_ENDED_NPZ_KEYS), (
+        f"Target keys read when include_targets=False: {sorted(set(counts) & FORBIDDEN_SINGLE_ENDED_NPZ_KEYS)}"
+    )
+    assert all(c == 1 for c in counts.values()), f"Repeated NpzFile reads: {dict(counts)}"
+    for r in loaded_no_t:
+        assert r.p_coords_ang is None and r.ts_coords_ang is None and r.b_p is None
+        assert r.p_elec_cond is None and r.p_energy_eh is None
+        assert r.ref_barrier_fwd_kcal is None and r.ref_barrier_rev_kcal is None
+
+    # 3. require_single_ended=True on a strict single-ended NPZ: each key read once, zero forbidden keys
+    counts.clear()
+    loaded_se = load_records_npz(se_npz, require_single_ended=True)
+    assert len(loaded_se) == 12
+    assert set(counts.keys()).isdisjoint(FORBIDDEN_SINGLE_ENDED_NPZ_KEYS)
+    assert all(c == 1 for c in counts.values()), f"Repeated NpzFile reads: {dict(counts)}"
+
+    # 4. Empty slice (max_reactions=0) returns [] without reading payload arrays
+    counts.clear()
+    assert load_records_npz(full_npz, max_reactions=0) == []
+    assert "r_coords_ang" not in counts and "p_coords_ang" not in counts
+
+    # 5. All-False has_p/has_ts/has_bp in a legacy-style NPZ skips decompressing p_coords_ang/ts_coords_ang/b_p
+    legacy_stripped = tmp_path / "legacy_stripped.npz"
+    save_records_npz(se_recs, legacy_stripped, single_ended_only=False)
+    counts.clear()
+    loaded_ls = load_records_npz(legacy_stripped)
+    assert len(loaded_ls) == 12
+    assert "p_coords_ang" not in counts and "ts_coords_ang" not in counts and "b_p" not in counts
+
+
+
 
