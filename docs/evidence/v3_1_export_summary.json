@@ -1,0 +1,106 @@
+{
+  "schema": "rxnrlvr-v3-1-export-summary/v1",
+  "issue": "#11",
+  "timestamp_utc": "2026-12-18T10:53:25Z",
+  "repo_commit": "unknown",
+  "dedup_rmsd_tol_ang": 0.05,
+  "n_raw_candidates": 558,
+  "n_unique_candidates": 450,
+  "n_reactants": 32,
+  "dedup_ratio": 1.24,
+  "observed_arms": [
+    "A",
+    "B",
+    "C",
+    "Classical_SE_GAD",
+    "D0",
+    "D1",
+    "E",
+    "F",
+    "F0"
+  ],
+  "arm_raw_counts": {
+    "A": 71,
+    "B": 72,
+    "C": 73,
+    "Classical_SE_GAD": 26,
+    "D0": 79,
+    "D1": 76,
+    "E": 72,
+    "F": 32,
+    "F0": 57
+  },
+  "arm_unique_cluster_counts": {
+    "A": 64,
+    "B": 66,
+    "C": 65,
+    "Classical_SE_GAD": 26,
+    "D0": 69,
+    "D1": 70,
+    "E": 68,
+    "F": 31,
+    "F0": 55
+  },
+  "anon_queue_path": "/data/lhshen/rxnrlvr/runs/v3_1/blind_queue/v3_1_blind_dft_queue_anon.json",
+  "anon_queue_sha256": "7f0bcac7c62730f97486d921d02de722bc5002916d4456891f36e7f7802f84fe",
+  "mapping_key_path": "/data/lhshen/rxnrlvr/runs/v3_1/blind_queue/v3_1_arm_mapping_key.json",
+  "mapping_key_sha256": "de8fd57b596dc4fefc4d164a8007b3e041178d1eecacbfe7b785a10230f5c44a",
+  "source_arm_eval_files": [
+    {
+      "path": "/data/lhshen/rxnrlvr/runs/v3_1/world_c/world_c_arm_A.json",
+      "sha256": "45cadb09e28fa791451d4d2968e9c362e6ff23933dd5156d73fbdbee194114d1",
+      "arm": "A",
+      "n_candidates": 71
+    },
+    {
+      "path": "/data/lhshen/rxnrlvr/runs/v3_1/world_c/world_c_arm_B.json",
+      "sha256": "e09c666bec03e4b0ad0fcd7ceebfc950f87b313bbc7733d3dbbc933ffa67aea8",
+      "arm": "B",
+      "n_candidates": 72
+    },
+    {
+      "path": "/data/lhshen/rxnrlvr/runs/v3_1/world_c/world_c_arm_C.json",
+      "sha256": "d64aba828cc9102bb137825f6e157c58bb3621941cc74572fcfd60e7d35ccbfa",
+      "arm": "C",
+      "n_candidates": 73
+    },
+    {
+      "path": "/data/lhshen/rxnrlvr/runs/v3_1/world_c/world_c_arm_Classical_SE_GAD.json",
+      "sha256": "9385540330e26e0e4d0e701b36c78d478a1cbdfc88447979607f555e6d082409",
+      "arm": "Classical_SE_GAD",
+      "n_candidates": 26
+    },
+    {
+      "path": "/data/lhshen/rxnrlvr/runs/v3_1/world_c/world_c_arm_D0.json",
+      "sha256": "b952d5a64680f0ced07b4d3974da3c9d30243858b07bef1b8d159d0ecbdf5467",
+      "arm": "D0",
+      "n_candidates": 79
+    },
+    {
+      "path": "/data/lhshen/rxnrlvr/runs/v3_1/world_c/world_c_arm_D1.json",
+      "sha256": "1f4635c282ec0e148aeb2c784b21895dcffd83ee049be1c388daaa326e2d1c2b",
+      "arm": "D1",
+      "n_candidates": 76
+    },
+    {
+      "path": "/data/lhshen/rxnrlvr/runs/v3_1/world_c/world_c_arm_E.json",
+      "sha256": "6dff34f16856b7fbfe642ba251d4388c51a367b203d27f7345bf1f9c47177292",
+      "arm": "E",
+      "n_candidates": 72
+    },
+    {
+      "path": "/data/lhshen/rxnrlvr/runs/v3_1/world_c/world_c_arm_F.json",
+      "sha256": "3c9176b946ed678eecd648bc0d49d2ade28e1972be49efb5d98132a236870a32",
+      "arm": "F",
+      "n_candidates": 32
+    },
+    {
+      "path": "/data/lhshen/rxnrlvr/runs/v3_1/world_c/world_c_arm_F0.json",
+      "sha256": "35792b5ed3b8b1b04af41f4aceb7c344286f337b0fe88729e9b423218a6fc97e",
+      "arm": "F0",
+      "n_candidates": 57
+    }
+  ],
+  "dft_calls_used": 0,
+  "wall_sec": 4.56
+}
