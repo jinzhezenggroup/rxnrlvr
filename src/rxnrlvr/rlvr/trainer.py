@@ -36,6 +36,7 @@ from rxnrlvr.models.flow import (
     ConservedSaddleConfig,
     ConservedSaddleFlow,
     EventPolicyRollout,
+    FlowBatch,
     SDERollout,
     center_masked,
     collate_records,
@@ -109,6 +110,10 @@ ARM_DISPLAY_NAMES: dict[str, str] = {
     "E": "Coord_RLVR_Full",
     "F0": "Factorized_NoRL_Control",
     "F": "Event_RL_Plus_Distill",
+    "B_v4": "Pure_Flow_GRPO_V4",
+    "D1_v4": "Search_Distill_WithMode_V4",
+    "G_NFT": "Pure_DiffusionNFT",
+    "H_NFT_D1": "DiffusionNFT_Plus_Search_Distill",
 }
 _ARM_ALIAS_MAP: dict[str, str] = {
     "a": "A",
@@ -129,7 +134,35 @@ _ARM_ALIAS_MAP: dict[str, str] = {
     "factorized_norl_control": "F0",
     "f": "F",
     "event_rl_plus_distill": "F",
+    "b_v4": "B_v4",
+    "pure_flow_grpo_v4": "B_v4",
+    "d1_v4": "D1_v4",
+    "search_distill_withmode_v4": "D1_v4",
+    "g": "G_NFT",
+    "g_nft": "G_NFT",
+    "pure_diffusionnft": "G_NFT",
+    "h": "H_NFT_D1",
+    "h_nft_d1": "H_NFT_D1",
+    "diffusionnft_plus_search_distill": "H_NFT_D1",
 }
+
+
+def mask_batch_zero_spin_cond(batch: FlowBatch) -> FlowBatch:
+    """Return a copy of ``batch`` with model-input ``charge/uhf/s_r/q_glob`` zeroed.
+
+    Used strictly for model-conditioning ablation against closed-shell T1x checkpoints;
+    quantum oracles and exported candidates MUST continue receiving exact ``charge`` and ``uhf``.
+    """
+    r_elec = batch.r_elec.clone()
+    if r_elec.shape[-1] >= 4:
+        r_elec[..., 1] = 0.0
+        r_elec[..., 3] = 0.0
+    return replace(
+        batch,
+        charge=torch.zeros_like(batch.charge),
+        uhf=torch.zeros_like(batch.uhf),
+        r_elec=r_elec,
+    )
 
 
 def file_sha256(path: str | Path) -> str:
@@ -570,6 +603,30 @@ class TrainConfig:
     verify_call_reserve: int | None = None
     gad_call_reserve: int | None = None
 
+    # v4 DiffusionNFT, smooth reward, and bug-fix opt-ins (defaults preserve v3 compatibility)
+    reward_mode: str = "v3"                      # "v3" | "v4_smooth"
+    min_barrier_v4_kcal: float = 1.5
+    nft_beta: float = 1.0                        # 1.0 matches Trèfle (avoids 2x overshoot at beta=0.5)
+    nft_reg_weight: float = 0.05
+    nft_ema_decay: float = 0.90
+    nft_adv_eps: float = 1.0e-2
+    nft_epochs: int = 2
+    nft_n_ode_steps: int = 16
+    nft_event_loss_weight: float = 0.5
+    nft_time_weighting: bool = False
+    nft_use_smoothing: bool = True
+    nft_update_old_every: int = 1
+    nft_time_sampling: str = "uniform"           # "uniform" | "logit_normal"
+    nft_t_min: float = 0.05
+    nft_t_max: float = 0.95
+    clamp_mixed_non_one_r_nonpos: bool = False
+    per_reactant_boltzmann: bool = False
+    adaptive_scale_bucket: bool = False
+    mode_time_weight_power: float = 0.0
+    t1x_anchor_weight: float = 0.05
+    gad_top_k_per_group: int = 0                 # >0 caps GAD refinement to top-k candidates per group
+    zero_spin_cond: bool = False                 # model-only ablation zeroing charge/uhf/s_r/q_glob
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -591,8 +648,21 @@ def validate_arm_invariants(
     offline_mode: bool | None = None,
 ) -> None:
     """Enforce strict runtime orthogonal toggle invariants so arms A–F / D0 / D1 / F0 cannot leak."""
-    if cfg.pg_space not in {"none", "coord", "joint", "event"}:
+    if cfg.pg_space not in {"none", "coord", "joint", "event", "nft"}:
         raise ValueError(f"Invalid pg_space={cfg.pg_space!r}")
+    if cfg.reward_mode not in {"v3", "v4_smooth"}:
+        raise ValueError(f"Invalid reward_mode={cfg.reward_mode!r}")
+    if cfg.pg_space == "nft":
+        if float(cfg.nft_beta) <= 0.0:
+            raise ValueError(f"Invalid nft_beta={cfg.nft_beta!r}; must be > 0.0")
+        if not (0.0 <= float(cfg.nft_ema_decay) <= 1.0):
+            raise ValueError(f"Invalid nft_ema_decay={cfg.nft_ema_decay!r}; must be in [0.0, 1.0]")
+        if int(cfg.nft_update_old_every) < 1:
+            raise ValueError(f"Invalid nft_update_old_every={cfg.nft_update_old_every!r}; must be >= 1")
+        if int(cfg.nft_n_ode_steps) < 1:
+            raise ValueError(f"Invalid nft_n_ode_steps={cfg.nft_n_ode_steps!r}; must be >= 1")
+        if int(cfg.nft_epochs) < 1:
+            raise ValueError(f"Invalid nft_epochs={cfg.nft_epochs!r}; must be >= 1")
     if cfg.elite_source not in {"none", "raw", "search", "both"}:
         raise ValueError(f"Invalid elite_source={cfg.elite_source!r}")
     if (not cfg.enable_elite_distillation) and cfg.elite_loss_weight > 0.0:
@@ -736,6 +806,74 @@ def validate_arm_invariants(
                 model_cfg.event_policy_detach_backbone,
                 "F requires model_cfg.event_policy_detach_backbone=True to prevent event PG / dual-AdamW leakage into p_theta",
             )
+    elif arm == "B_v4":
+        _req(cfg.enable_policy_grad, "must enable policy gradient")
+        _req(cfg.pg_space in {"coord", "joint"}, f"pg_space must be 'coord' or 'joint', got {cfg.pg_space!r}")
+        _req(not cfg.enable_gad_self_play, "must disable GAD self-play")
+        _req(not cfg.enable_elite_admission, "must disable elite admission")
+        _req(cfg.elite_source == "none", "elite_source must be 'none'")
+        _req(not cfg.enable_elite_distillation and cfg.elite_loss_weight == 0.0, "must disable elite distillation")
+        _req(not cfg.enable_mode_distillation and cfg.mode_loss_weight == 0.0, "must disable mode distillation")
+        _req(cfg.event_distill_weight == 0.0, "event_distill_weight must be 0.0")
+        _req(not cfg.factorized_event, "factorized_event must be False")
+        _req(cfg.clamp_mixed_non_one_r_nonpos, "B_v4 requires clamp_mixed_non_one_r_nonpos=True")
+        _req(cfg.reward_mode == "v4_smooth", "B_v4 requires reward_mode='v4_smooth'")
+        _req(cfg.adaptive_scale_bucket, "B_v4 requires adaptive_scale_bucket=True")
+        if model_cfg is not None:
+            _req(not model_cfg.factorized_event, "model_cfg.factorized_event must be False")
+    elif arm == "D1_v4":
+        _req(not cfg.enable_policy_grad, "must disable policy gradient")
+        _req(cfg.pg_space == "none", "pg_space must be 'none'")
+        if is_offline:
+            _req(not cfg.enable_gad_self_play, "offline D1_v4 must disable GAD self-play")
+            _req(not cfg.enable_elite_admission, "offline D1_v4 must disable elite admission")
+            _req(cfg.max_oracle_calls == 0, "offline D1_v4 must have max_oracle_calls == 0")
+        else:
+            _req(cfg.enable_gad_self_play, "online D1_v4 must enable GAD self-play")
+            _req(cfg.enable_elite_admission and cfg.elite_source == "search", "online D1_v4 must admit search elites only")
+        _req(cfg.enable_elite_distillation and cfg.elite_loss_weight > 0.0, "must enable elite distillation")
+        _req(cfg.enable_mode_distillation and cfg.mode_loss_weight > 0.0, "D1_v4 must enable [v-] mode distillation")
+        _req(cfg.elite_require_stationary_grad, "D1_v4 must enforce stationary-convergence admission")
+        _req(cfg.per_reactant_boltzmann, "D1_v4 requires per_reactant_boltzmann=True")
+        _req(cfg.adaptive_scale_bucket, "D1_v4 requires adaptive_scale_bucket=True")
+        _req(cfg.reward_mode == "v4_smooth", "D1_v4 requires reward_mode='v4_smooth'")
+        _req(cfg.event_distill_weight == 0.0, "event_distill_weight must be 0.0")
+        _req(not cfg.factorized_event, "factorized_event must be False")
+        if model_cfg is not None:
+            _req(model_cfg.predict_mode, "D1_v4 requires model_cfg.predict_mode=True")
+            _req(not model_cfg.factorized_event, "model_cfg.factorized_event must be False")
+    elif arm == "G_NFT":
+        _req(cfg.enable_policy_grad, "G_NFT must enable policy gradient (DiffusionNFT)")
+        _req(cfg.pg_space == "nft", f"G_NFT requires pg_space='nft', got {cfg.pg_space!r}")
+        _req(not cfg.enable_gad_self_play, "G_NFT must disable GAD self-play")
+        _req(not cfg.enable_elite_admission, "G_NFT must disable elite admission")
+        _req(cfg.elite_source == "none", "elite_source must be 'none'")
+        _req(not cfg.enable_elite_distillation and cfg.elite_loss_weight == 0.0, "G_NFT must disable elite distillation")
+        _req(not cfg.enable_mode_distillation and cfg.mode_loss_weight == 0.0, "G_NFT must disable mode distillation")
+        _req(cfg.event_distill_weight == 0.0, "event_distill_weight must be 0.0")
+        _req(not cfg.factorized_event, "factorized_event must be False")
+        _req(cfg.clamp_mixed_non_one_r_nonpos, "G_NFT requires clamp_mixed_non_one_r_nonpos=True")
+        _req(cfg.reward_mode == "v4_smooth", "G_NFT requires reward_mode='v4_smooth'")
+        _req(cfg.adaptive_scale_bucket, "G_NFT requires adaptive_scale_bucket=True")
+        if model_cfg is not None:
+            _req(not model_cfg.factorized_event, "model_cfg.factorized_event must be False")
+    elif arm == "H_NFT_D1":
+        _req(cfg.enable_policy_grad, "H_NFT_D1 must enable policy gradient (DiffusionNFT)")
+        _req(cfg.pg_space == "nft", f"H_NFT_D1 requires pg_space='nft', got {cfg.pg_space!r}")
+        _req(cfg.enable_gad_self_play, "H_NFT_D1 must enable GAD self-play")
+        _req(cfg.enable_elite_admission and cfg.elite_source == "search", "H_NFT_D1 must admit search elites only")
+        _req(cfg.enable_elite_distillation and cfg.elite_loss_weight > 0.0, "H_NFT_D1 must enable elite distillation")
+        _req(cfg.enable_mode_distillation and cfg.mode_loss_weight > 0.0, "H_NFT_D1 must enable [v-] mode distillation")
+        _req(cfg.elite_require_stationary_grad, "H_NFT_D1 must enforce stationary-convergence admission")
+        _req(cfg.per_reactant_boltzmann, "H_NFT_D1 requires per_reactant_boltzmann=True")
+        _req(cfg.clamp_mixed_non_one_r_nonpos, "H_NFT_D1 requires clamp_mixed_non_one_r_nonpos=True")
+        _req(cfg.reward_mode == "v4_smooth", "H_NFT_D1 requires reward_mode='v4_smooth'")
+        _req(cfg.adaptive_scale_bucket, "H_NFT_D1 requires adaptive_scale_bucket=True")
+        _req(cfg.event_distill_weight == 0.0, "event_distill_weight must be 0.0")
+        _req(not cfg.factorized_event, "factorized_event must be False")
+        if model_cfg is not None:
+            _req(model_cfg.predict_mode, "H_NFT_D1 requires model_cfg.predict_mode=True")
+            _req(not model_cfg.factorized_event, "model_cfg.factorized_event must be False")
 
 
 def make_arm_model_config(
@@ -750,7 +888,7 @@ def make_arm_model_config(
         "mode_space": MODE_CANONICAL_METRIC,
         "factorized_event": False,
     }
-    if canon in {"D1", "E"}:
+    if canon in {"D1", "E", "D1_v4", "H_NFT_D1"}:
         preset.update({"predict_mode": True, "mode_loss_weight": 0.50})
     elif canon in {"F0", "F"}:
         preset.update(
@@ -772,6 +910,7 @@ def make_arm_train_config(
     canon = normalize_arm_name(arm)
     is_offline = (canon in {"D0", "F0"}) if offline is None else bool(offline)
     milestones = (15_000, 30_000, 45_000)
+    milestones_v4 = (50_000, 100_000, 200_000)
 
     if canon == "A":
         kw: dict[str, Any] = dict(
@@ -908,7 +1047,7 @@ def make_arm_train_config(
             checkpoint_call_milestones=(),
             offline_only=True,
         )
-    else:  # "F"
+    elif canon == "F":
         kw = dict(
             arm_name="F",
             enable_policy_grad=True,
@@ -926,6 +1065,140 @@ def make_arm_train_config(
             enable_diversity=True,
             max_oracle_calls=45_000,
             checkpoint_call_milestones=milestones,
+            offline_only=False,
+        )
+    elif canon == "B_v4":
+        kw = dict(
+            arm_name="B_v4",
+            enable_policy_grad=True,
+            pg_space="coord",
+            enable_gad_self_play=False,
+            enable_elite_admission=False,
+            enable_elite_distillation=False,
+            elite_source="none",
+            elite_loss_weight=0.0,
+            enable_mode_distillation=False,
+            mode_loss_weight=0.0,
+            factorized_event=False,
+            event_distill_weight=0.0,
+            enable_diversity=True,
+            reward_mode="v4_smooth",
+            clamp_mixed_non_one_r_nonpos=True,
+            adaptive_scale_bucket=True,
+            anchor_loss_weight=0.05,
+            t1x_anchor_weight=0.05,
+            rl_lr=5.0e-5,
+            rxns_per_iter=6,
+            group_size=8,
+            gad_steps=0,
+            max_oracle_calls=200_000,
+            checkpoint_call_milestones=milestones_v4,
+            offline_only=False,
+        )
+    elif canon == "D1_v4":
+        kw = dict(
+            arm_name="D1_v4",
+            enable_policy_grad=False,
+            pg_space="none",
+            enable_gad_self_play=not is_offline,
+            enable_elite_admission=not is_offline,
+            enable_elite_distillation=True,
+            elite_source="none" if is_offline else "search",
+            elite_require_stationary_grad=True,
+            elite_loss_weight=1.0,
+            enable_mode_distillation=True,
+            mode_loss_weight=0.50,
+            mode_time_weight_power=2.0,
+            factorized_event=False,
+            event_distill_weight=0.0,
+            per_reactant_boltzmann=True,
+            adaptive_scale_bucket=True,
+            clamp_mixed_non_one_r_nonpos=True,
+            reward_mode="v4_smooth",
+            anchor_loss_weight=0.05,
+            t1x_anchor_weight=0.05,
+            rl_lr=5.0e-5,
+            rxns_per_iter=6,
+            group_size=8,
+            gad_steps=24,
+            gad_top_k_per_rxn=2,
+            max_oracle_calls=0 if is_offline else 200_000,
+            checkpoint_call_milestones=() if is_offline else milestones_v4,
+            offline_only=is_offline,
+        )
+    elif canon == "G_NFT":
+        kw = dict(
+            arm_name="G_NFT",
+            enable_policy_grad=True,
+            pg_space="nft",
+            enable_gad_self_play=False,
+            enable_elite_admission=False,
+            enable_elite_distillation=False,
+            elite_source="none",
+            elite_loss_weight=0.0,
+            enable_mode_distillation=False,
+            mode_loss_weight=0.0,
+            factorized_event=False,
+            event_distill_weight=0.0,
+            enable_diversity=True,
+            clamp_mixed_non_one_r_nonpos=True,
+            reward_mode="v4_smooth",
+            adaptive_scale_bucket=True,
+            anchor_loss_weight=0.05,
+            t1x_anchor_weight=0.05,
+            rl_lr=5.0e-5,
+            rxns_per_iter=6,
+            group_size=8,
+            gad_steps=0,
+            nft_beta=1.0,
+            nft_reg_weight=0.05,
+            nft_ema_decay=0.90,
+            nft_adv_eps=1.0e-2,
+            nft_epochs=2,
+            nft_n_ode_steps=16,
+            nft_event_loss_weight=0.5,
+            max_oracle_calls=200_000,
+            checkpoint_call_milestones=milestones_v4,
+            offline_only=False,
+        )
+    else:  # "H_NFT_D1"
+        kw = dict(
+            arm_name="H_NFT_D1",
+            enable_policy_grad=True,
+            pg_space="nft",
+            enable_gad_self_play=True,
+            enable_elite_admission=True,
+            enable_elite_distillation=True,
+            elite_source="search",
+            elite_require_stationary_grad=True,
+            elite_loss_weight=0.50,
+            enable_mode_distillation=True,
+            mode_loss_weight=0.50,
+            mode_time_weight_power=2.0,
+            factorized_event=False,
+            event_distill_weight=0.0,
+            enable_diversity=True,
+            per_reactant_boltzmann=True,
+            clamp_mixed_non_one_r_nonpos=True,
+            reward_mode="v4_smooth",
+            adaptive_scale_bucket=True,
+            anchor_loss_weight=0.05,
+            t1x_anchor_weight=0.05,
+            rl_lr=5.0e-5,
+            rxns_per_iter=6,
+            group_size=8,
+            gad_steps=24,
+            gad_top_k_per_rxn=2,
+            gad_top_k_per_group=2,
+            nft_beta=1.0,
+            nft_reg_weight=0.05,
+            nft_ema_decay=0.90,
+            nft_adv_eps=1.0e-2,
+            nft_epochs=2,
+            nft_n_ode_steps=16,
+            nft_event_loss_weight=0.5,
+            max_oracle_calls=200_000,
+            checkpoint_call_milestones=milestones_v4,
             offline_only=False,
         )
 
@@ -1059,14 +1332,43 @@ def symmetrize_record_rp(rec: ReactionRecord) -> ReactionRecord:
     )
 
 
-def _scale_quadrant_bucket(rec: ReactionRecord) -> str:
+def _scale_quadrant_bucket(
+    rec: ReactionRecord,
+    *,
+    open_shell_split_atoms: float = 26.0,
+    closed_shell_split_atoms: float = 28.0,
+) -> str:
     if rec.uhf > 0:
-        return "open_shell_large" if rec.n_atoms >= 26 else "open_shell_small"
+        return "open_shell_large" if rec.n_atoms >= open_shell_split_atoms else "open_shell_small"
     if abs(rec.charge) > 0.5:
         return "charged"
-    if rec.n_atoms >= 28:
+    if rec.n_atoms >= closed_shell_split_atoms:
         return "closed_large"
     return "closed_small"
+
+
+def _build_scale_buckets(pool: list[ReactionRecord], *, adaptive: bool = False) -> dict[str, list[int]]:
+    """Group pool indices into scale/electronic-state buckets, optionally using adaptive median splits."""
+    open_split = 26.0
+    closed_split = 28.0
+    if adaptive and pool:
+        open_sizes = [int(r.n_atoms) for r in pool if r.uhf > 0]
+        if open_sizes and all(n < 26 for n in open_sizes):
+            med = float(np.median(open_sizes))
+            lo, hi = min(open_sizes), max(open_sizes)
+            open_split = (float(lo) + 0.5) if (med <= lo and hi > lo) else med
+        closed_sizes = [int(r.n_atoms) for r in pool if r.uhf == 0 and abs(r.charge) <= 0.5]
+        if closed_sizes and all(n < 28 for n in closed_sizes):
+            med_c = float(np.median(closed_sizes))
+            lo_c, hi_c = min(closed_sizes), max(closed_sizes)
+            closed_split = (float(lo_c) + 0.5) if (med_c <= lo_c and hi_c > lo_c) else med_c
+    buckets: dict[str, list[int]] = {}
+    for i, rec in enumerate(pool):
+        bname = _scale_quadrant_bucket(
+            rec, open_shell_split_atoms=open_split, closed_shell_split_atoms=closed_split
+        )
+        buckets.setdefault(bname, []).append(i)
+    return buckets
 
 
 def analytic_per_dof_kl(
@@ -1112,11 +1414,16 @@ def compute_masked_group_advantages(
     *,
     active_mask: np.ndarray | list[bool] | None = None,
     clip_value: float = 3.0,
+    clamp_mixed_non_one_r_nonpos: bool = False,
+    adv_eps: float = 1.0e-8,
+    std_tol: float = 1.0e-6,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Compute clipped group-relative GRPO advantages with strict all-fail zero-advantage (#10).
 
     On any group with ``0`` ``verified_one_R`` outcomes, ALL advantages are forced to exact ``0.0``
-    so relative failure energies can never be normalized into positive advantage.
+    so relative failure energies can never be normalized into positive advantage. When
+    ``clamp_mixed_non_one_r_nonpos=True`` (v4 arms), non-``verified_one_R`` entries inside mixed
+    groups are additionally clamped to ``<= 0.0`` so failures never receive positive advantage.
     """
     sh = np.asarray(shaped_rewards, dtype=np.float64).copy()
     valid = np.asarray(is_verified_one_r, dtype=bool)
@@ -1141,13 +1448,17 @@ def compute_masked_group_advantages(
 
     if (not is_all_fail) and n_active > 0:
         sh_act = sh[active]
-        std_g = float(np.std(sh_act))
-        if std_g > 1.0e-6:
+        std_g = float(np.std(sh_act))  # population std (ddof=0)
+        if std_g > float(std_tol):
             mean_g = float(np.mean(sh_act))
-            adv[active] = np.clip((sh_act - mean_g) / (std_g + 1.0e-8), -float(clip_value), float(clip_value))
+            adv[active] = np.clip((sh_act - mean_g) / (std_g + float(adv_eps)), -float(clip_value), float(clip_value))
 
     non_one_r_act = active & (~valid_act)
     n_non_one_r_act = int(np.sum(non_one_r_act))
+    n_mixed_pos_pre_clamp = 0 if is_all_fail else int(np.sum(adv[non_one_r_act] > 0.0))
+    if clamp_mixed_non_one_r_nonpos and (not is_all_fail) and n_non_one_r_act > 0:
+        adv[non_one_r_act] = np.minimum(adv[non_one_r_act], 0.0)
+
     if is_all_fail:
         n_af_non_one_r = n_non_one_r_act
         n_af_pos = int(np.sum(adv[non_one_r_act] > 0.0))
@@ -1162,6 +1473,10 @@ def compute_masked_group_advantages(
         raise AssertionError(
             f"Invariant violation (#10): all_fail_non_one_r_pos_adv_frac={af_pos_frac} != 0.0"
         )
+    if clamp_mixed_non_one_r_nonpos and n_mixed_pos != 0:
+        raise AssertionError(
+            f"Invariant violation (v4): clamp_mixed_non_one_r_nonpos=True but n_mixed_non_one_r_pos_adv={n_mixed_pos}"
+        )
     return adv, {
         "is_all_fail": bool(is_all_fail),
         "n_items": int(len(sh)),
@@ -1171,7 +1486,116 @@ def compute_masked_group_advantages(
         "n_all_fail_non_one_r_pos_adv": n_af_pos,
         "all_fail_non_one_r_pos_adv_frac": af_pos_frac,
         "n_mixed_non_one_r_pos_adv": n_mixed_pos,
+        "n_mixed_non_one_r_pos_adv_pre_clamp": n_mixed_pos_pre_clamp,
     }
+
+
+def is_valid_v4_one_r_result(
+    ver: VerificationResult,
+    *,
+    min_barrier_kcal: float = 1.5,
+    max_spin_contamination: float = 0.25,
+) -> bool:
+    """Strict v4 gate for ``verified_one_R`` requiring finite fwd/rev barriers >= floor and clean ``<S^2>``."""
+    bar_fwd = float(ver.barrier_fwd_kcal)
+    bar_rev = float(ver.barrier_rev_kcal)
+    s2 = float(ver.spin_contamination)
+    floor = float(min_barrier_kcal)
+    return bool(
+        is_verified_one_r_result(ver)
+        and ver.channel_key is not None
+        and math.isfinite(bar_fwd)
+        and bar_fwd >= floor
+        and math.isfinite(bar_rev)
+        and bar_rev >= floor
+        and math.isfinite(s2)
+        and s2 <= float(max_spin_contamination)
+    )
+
+
+def compute_v4_smooth_group_rewards(
+    results: list[VerificationResult],
+    *,
+    known_channel_keys: set[str] | None = None,
+    enable_diversity: bool = True,
+    novelty_bonus: float = 0.15,
+    min_barrier_kcal: float = 1.5,
+    stationary_grad_rms_tol: float = 2.5e-3,
+    max_spin_contamination: float = 0.25,
+) -> np.ndarray:
+    """Zero-leakage v4 smooth single-ended reward strictly capped ``<= 0.0`` for all non-``verified_one_R``.
+
+    Valid ``verified_one_R`` candidates must have ``converged``, ``is_index1_saddle``, ``one_R``
+    connectivity, a canonical ``channel_key``, finite ``barrier_fwd_kcal >= min_barrier_kcal`` and
+    ``barrier_rev_kcal >= min_barrier_kcal`` (blocking sub-1.5 kcal/mol bridging-H artifacts), and
+    finite ``spin_contamination <= max_spin_contamination``. Their positive reward is modulated by
+    ``(0.5 + 0.5 * exp(-g_rms / 0.005))``, scaled by ``1/sqrt(rank)`` duplicate decay within each
+    channel, and granted ``+0.25`` when ``grad_rms <= stationary_grad_rms_tol``.
+    """
+    n = len(results)
+    rewards = np.zeros(n, dtype=np.float64)
+    valid_flags = [
+        is_valid_v4_one_r_result(
+            r, min_barrier_kcal=min_barrier_kcal, max_spin_contamination=max_spin_contamination
+        )
+        for r in results
+    ]
+    by_chan: dict[str, list[int]] = {}
+    for i, r in enumerate(results):
+        if r.status == "budget_exhausted":
+            rewards[i] = 0.0
+            continue
+        if r.status in ("clash", "scf_fail"):
+            rewards[i] = -1.0
+            continue
+        s2 = float(r.spin_contamination)
+        s2_ok = math.isfinite(s2) and (s2 <= float(max_spin_contamination))
+        if not s2_ok:
+            rewards[i] = -0.75
+            continue
+        if valid_flags[i]:
+            assert r.channel_key is not None
+            by_chan.setdefault(r.channel_key, []).append(i)
+            continue
+        g_rms = float(r.grad_rms_eh_bohr)
+        if r.status in ("index1_no_R", "index1_both_R"):
+            g_term = math.exp(-max(g_rms, 0.0) / 0.02) if math.isfinite(g_rms) else 0.0
+            rewards[i] = -0.35 + 0.15 * g_term  # strictly in [-0.35, -0.20] <= 0.0
+        elif r.status == "non_index1":
+            g_term = math.exp(-max(g_rms, 0.0) / 0.03) if math.isfinite(g_rms) else 0.0
+            rewards[i] = -0.65 + 0.20 * g_term  # strictly in [-0.65, -0.45] <= 0.0
+        elif r.status == "verified_one_R":
+            # Low-barrier artifact (< min_barrier_kcal) or failed convergence/channel gate -> capped <= 0.0.
+            rewards[i] = -0.35
+        else:
+            rewards[i] = -0.75
+
+    known = known_channel_keys or set()
+    for c_key, idxs in by_chan.items():
+        def _sort_key(idx: int) -> float:
+            vr = results[idx]
+            bf = max(float(vr.barrier_fwd_kcal), 0.0)
+            gr = float(vr.grad_rms_eh_bohr)
+            gm = (0.5 + 0.5 * math.exp(-max(gr, 0.0) / 0.005)) if math.isfinite(gr) else 0.5
+            st_b = 0.25 if (math.isfinite(gr) and gr <= float(stationary_grad_rms_tol)) else 0.0
+            return -((1.0 + 0.5 * math.exp(-bf / 30.0)) * gm + st_b)
+
+        for rank_0, idx in enumerate(sorted(idxs, key=_sort_key)):
+            vr = results[idx]
+            bf = max(float(vr.barrier_fwd_kcal), 0.0)
+            gr = float(vr.grad_rms_eh_bohr)
+            g_mod = (0.5 + 0.5 * math.exp(-max(gr, 0.0) / 0.005)) if math.isfinite(gr) else 0.5
+            stat_ok = math.isfinite(gr) and (gr <= float(stationary_grad_rms_tol))
+            nov = float(novelty_bonus) if (enable_diversity and rank_0 == 0 and c_key not in known) else 0.0
+            mult = (1.0 / math.sqrt(float(rank_0 + 1))) if enable_diversity else 1.0
+            rewards[idx] = ((1.0 + 0.5 * math.exp(-bf / 30.0) + nov) * mult) * g_mod + (0.25 if stat_ok else 0.0)
+
+    for i, r in enumerate(results):
+        if (not math.isfinite(float(rewards[i]))) or ((not valid_flags[i]) and rewards[i] > 0.0):
+            raise AssertionError(
+                f"Invariant violation (v4_smooth): reward={rewards[i]} for non-verified status={r.status!r}"
+            )
+    return rewards
 
 
 def compute_grpo_group_advantages(
@@ -1181,28 +1605,66 @@ def compute_grpo_group_advantages(
     reward_cfg: RewardConfig | None = None,
     enable_diversity: bool = True,
     clip_value: float = 3.0,
+    clamp_mixed_non_one_r_nonpos: bool = False,
+    adv_eps: float = 1.0e-8,
+    std_tol: float = 1.0e-6,
+    reward_mode: str = "v3",
+    min_barrier_kcal: float = 1.5,
+    stationary_grad_rms_tol: float = 2.5e-3,
+    max_spin_contamination: float = 0.25,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
     """Shape single-ended group rewards and compute strict all-fail zero-advantage GRPO advantages."""
-    sh = shape_single_ended_group_rewards(
-        results,
-        known_channel_keys=known_channel_keys,
-        reward_cfg=reward_cfg,
-        enable_diversity=enable_diversity,
-    ).astype(np.float64, copy=True)
-    is_valid = np.array([is_verified_one_r_result(r) for r in results], dtype=bool)
     active = np.array([r.status != "budget_exhausted" for r in results], dtype=bool)
-    for i, r in enumerate(results):
-        s2_ok = math.isfinite(float(r.spin_contamination))
-        sh[i] = _cap_terminal_reward(
-            float(sh[i]),
-            status=r.status,
-            converged=r.converged,
-            is_index1_saddle=r.is_index1_saddle,
-            irc_label=r.irc_label,
-            irc_connected=r.irc_connected,
-            s2_valid=s2_ok,
+    if reward_mode == "v4_smooth":
+        nov = float(reward_cfg.novelty_bonus) if reward_cfg is not None else 0.15
+        sh = compute_v4_smooth_group_rewards(
+            results,
+            known_channel_keys=known_channel_keys,
+            enable_diversity=enable_diversity,
+            novelty_bonus=nov,
+            min_barrier_kcal=min_barrier_kcal,
+            stationary_grad_rms_tol=stationary_grad_rms_tol,
+            max_spin_contamination=max_spin_contamination,
         )
-    adv, stats = compute_masked_group_advantages(sh, is_valid, active_mask=active, clip_value=clip_value)
+        is_valid = np.array(
+            [
+                is_valid_v4_one_r_result(
+                    r, min_barrier_kcal=min_barrier_kcal, max_spin_contamination=max_spin_contamination
+                )
+                for r in results
+            ],
+            dtype=bool,
+        )
+    elif reward_mode == "v3":
+        sh = shape_single_ended_group_rewards(
+            results,
+            known_channel_keys=known_channel_keys,
+            reward_cfg=reward_cfg,
+            enable_diversity=enable_diversity,
+        ).astype(np.float64, copy=True)
+        is_valid = np.array([is_verified_one_r_result(r) for r in results], dtype=bool)
+        for i, r in enumerate(results):
+            s2_ok = math.isfinite(float(r.spin_contamination))
+            sh[i] = _cap_terminal_reward(
+                float(sh[i]),
+                status=r.status,
+                converged=r.converged,
+                is_index1_saddle=r.is_index1_saddle,
+                irc_label=r.irc_label,
+                irc_connected=r.irc_connected,
+                s2_valid=s2_ok,
+            )
+    else:
+        raise ValueError(f"Invalid reward_mode={reward_mode!r}; expected 'v3' or 'v4_smooth'")
+    adv, stats = compute_masked_group_advantages(
+        sh,
+        is_valid,
+        active_mask=active,
+        clip_value=clip_value,
+        clamp_mixed_non_one_r_nonpos=clamp_mixed_non_one_r_nonpos,
+        adv_eps=adv_eps,
+        std_tol=std_tol,
+    )
     return adv, sh, stats
 
 
@@ -1408,7 +1870,7 @@ class PhysicsSearchEliteBuffer:
         cfg = self.cfg
         if not bool(ver.converged):
             return self._reject("not_converged")
-        if not bool(ver.is_index1_saddle):
+        if not (bool(ver.converged) and bool(ver.is_index1_saddle)):
             return self._reject("not_index1")
         if (
             ver.status != "verified_one_R"
@@ -1562,6 +2024,7 @@ class PhysicsSearchEliteBuffer:
         *,
         barrier_temp_kcal: float | None = 15.0,
         channel_balanced: bool = True,
+        per_reactant_boltzmann: bool = False,
     ) -> np.ndarray:
         """Compute normalized channel-balanced + low-barrier Boltzmann sampling probabilities."""
         n = len(pool)
@@ -1578,10 +2041,25 @@ class PhysicsSearchEliteBuffer:
             eas = np.array([e.barrier_fwd_kcal for e in pool], dtype=np.float64)
             finite = np.isfinite(eas)
             if np.any(finite):
-                fill = float(np.max(eas[finite]))
-                eas = np.where(finite, eas, fill)
-                shift = eas - float(np.min(eas))
                 temp = max(float(barrier_temp_kcal), 1.0e-3)
+                if per_reactant_boltzmann:
+                    shift = np.zeros(n, dtype=np.float64)
+                    by_rxn: dict[str, list[int]] = {}
+                    for i, e in enumerate(pool):
+                        by_rxn.setdefault(e.reactant_id, []).append(i)
+                    for idxs in by_rxn.values():
+                        r_eas = eas[idxs]
+                        r_fin = np.isfinite(r_eas)
+                        if np.any(r_fin):
+                            r_min = float(np.min(r_eas[r_fin]))
+                            r_max = float(np.max(r_eas[r_fin]))
+                            for idx_i in idxs:
+                                val = float(eas[idx_i]) if finite[idx_i] else r_max
+                                shift[idx_i] = val - r_min
+                else:
+                    fill = float(np.max(eas[finite]))
+                    eas = np.where(finite, eas, fill)
+                    shift = eas - float(np.min(eas))
                 w *= np.exp(-np.clip(shift / temp, 0.0, 60.0))
         total = float(np.sum(w))
         if total <= 0.0 or not math.isfinite(total):
@@ -1595,6 +2073,7 @@ class PhysicsSearchEliteBuffer:
         *,
         barrier_temp_kcal: float | None = 15.0,
         channel_balanced: bool = True,
+        per_reactant_boltzmann: bool = False,
         require_mode: bool = False,
         max_oracle_calls_cutoff: int | None = None,
         replace: bool = False,
@@ -1602,7 +2081,12 @@ class PhysicsSearchEliteBuffer:
         pool = self.entries(require_mode=require_mode, max_oracle_calls_cutoff=max_oracle_calls_cutoff)
         if not pool:
             return []
-        probs = self.sampling_weights(pool, barrier_temp_kcal=barrier_temp_kcal, channel_balanced=channel_balanced)
+        probs = self.sampling_weights(
+            pool,
+            barrier_temp_kcal=barrier_temp_kcal,
+            channel_balanced=channel_balanced,
+            per_reactant_boltzmann=per_reactant_boltzmann,
+        )
         k = int(batch_size) if replace else min(int(batch_size), len(pool))
         idxs = rng.choice(len(pool), size=k, replace=replace, p=probs)
         return [pool[int(i)] for i in idxs]
@@ -2205,6 +2689,9 @@ class SingleEndedRLVRTrainer:
                 "elite_rejected_counts": {},
                 "all_fail_non_one_r_pos_adv_frac": 0.0,
                 "max_all_fail_non_one_r_pos_adv_frac": 0.0,
+                "n_mixed_non_one_r_pos_adv": 0,
+                "n_stationary_one_r": 0,
+                "elite_buffer_stationary_count": 0,
                 "n_all_fail_groups": 0,
                 "n_total_groups": 0,
                 "total_gad_budget_exhausted": 0,
@@ -2235,7 +2722,21 @@ class SingleEndedRLVRTrainer:
         total_all_fail_groups = 0
         total_groups = 0
         total_gad_budget_exhausted = 0
+        total_mixed_pos_adv = 0
+        total_stationary_one_r = 0
         max_iter_af_pos_frac = 0.0
+        stat_rms_tol = float(cfg.elite_max_grad_rms_eh_bohr) if cfg.elite_max_grad_rms_eh_bohr is not None else 2.5e-3
+        stat_max_tol = float(cfg.elite_max_grad_max_eh_bohr) if cfg.elite_max_grad_max_eh_bohr is not None else 5.0e-3
+        max_s2_tol = float(cfg.elite_max_spin_contamination) if cfg.elite_max_spin_contamination is not None else 0.25
+
+        def _is_stationary_one_r(vr: VerificationResult) -> bool:
+            return bool(
+                is_verified_one_r_result(vr)
+                and math.isfinite(float(vr.grad_rms_eh_bohr))
+                and float(vr.grad_rms_eh_bohr) <= stat_rms_tol
+                and math.isfinite(float(vr.grad_max_eh_bohr))
+                and float(vr.grad_max_eh_bohr) <= stat_max_tol
+            )
 
         # Always recompute reactant single-point energies with the active verifier.oracle
         # (never reuse a pre-cached energy from a different PES, e.g. tblite vs AIMNet2!)
@@ -2252,11 +2753,10 @@ class SingleEndedRLVRTrainer:
                     rec.r_energy_eh = float(e_eh) if (bool(ok) and np.isfinite(e_eh)) else None
             stop_reason = "completed"
 
-        buckets: dict[str, list[int]] = {}
-        for i, rec in enumerate(pool):
-            buckets.setdefault(_scale_quadrant_bucket(rec), []).append(i)
+        buckets = _build_scale_buckets(pool, adaptive=bool(cfg.adaptive_scale_bucket))
 
         is_factorized_event = bool(cfg.factorized_event and cfg.pg_space == "event")
+        is_nft = bool(cfg.enable_policy_grad and cfg.pg_space == "nft")
         eff_ns_b = float(cfg.sde_noise_scale_b) if cfg.sde_noise_scale_b > 0.0 else float(self.model.config.sde_noise_scale_b)
         if cfg.pg_space == "coord":
             eff_ns_b = 0.0
@@ -2266,6 +2766,13 @@ class SingleEndedRLVRTrainer:
             ref_model = copy.deepcopy(self.model).to(self.device)
             ref_model.eval()
             for p in ref_model.parameters():
+                p.requires_grad_(False)
+
+        old_model: ConservedSaddleFlow | None = None
+        if is_nft:
+            old_model = copy.deepcopy(self.model).to(self.device)
+            old_model.eval()
+            for p in old_model.parameters():
                 p.requires_grad_(False)
 
         optimizer: torch.optim.AdamW | None = None
@@ -2458,6 +2965,7 @@ class SingleEndedRLVRTrainer:
                     rng,
                     barrier_temp_kcal=cfg.elite_barrier_temp_kcal,
                     channel_balanced=cfg.elite_channel_balanced,
+                    per_reactant_boltzmann=cfg.per_reactant_boltzmann,
                     replace=False,
                 )
                 if sampled_entries:
@@ -2466,7 +2974,14 @@ class SingleEndedRLVRTrainer:
                         include_mode=cfg.enable_mode_distillation,
                         include_cond_delta_b=cfg.factorized_event,
                     )
-                    e_out = self.model.cfm_loss(e_batch, generator=gen, mode_loss_weight=eff_mode_w)
+                    if cfg.zero_spin_cond:
+                        e_batch = mask_batch_zero_spin_cond(e_batch)
+                    e_out = self.model.cfm_loss(
+                        e_batch,
+                        generator=gen,
+                        mode_loss_weight=eff_mode_w,
+                        mode_time_weight_power=cfg.mode_time_weight_power,
+                    )
                     e_loss = cfg.elite_loss_weight * e_out["total"]
                     e_loss.backward()
                     did_backward = True
@@ -2507,6 +3022,7 @@ class SingleEndedRLVRTrainer:
                     rxn_batch, device=self.device, mode="single_ended", include_targets=False
                 )
                 rep_batch = base_batch.repeat_interleave(cfg.group_size)
+                model_rep_batch = mask_batch_zero_spin_cond(rep_batch) if cfg.zero_spin_cond else rep_batch
                 n_total_cand = len(rxn_batch) * cfg.group_size
                 advantages = np.zeros(n_total_cand, dtype=np.float64)
                 shaped_rewards = np.zeros(n_total_cand, dtype=np.float64)
@@ -2515,6 +3031,8 @@ class SingleEndedRLVRTrainer:
                 iter_af_non_one_r = 0
                 iter_af_pos_adv = 0
                 iter_af_groups = 0
+                iter_mixed_pos_adv = 0
+                iter_stationary_one_r = 0
                 gad_hits = 0
                 gad_budget_exhausted_count = 0
                 ppo_loss_val = 0.0
@@ -2524,16 +3042,17 @@ class SingleEndedRLVRTrainer:
                 anchor_loss_val = 0.0
                 event_entropy_val = 0.0
                 mean_search_cost = 0.0
+                nft_metrics: dict[str, float] = {}
                 raw_results: list[VerificationResult] = []
 
                 if is_factorized_event:
                     # --- Arm F: Factorized event-level ΔB GRPO + conditional (X‡, [v-]) distillation ---
                     assert ref_model is not None
                     self.model.eval()
-                    ev_rollout: EventPolicyRollout = self.model.sample_event_policy(rep_batch, generator=gen)
+                    ev_rollout: EventPolicyRollout = self.model.sample_event_policy(model_rep_batch, generator=gen)
                     event_entropy_val = float(ev_rollout.entropy.mean().item())
                     x_gen, b_gen, u_gen = self.model.sample_ode_with_mode(
-                        rep_batch,
+                        model_rep_batch,
                         n_steps=cfg.sde_steps,
                         deterministic_prior=False,
                         cond_delta_b=ev_rollout.delta_b,
@@ -2585,18 +3104,26 @@ class SingleEndedRLVRTrainer:
                         )
                         is_val = [is_valid_event_result(v) for v in grp_vr]
                         active_g = [v.status != "budget_exhausted" for v in grp_vr]
-                        adv_g, st_g = compute_masked_group_advantages(sh, is_val, active_mask=active_g)
+                        adv_g, st_g = compute_masked_group_advantages(
+                            sh,
+                            is_val,
+                            active_mask=active_g,
+                            clamp_mixed_non_one_r_nonpos=cfg.clamp_mixed_non_one_r_nonpos,
+                        )
                         shaped_rewards[s0:s1] = sh
                         advantages[s0:s1] = adv_g
                         iter_af_non_one_r += int(st_g["n_all_fail_non_one_r"])
                         iter_af_pos_adv += int(st_g["n_all_fail_non_one_r_pos_adv"])
                         iter_af_groups += int(st_g["is_all_fail"])
+                        iter_mixed_pos_adv += int(st_g["n_mixed_non_one_r_pos_adv"])
                         total_groups += 1
 
                         chans_this: set[str] = set()
                         for g_j, vr in enumerate(grp_vr):
                             iter_status[vr.status] = iter_status.get(vr.status, 0) + 1
                             cumulative_status_counts[vr.status] = cumulative_status_counts.get(vr.status, 0) + 1
+                            if _is_stationary_one_r(vr):
+                                iter_stationary_one_r += 1
                             if is_valid_event_result(vr):
                                 assert vr.channel_key is not None
                                 chans_this.add(vr.channel_key)
@@ -2618,20 +3145,26 @@ class SingleEndedRLVRTrainer:
                     any_active = any(vr.status != "budget_exhausted" for vr in raw_results)
                     if event_optimizer is not None and any_active:
                         adv_t = torch.as_tensor(advantages, dtype=rep_batch.r_pos.dtype, device=self.device)
+                        active_t = torch.as_tensor(
+                            [vr.status != "budget_exhausted" for vr in raw_results],
+                            dtype=rep_batch.r_pos.dtype,
+                            device=self.device,
+                        )
+                        active_denom = active_t.sum().clamp_min(1.0)
                         old_lp = ev_rollout.log_prob.detach()
                         with torch.no_grad():
-                            ref_eval = ref_model.evaluate_event_policy(ev_rollout, rep_batch)
+                            ref_eval = ref_model.evaluate_event_policy(ev_rollout, model_rep_batch)
                         self.model.train()
                         ev_params = self.model.event_policy_parameters()
                         for _ep in range(cfg.ppo_epochs):
                             event_optimizer.zero_grad(set_to_none=True)
-                            new_eval = self.model.evaluate_event_policy(ev_rollout, rep_batch)
+                            new_eval = self.model.evaluate_event_policy(ev_rollout, model_rep_batch)
                             log_ratio = (new_eval["log_prob"] - old_lp).clamp(-10.0, 10.0)
                             ratio = torch.exp(log_ratio)
                             unclipped = ratio * adv_t
                             clipped = ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_t
-                            pg_loss = -torch.minimum(unclipped, clipped).mean()
-                            kl_ev = self.model.event_policy_kl(new_eval, ref_eval).mean()
+                            pg_loss = -(torch.minimum(unclipped, clipped) * active_t).sum() / active_denom
+                            kl_ev = (self.model.event_policy_kl(new_eval, ref_eval) * active_t).sum() / active_denom
                             ev_loss = pg_loss + cfg.event_kl_beta * kl_ev
                             ev_loss.backward()
                             torch.nn.utils.clip_grad_norm_(ev_params, cfg.grad_clip)
@@ -2647,20 +3180,37 @@ class SingleEndedRLVRTrainer:
                             geom_optimizer, gm_params
                         )
                 else:
-                    # --- Arms B, C, D0, D1, E (and legacy v2) ---
-                    # 1. Raw SDE rollout (unrefined)
-                    self.model.eval()
-                    traj: SDERollout = self.model.sample_sde(
-                        rep_batch,
-                        n_steps=cfg.sde_steps,
-                        noise_scale=cfg.noise_scale,
-                        noise_scale_b=eff_ns_b,
-                        generator=gen,
-                    )
-                    cand_xs, cand_bs = extract_coords_and_be(
-                        traj.final_coords, traj.final_be, rep_batch.mask
-                    )
-                    cand_us = extract_modes(traj.final_mode, rep_batch.mask)
+                    # --- Arms B, C, D0, D1, E, B_v4, D1_v4, G_NFT, H_NFT_D1 (and legacy v2) ---
+                    # 1. Raw unrefined rollout (ODE from lagged old_model for NFT; SDE for Flow-GRPO/distill)
+                    traj: SDERollout | None = None
+                    x1_raw_t: Tensor | None = None
+                    b1_raw_t: Tensor | None = None
+                    if is_nft:
+                        assert old_model is not None
+                        old_model.eval()
+                        x_gen_nft, b_gen_nft, u_gen_nft = old_model.sample_ode_with_mode(
+                            model_rep_batch,
+                            n_steps=int(cfg.nft_n_ode_steps),
+                            deterministic_prior=False,
+                            generator=gen,
+                        )
+                        x1_raw_t = x_gen_nft.detach()
+                        b1_raw_t = b_gen_nft.detach()
+                        cand_xs, cand_bs = extract_coords_and_be(x1_raw_t, b1_raw_t, rep_batch.mask)
+                        cand_us = extract_modes(u_gen_nft, rep_batch.mask)
+                    else:
+                        self.model.eval()
+                        traj = self.model.sample_sde(
+                            model_rep_batch,
+                            n_steps=cfg.sde_steps,
+                            noise_scale=cfg.noise_scale,
+                            noise_scale_b=eff_ns_b,
+                            generator=gen,
+                        )
+                        cand_xs, cand_bs = extract_coords_and_be(
+                            traj.final_coords, traj.final_be, rep_batch.mask
+                        )
+                        cand_us = extract_modes(traj.final_mode, rep_batch.mask)
 
                     # 2. Verify raw SDE rollouts (single-ended, product-free, budget-gated)
                     verify_payloads: list[tuple[Any, ...]] = []
@@ -2682,7 +3232,7 @@ class SingleEndedRLVRTrainer:
                         )
                     raw_results = _dispatch_verify(verify_payloads)
 
-                    # 3. Group-relative Flow-GRPO advantages STRICTLY from raw unrefined SDE rollouts
+                    # 3. Group-relative advantages STRICTLY from raw unrefined rollouts
                     for r_i, rec in enumerate(rxn_batch):
                         s0 = r_i * cfg.group_size
                         s1 = s0 + cfg.group_size
@@ -2693,18 +3243,29 @@ class SingleEndedRLVRTrainer:
                             known_channel_keys=known,
                             reward_cfg=verifier.cfg,
                             enable_diversity=cfg.enable_diversity,
+                            clip_value=1.0 if is_nft else 3.0,
+                            clamp_mixed_non_one_r_nonpos=cfg.clamp_mixed_non_one_r_nonpos,
+                            adv_eps=float(cfg.nft_adv_eps) if is_nft else 1.0e-8,
+                            std_tol=1.0e-8 if is_nft else 1.0e-6,
+                            reward_mode=cfg.reward_mode,
+                            min_barrier_kcal=float(cfg.min_barrier_v4_kcal),
+                            stationary_grad_rms_tol=stat_rms_tol,
+                            max_spin_contamination=max_s2_tol,
                         )
                         shaped_rewards[s0:s1] = sh
                         advantages[s0:s1] = adv_g
                         iter_af_non_one_r += int(st_g["n_all_fail_non_one_r"])
                         iter_af_pos_adv += int(st_g["n_all_fail_non_one_r_pos_adv"])
                         iter_af_groups += int(st_g["is_all_fail"])
+                        iter_mixed_pos_adv += int(st_g["n_mixed_non_one_r_pos_adv"])
                         total_groups += 1
 
                         chans_this_rxn: set[str] = set()
                         for g_j, vr in enumerate(grp):
                             iter_status[vr.status] = iter_status.get(vr.status, 0) + 1
                             cumulative_status_counts[vr.status] = cumulative_status_counts.get(vr.status, 0) + 1
+                            if _is_stationary_one_r(vr):
+                                iter_stationary_one_r += 1
                             if is_verified_one_r_result(vr) and vr.channel_key is not None:
                                 chans_this_rxn.add(vr.channel_key)
                                 self.known_channels_by_rxn.setdefault(rec.reaction_id, set()).add(vr.channel_key)
@@ -2724,20 +3285,43 @@ class SingleEndedRLVRTrainer:
                         gad_payloads: list[tuple[Any, ...]] = []
                         gad_recs: list[ReactionRecord] = []
                         gad_raw_evals: list[int] = []
+                        eff_gad_top_k = (
+                            int(cfg.gad_top_k_per_group)
+                            if int(cfg.gad_top_k_per_group) > 0
+                            else int(cfg.gad_top_k_per_rxn)
+                        )
+                        use_shaped_gad_rank = (cfg.reward_mode == "v4_smooth") or (int(cfg.gad_top_k_per_group) > 0)
                         for r_i, rec in enumerate(rxn_batch):
                             s0 = r_i * cfg.group_size
                             s1 = s0 + cfg.group_size
-                            order = sorted(
-                                range(s0, s1),
-                                key=lambda idx_c: -(
-                                    float(raw_results[idx_c].reward)
-                                    if math.isfinite(float(raw_results[idx_c].reward))
-                                    else float("-inf")
-                                ),
-                            )
+                            if use_shaped_gad_rank:
+                                order = sorted(
+                                    range(s0, s1),
+                                    key=lambda idx_c: (
+                                        -(
+                                            float(shaped_rewards[idx_c])
+                                            if math.isfinite(float(shaped_rewards[idx_c]))
+                                            else float("-inf")
+                                        ),
+                                        (
+                                            float(raw_results[idx_c].grad_rms_eh_bohr)
+                                            if math.isfinite(float(raw_results[idx_c].grad_rms_eh_bohr))
+                                            else float("inf")
+                                        ),
+                                    ),
+                                )
+                            else:
+                                order = sorted(
+                                    range(s0, s1),
+                                    key=lambda idx_c: -(
+                                        float(raw_results[idx_c].reward)
+                                        if math.isfinite(float(raw_results[idx_c].reward))
+                                        else float("-inf")
+                                    ),
+                                )
                             picked = 0
                             for idx_c in order:
-                                if picked >= cfg.gad_top_k_per_rxn:
+                                if picked >= eff_gad_top_k:
                                     break
                                 if raw_results[idx_c].status in ("clash", "budget_exhausted"):
                                     continue
@@ -2746,7 +3330,7 @@ class SingleEndedRLVRTrainer:
                                 if (
                                     cfg.cold_start_be_kick_ang > 0.0
                                     and raw_unique_chans[r_i] == 0
-                                    and picked == cfg.gad_top_k_per_rxn - 1
+                                    and picked == eff_gad_top_k - 1
                                     and rec.b_r is not None
                                 ):
                                     seed_dir = be_change_reaction_seed(
@@ -2785,6 +3369,8 @@ class SingleEndedRLVRTrainer:
                                 gad_costs.append(tot_cost)
                                 if is_verified_one_r_result(vr_g) and vr_g.channel_key is not None:
                                     gad_hits += 1
+                                    if _is_stationary_one_r(vr_g):
+                                        iter_stationary_one_r += 1
                                     self.known_channels_by_rxn.setdefault(rec_g.reaction_id, set()).add(vr_g.channel_key)
                                     if cfg.enable_elite_admission and cfg.elite_source in ("search", "both"):
                                         self._register_elite(
@@ -2798,99 +3384,232 @@ class SingleEndedRLVRTrainer:
                             if gad_costs:
                                 mean_search_cost = float(np.mean(gad_costs))
 
-                    # 5. Optimization: Flow-GRPO (when enabled) + elite distillation (when enabled) + anchor replay
+                    # 5. Optimization: DiffusionNFT or Flow-GRPO + elite distillation + anchor replay
                     assert optimizer is not None
                     all_params = list(self.model.parameters())
                     self.model.train()
                     any_active = any(vr.status != "budget_exhausted" for vr in raw_results)
-                    n_stoch = int(traj.log_probs.shape[0])
-                    if cfg.enable_policy_grad and ref_model is not None and any_active and n_stoch > 0:
-                        adv_t = torch.as_tensor(advantages, dtype=rep_batch.r_pos.dtype, device=self.device)
-                        ref_means_x: list[Tensor] = []
-                        ref_stds_x: list[float] = []
-                        ref_means_b: list[Tensor] = []
-                        ref_stds_b: list[float] = []
-                        with torch.no_grad():
-                            for k in range(n_stoch):
-                                _rlp, rmx, rsx, rmb, rsb = ref_model.evaluate_sde_step_joint(
-                                    traj, rep_batch, k, noise_scale=cfg.noise_scale, noise_scale_b=eff_ns_b
+                    if is_nft:
+                        if (
+                            ref_model is not None
+                            and old_model is not None
+                            and x1_raw_t is not None
+                            and b1_raw_t is not None
+                            and any_active
+                        ):
+                            adv_t = torch.as_tensor(advantages, dtype=rep_batch.r_pos.dtype, device=self.device)
+                            active_bool_t = torch.as_tensor(
+                                [vr.status != "budget_exhausted" for vr in raw_results],
+                                dtype=torch.bool,
+                                device=self.device,
+                            )
+                            eff_mode_w = cfg.mode_loss_weight if cfg.enable_mode_distillation else 0.0
+                            old_model.eval()
+                            ref_model.eval()
+                            for _epoch in range(max(1, int(cfg.nft_epochs))):
+                                optimizer.zero_grad(set_to_none=True)
+                                nft_out = self.model.diffusion_nft_loss(
+                                    model_rep_batch,
+                                    x1_raw_t,
+                                    b1_raw_t,
+                                    adv_t,
+                                    old_model,
+                                    ref_model=ref_model,
+                                    beta=float(cfg.nft_beta),
+                                    reg_weight=float(cfg.nft_reg_weight),
+                                    event_loss_weight=float(cfg.nft_event_loss_weight),
+                                    mode_loss_weight=0.0,
+                                    use_smoothing=bool(cfg.nft_use_smoothing),
+                                    use_time_weight=bool(cfg.nft_time_weighting),
+                                    time_sampling=str(cfg.nft_time_sampling),
+                                    t_min=float(cfg.nft_t_min),
+                                    t_max=float(cfg.nft_t_max),
+                                    active_mask=active_bool_t,
+                                    generator=gen,
                                 )
-                                ref_means_x.append(rmx)
-                                ref_stds_x.append(rsx)
-                                ref_means_b.append(rmb)
-                                ref_stds_b.append(rsb)
+                                nft_out["loss"].backward()
+                                nft_metrics = {
+                                    "nft_loss": float(nft_out["loss"].item()),
+                                    "nft_x": float(nft_out["nft_x"].item()),
+                                    "nft_b": float(nft_out["nft_b"].item()),
+                                    "nft_reg": float(nft_out["reg"].item()),
+                                    "nft_mean_q": float(nft_out["mean_q"].item()),
+                                    "nft_frac_zero_adv": float(nft_out["frac_zero_adv"].item()),
+                                    "nft_delta_old_rms": float(nft_out["delta_old_rms"].item()),
+                                }
+                                ppo_loss_val = nft_metrics["nft_loss"]
+                                kl_val = nft_metrics["nft_reg"]
 
-                        eff_mode_w = cfg.mode_loss_weight if cfg.enable_mode_distillation else 0.0
-                        for _epoch in range(cfg.ppo_epochs):
-                            optimizer.zero_grad(set_to_none=True)
-                            ep_ppo = 0.0
-                            ep_kl = 0.0
-                            for k in range(n_stoch):
-                                new_lp_k, new_mx, _sx, new_mb, _sb = self.model.evaluate_sde_step_joint(
-                                    traj, rep_batch, k, noise_scale=cfg.noise_scale, noise_scale_b=eff_ns_b
-                                )
-                                old_lp_k = traj.log_probs[k].detach()
-                                log_ratio = (new_lp_k - old_lp_k).clamp(-10.0, 10.0)
-                                ratio = torch.exp(log_ratio)
-                                unclipped = ratio * adv_t
-                                clipped = ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_t
-                                pg_loss = -torch.minimum(unclipped, clipped).mean()
-                                kl_k = torch.zeros((), device=self.device, dtype=new_mx.dtype)
-                                if ref_stds_x[k] > 0.0:
-                                    kl_k = kl_k + analytic_per_dof_kl(
-                                        new_mx, ref_means_x[k], ref_stds_x[k], rep_batch.mask
-                                    ).mean()
-                                if ref_stds_b[k] > 0.0:
-                                    kl_k = kl_k + analytic_per_dof_be_kl(
-                                        new_mb, ref_means_b[k], ref_stds_b[k], rep_batch.mask
-                                    ).mean()
-                                step_loss = (pg_loss + cfg.kl_beta * kl_k) / float(n_stoch)
-                                step_loss.backward()
-                                ep_ppo += float(pg_loss.item()) / float(n_stoch)
-                                ep_kl += float(kl_k.item()) / float(n_stoch)
-
-                            if cfg.enable_elite_distillation and cfg.elite_loss_weight > 0.0 and len(self.elite_buffer) > 0:
-                                sampled_entries = self.elite_buffer.sample(
-                                    cfg.elite_batch_size,
-                                    rng,
-                                    barrier_temp_kcal=cfg.elite_barrier_temp_kcal,
-                                    channel_balanced=cfg.elite_channel_balanced,
-                                    replace=False,
-                                )
-                                if sampled_entries:
-                                    e_batch = self._collate_elite_entries(
-                                        sampled_entries,
-                                        include_mode=cfg.enable_mode_distillation,
-                                        include_cond_delta_b=False,
+                                if cfg.enable_elite_distillation and cfg.elite_loss_weight > 0.0 and len(self.elite_buffer) > 0:
+                                    sampled_entries = self.elite_buffer.sample(
+                                        cfg.elite_batch_size,
+                                        rng,
+                                        barrier_temp_kcal=cfg.elite_barrier_temp_kcal,
+                                        channel_balanced=cfg.elite_channel_balanced,
+                                        per_reactant_boltzmann=cfg.per_reactant_boltzmann,
+                                        replace=False,
                                     )
-                                    e_out = self.model.cfm_loss(e_batch, generator=gen, mode_loss_weight=eff_mode_w)
-                                    e_loss = cfg.elite_loss_weight * e_out["total"]
-                                    e_loss.backward()
-                                    elite_loss_val = float(e_loss.item())
-                                    mode_loss_val = float(e_out["mode"].item())
+                                    if sampled_entries:
+                                        e_batch = self._collate_elite_entries(
+                                            sampled_entries,
+                                            include_mode=cfg.enable_mode_distillation,
+                                            include_cond_delta_b=False,
+                                        )
+                                        if cfg.zero_spin_cond:
+                                            e_batch = mask_batch_zero_spin_cond(e_batch)
+                                        e_out = self.model.cfm_loss(
+                                            e_batch,
+                                            generator=gen,
+                                            mode_loss_weight=eff_mode_w,
+                                            mode_time_weight_power=cfg.mode_time_weight_power,
+                                        )
+                                        e_loss = cfg.elite_loss_weight * e_out["total"]
+                                        e_loss.backward()
+                                        elite_loss_val = float(e_loss.item())
+                                        mode_loss_val = float(e_out["mode"].item())
 
-                            if cfg.anchor_loss_weight > 0.0 and anchor_records:
-                                a_idxs = rng.integers(
-                                    0, len(anchor_records), size=min(cfg.anchor_batch_size, len(anchor_records))
-                                )
-                                a_batch = collate_records(
-                                    [anchor_records[int(i)] for i in a_idxs],
-                                    device=self.device,
-                                    mode="single_ended",
-                                    include_targets=True,
-                                )
-                                a_loss = cfg.anchor_loss_weight * self.model.cfm_loss(
-                                    a_batch, generator=gen, mode_loss_weight=0.0
-                                )["total"]
-                                a_loss.backward()
-                                anchor_loss_val = float(a_loss.item())
+                                if cfg.t1x_anchor_weight > 0.0 and anchor_records:
+                                    a_idxs = rng.integers(
+                                        0, len(anchor_records), size=min(cfg.anchor_batch_size, len(anchor_records))
+                                    )
+                                    a_batch = collate_records(
+                                        [anchor_records[int(i)] for i in a_idxs],
+                                        device=self.device,
+                                        mode="single_ended",
+                                        include_targets=True,
+                                    )
+                                    a_loss = cfg.t1x_anchor_weight * self.model.cfm_loss(
+                                        a_batch, generator=gen, mode_loss_weight=0.0
+                                    )["total"]
+                                    a_loss.backward()
+                                    anchor_loss_val = float(a_loss.item())
 
-                            torch.nn.utils.clip_grad_norm_(all_params, cfg.grad_clip)
-                            optimizer.step()
-                            ppo_loss_val = ep_ppo
-                            kl_val = ep_kl
-                    elif not cfg.enable_policy_grad:
-                        # Pure distillation arms (C, D0, D1): zero policy gradient!
+                                torch.nn.utils.clip_grad_norm_(all_params, cfg.grad_clip)
+                                optimizer.step()
+
+                            # Keep old_model strictly frozen across inner epochs; EMA-update once at iter end.
+                            if it % max(1, int(cfg.nft_update_old_every)) == 0:
+                                rho = float(cfg.nft_ema_decay)
+                                with torch.no_grad():
+                                    for p_old, p in zip(old_model.parameters(), self.model.parameters(), strict=True):
+                                        if p.is_floating_point():
+                                            p_old.mul_(rho).add_(p.detach(), alpha=1.0 - rho)
+                                        else:
+                                            p_old.copy_(p.detach())
+                                    for b_old, b in zip(old_model.buffers(), self.model.buffers(), strict=True):
+                                        if b.is_floating_point():
+                                            b_old.mul_(rho).add_(b.detach(), alpha=1.0 - rho)
+                                        else:
+                                            b_old.copy_(b.detach())
+                    elif cfg.enable_policy_grad:
+                        n_stoch = int(traj.log_probs.shape[0]) if traj is not None else 0
+                        if traj is not None and ref_model is not None and any_active and n_stoch > 0:
+                            adv_t = torch.as_tensor(advantages, dtype=rep_batch.r_pos.dtype, device=self.device)
+                            active_t = torch.as_tensor(
+                                [vr.status != "budget_exhausted" for vr in raw_results],
+                                dtype=rep_batch.r_pos.dtype,
+                                device=self.device,
+                            )
+                            active_denom = active_t.sum().clamp_min(1.0)
+                            ref_means_x: list[Tensor] = []
+                            ref_stds_x: list[float] = []
+                            ref_means_b: list[Tensor] = []
+                            ref_stds_b: list[float] = []
+                            with torch.no_grad():
+                                for k in range(n_stoch):
+                                    _rlp, rmx, rsx, rmb, rsb = ref_model.evaluate_sde_step_joint(
+                                        traj, model_rep_batch, k, noise_scale=cfg.noise_scale, noise_scale_b=eff_ns_b
+                                    )
+                                    ref_means_x.append(rmx)
+                                    ref_stds_x.append(rsx)
+                                    ref_means_b.append(rmb)
+                                    ref_stds_b.append(rsb)
+
+                            eff_mode_w = cfg.mode_loss_weight if cfg.enable_mode_distillation else 0.0
+                            for _epoch in range(cfg.ppo_epochs):
+                                optimizer.zero_grad(set_to_none=True)
+                                ep_ppo = 0.0
+                                ep_kl = 0.0
+                                for k in range(n_stoch):
+                                    new_lp_k, new_mx, _sx, new_mb, _sb = self.model.evaluate_sde_step_joint(
+                                        traj, model_rep_batch, k, noise_scale=cfg.noise_scale, noise_scale_b=eff_ns_b
+                                    )
+                                    old_lp_k = traj.log_probs[k].detach()
+                                    log_ratio = (new_lp_k - old_lp_k).clamp(-10.0, 10.0)
+                                    ratio = torch.exp(log_ratio)
+                                    unclipped = ratio * adv_t
+                                    clipped = ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_t
+                                    pg_loss = -(torch.minimum(unclipped, clipped) * active_t).sum() / active_denom
+                                    kl_k = torch.zeros((), device=self.device, dtype=new_mx.dtype)
+                                    if ref_stds_x[k] > 0.0:
+                                        kl_k = kl_k + (
+                                            analytic_per_dof_kl(
+                                                new_mx, ref_means_x[k], ref_stds_x[k], rep_batch.mask
+                                            )
+                                            * active_t
+                                        ).sum() / active_denom
+                                    if ref_stds_b[k] > 0.0:
+                                        kl_k = kl_k + (
+                                            analytic_per_dof_be_kl(
+                                                new_mb, ref_means_b[k], ref_stds_b[k], rep_batch.mask
+                                            )
+                                            * active_t
+                                        ).sum() / active_denom
+                                    step_loss = (pg_loss + cfg.kl_beta * kl_k) / float(n_stoch)
+                                    step_loss.backward()
+                                    ep_ppo += float(pg_loss.item()) / float(n_stoch)
+                                    ep_kl += float(kl_k.item()) / float(n_stoch)
+
+                                if cfg.enable_elite_distillation and cfg.elite_loss_weight > 0.0 and len(self.elite_buffer) > 0:
+                                    sampled_entries = self.elite_buffer.sample(
+                                        cfg.elite_batch_size,
+                                        rng,
+                                        barrier_temp_kcal=cfg.elite_barrier_temp_kcal,
+                                        channel_balanced=cfg.elite_channel_balanced,
+                                        per_reactant_boltzmann=cfg.per_reactant_boltzmann,
+                                        replace=False,
+                                    )
+                                    if sampled_entries:
+                                        e_batch = self._collate_elite_entries(
+                                            sampled_entries,
+                                            include_mode=cfg.enable_mode_distillation,
+                                            include_cond_delta_b=False,
+                                        )
+                                        if cfg.zero_spin_cond:
+                                            e_batch = mask_batch_zero_spin_cond(e_batch)
+                                        e_out = self.model.cfm_loss(
+                                            e_batch,
+                                            generator=gen,
+                                            mode_loss_weight=eff_mode_w,
+                                            mode_time_weight_power=cfg.mode_time_weight_power,
+                                        )
+                                        e_loss = cfg.elite_loss_weight * e_out["total"]
+                                        e_loss.backward()
+                                        elite_loss_val = float(e_loss.item())
+                                        mode_loss_val = float(e_out["mode"].item())
+
+                                if cfg.anchor_loss_weight > 0.0 and anchor_records:
+                                    a_idxs = rng.integers(
+                                        0, len(anchor_records), size=min(cfg.anchor_batch_size, len(anchor_records))
+                                    )
+                                    a_batch = collate_records(
+                                        [anchor_records[int(i)] for i in a_idxs],
+                                        device=self.device,
+                                        mode="single_ended",
+                                        include_targets=True,
+                                    )
+                                    a_loss = cfg.anchor_loss_weight * self.model.cfm_loss(
+                                        a_batch, generator=gen, mode_loss_weight=0.0
+                                    )["total"]
+                                    a_loss.backward()
+                                    anchor_loss_val = float(a_loss.item())
+
+                                torch.nn.utils.clip_grad_norm_(all_params, cfg.grad_clip)
+                                optimizer.step()
+                                ppo_loss_val = ep_ppo
+                                kl_val = ep_kl
+                    else:
+                        # Pure distillation arms (C, D0, D1, D1_v4): zero policy gradient!
                         for _ds in range(max(1, int(cfg.distill_steps_per_iter))):
                             elite_loss_val, mode_loss_val, anchor_loss_val = _run_distill_and_anchor_step(
                                 optimizer, all_params
@@ -2901,9 +3620,15 @@ class SingleEndedRLVRTrainer:
                     raise AssertionError(
                         f"Invariant violation (#10) at iter {it}: all_fail_non_one_r_pos_adv_frac={iter_af_pos_frac} != 0.0"
                     )
+                if cfg.clamp_mixed_non_one_r_nonpos and iter_mixed_pos_adv != 0:
+                    raise AssertionError(
+                        f"Invariant violation (v4) at iter {it}: n_mixed_non_one_r_pos_adv={iter_mixed_pos_adv} != 0"
+                    )
                 total_all_fail_non_one_r += iter_af_non_one_r
                 total_all_fail_pos_adv += iter_af_pos_adv
                 total_all_fail_groups += iter_af_groups
+                total_mixed_pos_adv += iter_mixed_pos_adv
+                total_stationary_one_r += iter_stationary_one_r
                 max_iter_af_pos_frac = max(max_iter_af_pos_frac, iter_af_pos_frac)
 
                 n_cand = max(len(raw_results), 1)
@@ -2927,6 +3652,8 @@ class SingleEndedRLVRTrainer:
                     "mean_unique_channels_per_rxn": float(np.mean(raw_unique_chans)) if raw_unique_chans else 0.0,
                     "all_fail_groups": iter_af_groups,
                     "all_fail_non_one_r_pos_adv_frac": iter_af_pos_frac,
+                    "n_mixed_non_one_r_pos_adv": int(iter_mixed_pos_adv),
+                    "n_stationary_one_r": int(iter_stationary_one_r),
                     "gad_verified_one_R": gad_hits,
                     "mean_search_cost_evals": mean_search_cost,
                     "elite_archive_size": len(self.elite_archive),
@@ -2942,6 +3669,8 @@ class SingleEndedRLVRTrainer:
                     "total_oracle_calls": self.total_oracle_calls,
                     "wall_sec": float(time.monotonic() - t_start),
                 }
+                if nft_metrics:
+                    row_log.update(nft_metrics)
                 history.append(row_log)
                 print(
                     f"[RLVR iter {it:3d}/{cfg.rl_iterations}"
@@ -3021,6 +3750,8 @@ class SingleEndedRLVRTrainer:
                     "elite_buffer_size": len(self.elite_buffer),
                     "elite_channel_entropy": self.elite_buffer.channel_entropy(),
                     "all_fail_non_one_r_pos_adv_frac": run_af_pos_frac,
+                    "n_mixed_non_one_r_pos_adv": int(total_mixed_pos_adv),
+                    "n_stationary_one_r": int(total_stationary_one_r),
                     "milestone_checkpoints": milestone_records,
                     "cumulative_status_counts": cumulative_status_counts,
                     "wall_sec": float(time.monotonic() - t_start),
@@ -3029,6 +3760,14 @@ class SingleEndedRLVRTrainer:
             )
             ckpt_sha_out = file_sha256(checkpoint_path)
 
+        elite_buf_stat_cnt = sum(
+            1
+            for e in self.elite_buffer.store.values()
+            if math.isfinite(float(e.grad_rms_eh_bohr))
+            and float(e.grad_rms_eh_bohr) <= stat_rms_tol
+            and math.isfinite(float(e.grad_max_eh_bohr))
+            and float(e.grad_max_eh_bohr) <= stat_max_tol
+        )
         return {
             "arm_name": cfg.arm_name,
             "stop_reason": stop_reason,
@@ -3037,11 +3776,14 @@ class SingleEndedRLVRTrainer:
             "wall_sec": float(time.monotonic() - t_start),
             "elite_archive_size": len(self.elite_archive),
             "elite_buffer_size": len(self.elite_buffer),
+            "elite_buffer_stationary_count": int(elite_buf_stat_cnt),
             "elite_unique_rxns": self.elite_buffer.unique_reactants(),
             "elite_channel_entropy": self.elite_buffer.channel_entropy(),
             "elite_rejected_counts": dict(self.elite_buffer.rejected_counts),
             "all_fail_non_one_r_pos_adv_frac": run_af_pos_frac,
             "max_all_fail_non_one_r_pos_adv_frac": max_iter_af_pos_frac,
+            "n_mixed_non_one_r_pos_adv": int(total_mixed_pos_adv),
+            "n_stationary_one_r": int(total_stationary_one_r),
             "n_all_fail_groups": total_all_fail_groups,
             "n_total_groups": total_groups,
             "total_gad_budget_exhausted": total_gad_budget_exhausted,
@@ -3101,6 +3843,7 @@ class SingleEndedRLVRTrainer:
                 rng,
                 barrier_temp_kcal=cfg.elite_barrier_temp_kcal,
                 channel_balanced=cfg.elite_channel_balanced,
+                per_reactant_boltzmann=cfg.per_reactant_boltzmann,
                 max_oracle_calls_cutoff=max_oracle_calls_cutoff,
                 replace=False,
             )
@@ -3109,9 +3852,16 @@ class SingleEndedRLVRTrainer:
                 include_mode=cfg.enable_mode_distillation,
                 include_cond_delta_b=self.model.config.factorized_event,
             )
+            if cfg.zero_spin_cond:
+                e_batch = mask_batch_zero_spin_cond(e_batch)
             self.model.train()
             optimizer.zero_grad(set_to_none=True)
-            cfm_out = self.model.cfm_loss(e_batch, generator=gen, mode_loss_weight=eff_mode_w)
+            cfm_out = self.model.cfm_loss(
+                e_batch,
+                generator=gen,
+                mode_loss_weight=eff_mode_w,
+                mode_time_weight_power=cfg.mode_time_weight_power,
+            )
             total = cfg.elite_loss_weight * cfm_out["total"]
 
             ev_nll_val = 0.0
@@ -3202,6 +3952,8 @@ def evaluate_single_ended_oracle(
     n_verify_workers: int = 1,
     oracle_worker_name: str | None = None,
     oracle_worker_kwargs: dict[str, Any] | None = None,
+    recompute_r_energy: bool = True,
+    zero_spin_cond: bool = False,
 ) -> dict[str, Any]:
     """Product-free single-ended evaluation reporting hit rates, channel diversity, and failure ledger."""
     dev = torch.device(device) if device is not None else next(model.parameters()).device
@@ -3210,17 +3962,16 @@ def evaluate_single_ended_oracle(
     for rec in stripped:
         rec.ensure_reactant_metadata()
 
-    missing = [r for r in stripped if r.r_energy_eh is None]
+    to_eval = stripped if recompute_r_energy else [r for r in stripped if r.r_energy_eh is None]
     oracle_calls = 0
-    if missing:
+    if to_eval:
         res_e = verifier.oracle.evaluate_batch(
-            [MoleculeInput(r.atomic_numbers, r.r_coords_ang, r.charge, r.uhf) for r in missing],
+            [MoleculeInput(r.atomic_numbers, r.r_coords_ang, r.charge, r.uhf) for r in to_eval],
             want_forces=False,
         )
-        oracle_calls += len(missing)
-        for rec, ok, e_eh in zip(missing, res_e.converged, res_e.energies_eh, strict=True):
-            if bool(ok) and np.isfinite(e_eh):
-                rec.r_energy_eh = float(e_eh)
+        oracle_calls += len(to_eval)
+        for rec, ok, e_eh in zip(to_eval, res_e.converged, res_e.energies_eh, strict=True):
+            rec.r_energy_eh = float(e_eh) if (bool(ok) and np.isfinite(e_eh)) else None
 
     gen = torch.Generator(device=dev)
     gen.manual_seed(seed)
@@ -3230,17 +3981,18 @@ def evaluate_single_ended_oracle(
     for r_idx, rec in enumerate(stripped):
         b1 = collate_records([rec], device=dev, mode="single_ended", include_targets=False)
         bk = b1.repeat_interleave(k_samples)
+        model_bk = mask_batch_zero_spin_cond(bk) if zero_spin_cond else bk
         if model.config.factorized_event:
-            ev_roll = model.sample_event_policy(bk, generator=gen)
+            ev_roll = model.sample_event_policy(model_bk, generator=gen)
             x_gen, b_gen, _u_gen = model.sample_ode_with_mode(
-                bk,
+                model_bk,
                 n_steps=n_ode_steps,
                 deterministic_prior=False,
                 cond_delta_b=ev_roll.delta_b,
                 generator=gen,
             )
         else:
-            x_gen, b_gen = model.sample_ode(bk, n_steps=n_ode_steps, deterministic_prior=False, generator=gen)
+            x_gen, b_gen = model.sample_ode(model_bk, n_steps=n_ode_steps, deterministic_prior=False, generator=gen)
         xs, bs = extract_coords_and_be(x_gen, b_gen, bk.mask)
         for x_c, b_c in zip(xs, bs, strict=True):
             payloads.append(
@@ -3546,7 +4298,7 @@ def evaluate_double_ended_oracle(
         grp = [results[i] for i, ri in enumerate(rec_index_for_payload) if ri == r_idx]
         if not grp:
             continue
-        per_rxn_idx1.append(any(v.is_index1_saddle for v in grp))
+        per_rxn_idx1.append(any(v.converged and v.is_index1_saddle for v in grp))
         per_rxn_irc.append(any(v.status == "verified_double" for v in grp))
 
     n_rxn = max(len(per_rxn_idx1), 1)

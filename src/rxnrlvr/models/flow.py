@@ -1998,6 +1998,7 @@ class ConservedSaddleFlow(nn.Module):
         *,
         generator: torch.Generator | None = None,
         mode_loss_weight: float | None = None,
+        mode_time_weight_power: float = 0.0,
         cond_delta_b: Tensor | None = None,
     ) -> dict[str, Tensor]:
         """Clean-target OT-CFM regression loss on ``(ts_pos, b_p)`` with optional ``L_mode``."""
@@ -2064,12 +2065,18 @@ class ConservedSaddleFlow(nn.Module):
             loss_event = torch.zeros((), device=device, dtype=dtype)
 
         if want_mode and u_pred is not None:
+            mode_p = float(mode_time_weight_power)
+            if mode_p > 0.0:
+                t_mode_w = t.clamp_min(1.0e-6).pow(mode_p)
+                mode_sw = sw * t_mode_w
+            else:
+                mode_sw = batch.sample_weight
             loss_mode = sign_invariant_mode_loss(
                 u_pred,
                 batch.mode_vec,
                 mask,
                 mode_mask=batch.mode_mask,
-                sample_weight=batch.sample_weight,
+                sample_weight=mode_sw,
             )
         else:
             loss_mode = torch.zeros((), device=device, dtype=dtype)
@@ -2086,6 +2093,265 @@ class ConservedSaddleFlow(nn.Module):
             "distance": loss_dist,
             "event": loss_event,
             "mode": loss_mode,
+        }
+
+    @staticmethod
+    def nft_implicit_branches(
+        x1_old: Tensor,
+        x1_theta: Tensor,
+        b1_old: Tensor,
+        b1_theta: Tensor,
+        beta: float,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Form symmetric implicit positive/negative clean-target branches around ``theta_old``.
+
+        Because ``(1 - beta) + beta = 1`` and ``(1 + beta) - beta = 1``, both branches preserve
+        O(3) equivariance, zero-CoM, zero-padding, symmetry, and total BE electron conservation.
+        """
+        b_f = float(beta)
+        x1_pos = (1.0 - b_f) * x1_old + b_f * x1_theta
+        x1_neg = (1.0 + b_f) * x1_old - b_f * x1_theta
+        b1_pos = (1.0 - b_f) * b1_old + b_f * b1_theta
+        b1_neg = (1.0 + b_f) * b1_old - b_f * b1_theta
+        return x1_pos, x1_neg, b1_pos, b1_neg
+
+    def diffusion_nft_loss(
+        self,
+        batch: FlowBatch,
+        x1_raw: Tensor,
+        b1_raw: Tensor,
+        advantages: Tensor,
+        old_model: ConservedSaddleFlow,
+        ref_model: ConservedSaddleFlow | None = None,
+        *,
+        beta: float = 1.0,
+        reg_weight: float = 0.05,
+        event_loss_weight: float = 0.5,
+        mode_loss_weight: float = 0.0,
+        v1_target: Tensor | None = None,
+        is_positive_mask: Tensor | None = None,
+        use_smoothing: bool = True,
+        use_time_weight: bool = False,
+        time_sampling: str = "uniform",
+        t_min: float = 0.05,
+        t_max: float = 0.95,
+        active_mask: Tensor | None = None,
+        generator: torch.Generator | None = None,
+        t: Tensor | None = None,
+        x_t: Tensor | None = None,
+        b_t: Tensor | None = None,
+        cond_delta_b: Tensor | None = None,
+    ) -> dict[str, Tensor]:
+        """Likelihood-free forward-process DiffusionNFT loss on unrefined ``(x1_raw, b1_raw)``.
+
+        Uses ``rxnrlvr``'s time convention (``t=0`` prior, ``t=1`` clean target) and symmetric
+        implicit clean-target branches around a frozen lagged ``old_model`` (``DiffusionNFT``
+        arXiv:2509.16117 / ``Trèfle`` arXiv:2609.32073), avoiding SDE log-prob variance and
+        path-smoothing score mismatch. ``distance_loss`` is intentionally omitted from the
+        ``±beta`` branches to preserve the bounded-below Euclidean quadratic identity, and
+        optional ``[v-]`` mode supervision is applied strictly positively to ``is_positive_mask``.
+        """
+        self._assert_inference_firewall(batch)
+        b_f = float(beta)
+        if b_f <= 0.0:
+            raise ValueError(f"diffusion_nft_loss requires beta > 0, got {beta}")
+        t_lo = float(t_min)
+        t_hi = float(t_max)
+        if not (0.0 <= t_lo <= t_hi <= 1.0):
+            raise ValueError(f"diffusion_nft_loss requires 0 <= t_min <= t_max <= 1, got [{t_min}, {t_max}]")
+
+        cfg = self.config
+        mask = batch.mask
+        b_sz = batch.batch_size
+        m_max = batch.max_atoms
+        dtype = batch.r_pos.dtype
+        device = batch.r_pos.device
+        m_pair_bool = active_pairs(mask)
+        m_pair = m_pair_bool.to(dtype)
+        m_atom = mask.to(dtype)
+
+        if tuple(x1_raw.shape) != (b_sz, m_max, 3):
+            raise ValueError(f"x1_raw shape {tuple(x1_raw.shape)} != expected {(b_sz, m_max, 3)}")
+        if tuple(b1_raw.shape) != (b_sz, m_max, m_max):
+            raise ValueError(f"b1_raw shape {tuple(b1_raw.shape)} != expected {(b_sz, m_max, m_max)}")
+        if int(advantages.numel()) != b_sz:
+            raise ValueError(f"advantages numel {int(advantages.numel())} != batch_size {b_sz}")
+
+        if active_mask is None:
+            act = torch.ones(b_sz, device=device, dtype=torch.bool)
+        else:
+            if int(active_mask.numel()) != b_sz:
+                raise ValueError(f"active_mask numel {int(active_mask.numel())} != batch_size {b_sz}")
+            act = active_mask.to(device=device, dtype=torch.bool).reshape(b_sz)
+        act_f = act.to(dtype)
+        if not bool(act.any().item()):
+            zero_g = torch.zeros((), device=device, dtype=dtype)
+            for p in self.parameters():
+                if p.requires_grad:
+                    zero_g = zero_g + p.sum() * 0.0
+            zero_s = torch.zeros((), device=device, dtype=dtype)
+            return {
+                "loss": zero_g,
+                "nft_x": zero_s,
+                "nft_b": zero_s,
+                "reg": zero_s,
+                "mode": zero_s,
+                "mean_q": zero_s,
+                "frac_zero_adv": zero_s,
+                "delta_old_rms": zero_s,
+            }
+        act_denom = act_f.sum().clamp_min(1.0)
+
+        adv_raw = advantages.detach().to(device=device, dtype=dtype).reshape(b_sz)
+        adv_raw = torch.where(act & torch.isfinite(adv_raw), adv_raw, torch.zeros_like(adv_raw))
+        adv_bar = torch.clamp(adv_raw, -1.0, 1.0)
+        q = 0.5 + 0.5 * adv_bar  # strictly in [0, 1]
+
+        # Sanitize padded & inactive rows before centering so NaNs in inactive/padded slots cannot leak.
+        valid_atom = mask[..., None] & act[:, None, None]
+        valid_pair = m_pair_bool & act[:, None, None]
+        x1_in = x1_raw.detach().to(device=device, dtype=dtype)
+        b1_in = b1_raw.detach().to(device=device, dtype=dtype)
+        x1 = center_masked(torch.where(valid_atom, x1_in, torch.zeros_like(x1_in)), mask)
+        b1 = torch.where(valid_pair, b1_in, torch.zeros_like(b1_in))
+
+        if t is None:
+            if time_sampling == "uniform":
+                t_used = t_lo + (t_hi - t_lo) * torch.rand(b_sz, device=device, dtype=dtype, generator=generator)
+            elif time_sampling == "logit_normal":
+                t_used = torch.sigmoid(
+                    torch.randn(b_sz, device=device, dtype=dtype, generator=generator)
+                ).clamp(t_lo, t_hi)
+            else:
+                raise ValueError(f"Unsupported time_sampling={time_sampling!r}; expected 'uniform' or 'logit_normal'")
+        else:
+            if int(t.numel()) != b_sz:
+                raise ValueError(f"t numel {int(t.numel())} != batch_size {b_sz}")
+            t_used = t.detach().to(device=device, dtype=dtype).reshape(b_sz)
+
+        if x_t is None or b_t is None:
+            x0, b0 = self.draw_prior(batch, deterministic=False, generator=generator)
+            tt = t_used.view(b_sz, 1, 1)
+            x_t_gen = center_masked((1.0 - tt) * x0 + tt * x1, mask)
+            b_t_gen = ((1.0 - tt) * b0 + tt * b1) * m_pair
+            if use_smoothing:
+                if cfg.smoothing_sigma_x > 0.0:
+                    x_t_gen = center_masked(
+                        x_t_gen + cfg.smoothing_sigma_x * sample_zero_com_noise(mask, dtype, generator=generator),
+                        mask,
+                    )
+                if cfg.predict_event and cfg.smoothing_sigma_b > 0.0:
+                    b_t_gen = (
+                        b_t_gen + cfg.smoothing_sigma_b * sample_conserved_be_noise(mask, dtype, generator=generator)
+                    ) * m_pair
+            x_t_used = x_t_gen
+            b_t_used = b_t_gen
+        else:
+            x_t_used = x1  # overwritten immediately below
+            b_t_used = b1
+
+        if x_t is not None:
+            if tuple(x_t.shape) != (b_sz, m_max, 3):
+                raise ValueError(f"x_t shape {tuple(x_t.shape)} != expected {(b_sz, m_max, 3)}")
+            xt_in = x_t.detach().to(device=device, dtype=dtype)
+            x_t_used = center_masked(torch.where(valid_atom, xt_in, torch.zeros_like(xt_in)), mask)
+        if b_t is not None:
+            if tuple(b_t.shape) != (b_sz, m_max, m_max):
+                raise ValueError(f"b_t shape {tuple(b_t.shape)} != expected {(b_sz, m_max, m_max)}")
+            bt_in = b_t.detach().to(device=device, dtype=dtype)
+            b_t_used = torch.where(valid_pair, bt_in, torch.zeros_like(bt_in))
+
+        eff_cond_db = cond_delta_b if cond_delta_b is not None else batch.cond_delta_b
+        eff_mode_w = float(mode_loss_weight)
+        want_mode = bool(cfg.predict_mode and eff_mode_w > 0.0 and v1_target is not None)
+
+        x1_theta, b1_theta, u_theta = self.forward_with_mode(
+            x_t_used, b_t_used, t_used, batch, cond_delta_b=eff_cond_db, mode_ref_coords=x1, compute_mode=want_mode
+        )
+        eff_reg_w = float(reg_weight)
+        with torch.no_grad():
+            x1_old, b1_old, _ = old_model.forward_with_mode(
+                x_t_used, b_t_used, t_used, batch, cond_delta_b=eff_cond_db, compute_mode=False
+            )
+            x1_old = x1_old.detach()
+            b1_old = b1_old.detach()
+            if ref_model is not None and eff_reg_w > 0.0:
+                x1_ref, b1_ref, _ = ref_model.forward_with_mode(
+                    x_t_used, b_t_used, t_used, batch, cond_delta_b=eff_cond_db, compute_mode=False
+                )
+                x1_ref = x1_ref.detach()
+                b1_ref = b1_ref.detach()
+            else:
+                x1_ref = None
+                b1_ref = None
+
+        x1_pos, x1_neg, b1_pos, b1_neg = self.nft_implicit_branches(x1_old, x1_theta, b1_old, b1_theta, b_f)
+
+        x_denom = (3.0 * m_atom.sum(dim=1)).clamp_min(1.0)
+        b_denom = m_pair.sum(dim=(1, 2)).clamp_min(1.0)
+        w = self._time_weight(t_used) if use_time_weight else torch.ones_like(t_used)
+
+        mse_x_pos = ((x1_pos - x1).square() * m_atom[..., None]).sum(dim=(1, 2)) / x_denom
+        mse_x_neg = ((x1_neg - x1).square() * m_atom[..., None]).sum(dim=(1, 2)) / x_denom
+        per_nft_x = torch.where(act, w * (q * mse_x_pos + (1.0 - q) * mse_x_neg), torch.zeros_like(mse_x_pos))
+        loss_nft_x = per_nft_x.sum() / act_denom
+
+        eff_ev_w = float(event_loss_weight)
+        if cfg.predict_event and not cfg.factorized_event:
+            mse_b_pos = ((b1_pos - b1).square() * m_pair).sum(dim=(1, 2)) / b_denom
+            mse_b_neg = ((b1_neg - b1).square() * m_pair).sum(dim=(1, 2)) / b_denom
+            per_nft_b = torch.where(act, w * (q * mse_b_pos + (1.0 - q) * mse_b_neg), torch.zeros_like(mse_b_pos))
+            loss_nft_b = per_nft_b.sum() / act_denom
+        else:
+            loss_nft_b = torch.zeros((), device=device, dtype=dtype)
+
+        if x1_ref is not None and b1_ref is not None and eff_reg_w > 0.0:
+            per_reg_x = ((x1_theta - x1_ref).square() * m_atom[..., None]).sum(dim=(1, 2)) / x_denom
+            if cfg.predict_event and not cfg.factorized_event:
+                per_reg_b = ((b1_theta - b1_ref).square() * m_pair).sum(dim=(1, 2)) / b_denom
+            else:
+                per_reg_b = torch.zeros_like(per_reg_x)
+            per_reg = torch.where(act, per_reg_x + eff_ev_w * per_reg_b, torch.zeros_like(per_reg_x))
+            loss_reg = per_reg.sum() / act_denom
+        else:
+            loss_reg = torch.zeros((), device=device, dtype=dtype)
+
+        if want_mode and u_theta is not None and v1_target is not None:
+            pos_m = act
+            if is_positive_mask is not None:
+                if int(is_positive_mask.numel()) != b_sz:
+                    raise ValueError(
+                        f"is_positive_mask numel {int(is_positive_mask.numel())} != batch_size {b_sz}"
+                    )
+                pos_m = pos_m & is_positive_mask.to(device=device, dtype=torch.bool).reshape(b_sz)
+            loss_mode = sign_invariant_mode_loss(
+                u_theta,
+                v1_target.detach().to(device=device, dtype=dtype),
+                mask,
+                mode_mask=pos_m,
+            )
+        else:
+            loss_mode = torch.zeros((), device=device, dtype=dtype)
+
+        total = loss_nft_x + eff_ev_w * loss_nft_b + eff_reg_w * loss_reg
+        if want_mode and u_theta is not None:
+            total = total + eff_mode_w * loss_mode
+
+        with torch.no_grad():
+            mean_q = (q * act_f).sum() / act_denom
+            frac_zero_adv = ((adv_bar.abs() <= 1.0e-12).to(dtype) * act_f).sum() / act_denom
+            delta_sq = ((x1_theta.detach() - x1_old).square() * m_atom[..., None]).sum(dim=(1, 2)) / x_denom
+            delta_old_rms = torch.sqrt(((delta_sq * act_f).sum() / act_denom).clamp_min(0.0))
+
+        return {
+            "loss": total,
+            "nft_x": loss_nft_x,
+            "nft_b": loss_nft_b,
+            "reg": loss_reg,
+            "mode": loss_mode,
+            "mean_q": mean_q,
+            "frac_zero_adv": frac_zero_adv,
+            "delta_old_rms": delta_old_rms,
         }
 
     @torch.no_grad()
