@@ -186,11 +186,13 @@ def run_checks() -> list[str]:
                         f"[fd-key] {rel}:{node.lineno}: verify_finite_difference() returns 'n_calls', not 'calls_consumed'"
                     )
 
-    # 6. PRFO is_index1_saddle gates in flagship scripts & certify.py must also require converged
+    # 6. PRFO is_index1_saddle gates in flagship scripts, certify.py, & trainer.py must also require converged
     for rel_str in (
         "scripts/v2_4b_ambimodal_qct.py",
         "scripts/v2_4b_unimolecular_vri_qct.py",
+        "scripts/v4_1_train_and_eval.py",
         "src/rxnrlvr/crn/certify.py",
+        "src/rxnrlvr/rlvr/trainer.py",
     ):
         p = ROOT / rel_str
         if p not in trees:
@@ -202,6 +204,25 @@ def run_checks() -> list[str]:
                     errors.append(
                         f"[prfo-gate] {rel_str}:{node.lineno}: if-condition checks is_index1_saddle without converged"
                     )
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in ("any", "all")
+                and len(node.args) == 1
+                and isinstance(node.args[0], (ast.GeneratorExp, ast.ListComp))
+            ):
+                dump = ast.dump(node.args[0])
+                if "'is_index1_saddle'" in dump and "'converged'" not in dump:
+                    errors.append(
+                        f"[prfo-gate] {rel_str}:{node.lineno}: {node.func.id}(...) checks is_index1_saddle without converged"
+                    )
+            elif isinstance(node, ast.comprehension):
+                for if_clause in node.ifs:
+                    dump = ast.dump(if_clause)
+                    if "'is_index1_saddle'" in dump and "'converged'" not in dump:
+                        errors.append(
+                            f"[prfo-gate] {rel_str}:{if_clause.lineno}: comprehension filter checks is_index1_saddle without converged"
+                        )
 
     return errors
 
