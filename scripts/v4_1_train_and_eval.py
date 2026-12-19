@@ -451,10 +451,12 @@ def _reserve_for_item(
 ) -> int:
     sp_calls = 2 if need_r_sp else 1
     hess_calls = (6 * int(n_atoms)) if verifier.use_exact_hessian else (2 * max(int(verifier.n_lanczos), 0))
-    irc_calls = (2 * max(int(verifier.irc_steps), 0)) if verifier.check_irc else 0
+    irc_lbfgs = max(int(getattr(verifier, "irc_lbfgs_finish_steps", 0)), 0)
+    irc_calls = (2 * (max(int(verifier.irc_steps), 0) + irc_lbfgs)) if verifier.check_irc else 0
     v_base = max(1, sp_calls + hess_calls + irc_calls)
     if gad_steps > 0:
-        return max(1, 3 * int(gad_steps) + v_base, observed_max)
+        gad_prfo = max(int(getattr(verifier, "gad_finish_prfo_steps", 0)), 0)
+        return max(1, 3 * int(gad_steps) + gad_prfo + v_base, observed_max)
     return max(v_base, observed_max)
 
 
@@ -1097,6 +1099,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--n-lanczos", type=int, default=12)
     ap.add_argument("--irc-steps", type=int, default=24)
+    ap.add_argument("--irc-lbfgs-finish-steps", type=int, default=16)
+    ap.add_argument("--gad-finish-prfo-steps", type=int, default=0)
     ap.add_argument("--n-workers", type=int, default=48)
     ap.add_argument("--eval-k", type=int, default=8)
     ap.add_argument("--eval-n-ode-steps", type=int, default=24)
@@ -1274,12 +1278,16 @@ def run(argv: list[str] | None = None) -> int:
 
     reward_cfg = RewardConfig(both_r_penalty=0.35)
     oracle = build_online_oracle(oracle_name, reference_reactants=all_ref_reactants)
+    irc_lbfgs_finish_steps = int(getattr(args, "irc_lbfgs_finish_steps", 0) or 0)
+    gad_finish_prfo_steps = int(getattr(args, "gad_finish_prfo_steps", 0) or 0)
     verifier = MatrixFreeSaddleVerifier(
         oracle,
         reward_cfg=reward_cfg,
         n_lanczos=int(args.n_lanczos),
         check_irc=True,
         irc_steps=int(args.irc_steps),
+        irc_lbfgs_finish_steps=irc_lbfgs_finish_steps,
+        gad_finish_prfo_steps=gad_finish_prfo_steps,
     )
 
     train_result: dict[str, Any] | None = None
@@ -1353,6 +1361,8 @@ def run(argv: list[str] | None = None) -> int:
                 "check_irc": verifier.check_irc,
                 "irc_steps": verifier.irc_steps,
                 "delta_bohr": verifier.delta_bohr,
+                "irc_lbfgs_finish_steps": verifier.irc_lbfgs_finish_steps,
+                "gad_finish_prfo_steps": verifier.gad_finish_prfo_steps,
             }
             ctx = mp.get_context("spawn")
             executor = ProcessPoolExecutor(

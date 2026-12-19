@@ -1105,6 +1105,7 @@ def make_arm_train_config(
             enable_elite_distillation=True,
             elite_source="none" if is_offline else "search",
             elite_require_stationary_grad=True,
+            elite_min_barrier_kcal=1.5,
             elite_loss_weight=1.0,
             enable_mode_distillation=True,
             mode_loss_weight=0.50,
@@ -1171,6 +1172,7 @@ def make_arm_train_config(
             enable_elite_distillation=True,
             elite_source="search",
             elite_require_stationary_grad=True,
+            elite_min_barrier_kcal=1.5,
             elite_loss_weight=0.50,
             enable_mode_distillation=True,
             mode_loss_weight=0.50,
@@ -1739,6 +1741,7 @@ class EliteAdmissionConfig:
     max_grad_rms_eh_bohr: float | None = 2.5e-3
     max_grad_max_eh_bohr: float | None = 5.0e-3
     min_barrier_kcal: float = -2.0
+    min_barrier_rev_kcal: float | None = None
     max_barrier_kcal: float = 150.0
     max_spin_contamination: float | None = 0.25
     require_mode_vec: bool = False
@@ -1894,6 +1897,11 @@ class PhysicsSearchEliteBuffer:
             return self._reject("non_finite_barrier")
         if float(ver.barrier_fwd_kcal) < float(cfg.min_barrier_kcal) or float(ver.barrier_fwd_kcal) > float(cfg.max_barrier_kcal):
             return self._reject("barrier_out_of_range")
+        if cfg.min_barrier_rev_kcal is not None:
+            if not math.isfinite(float(ver.barrier_rev_kcal)):
+                return self._reject("non_finite_barrier_rev")
+            if float(ver.barrier_rev_kcal) < float(cfg.min_barrier_rev_kcal):
+                return self._reject("barrier_rev_below_min")
         if not math.isfinite(float(ver.spin_contamination)):
             return self._reject("invalid_spin_state")
         if cfg.max_spin_contamination is not None and float(ver.spin_contamination) > float(cfg.max_spin_contamination):
@@ -2339,6 +2347,9 @@ class SingleEndedRLVRTrainer:
             max_grad_rms_eh_bohr=self.cfg.elite_max_grad_rms_eh_bohr,
             max_grad_max_eh_bohr=self.cfg.elite_max_grad_max_eh_bohr,
             min_barrier_kcal=float(self.cfg.elite_min_barrier_kcal),
+            min_barrier_rev_kcal=(
+                float(self.cfg.min_barrier_v4_kcal) if self.cfg.reward_mode == "v4_smooth" else None
+            ),
             max_barrier_kcal=float(self.cfg.elite_max_barrier_kcal),
             max_spin_contamination=self.cfg.elite_max_spin_contamination,
         )
@@ -2801,6 +2812,8 @@ class SingleEndedRLVRTrainer:
                 "check_irc": verifier.check_irc,
                 "irc_steps": verifier.irc_steps,
                 "delta_bohr": verifier.delta_bohr,
+                "irc_lbfgs_finish_steps": int(getattr(verifier, "irc_lbfgs_finish_steps", 0)),
+                "gad_finish_prfo_steps": int(getattr(verifier, "gad_finish_prfo_steps", 0)),
             }
             ctx = mp.get_context("spawn")
             executor = ProcessPoolExecutor(
@@ -4008,6 +4021,8 @@ def evaluate_single_ended_oracle(
             "check_irc": verifier.check_irc,
             "irc_steps": verifier.irc_steps,
             "delta_bohr": verifier.delta_bohr,
+            "irc_lbfgs_finish_steps": int(getattr(verifier, "irc_lbfgs_finish_steps", 0)),
+            "gad_finish_prfo_steps": int(getattr(verifier, "gad_finish_prfo_steps", 0)),
         }
         ctx = mp.get_context("spawn")
         with ProcessPoolExecutor(
@@ -4267,6 +4282,8 @@ def evaluate_double_ended_oracle(
             "check_irc": verifier.check_irc,
             "irc_steps": verifier.irc_steps,
             "delta_bohr": verifier.delta_bohr,
+            "irc_lbfgs_finish_steps": int(getattr(verifier, "irc_lbfgs_finish_steps", 0)),
+            "gad_finish_prfo_steps": int(getattr(verifier, "gad_finish_prfo_steps", 0)),
         }
         ctx = mp.get_context("spawn")
         with ProcessPoolExecutor(
