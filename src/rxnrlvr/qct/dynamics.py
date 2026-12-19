@@ -252,6 +252,12 @@ class PRFOResult:
     steps_done: int
     oracle_calls: int
     spin_contamination: float
+    # v4 optimizer diagnostics (defaulted at end for backward compatibility)
+    budget_exhausted: bool = False
+    init_grad_rms_eh_bohr: float = float("nan")
+    min_grad_rms_eh_bohr: float = float("nan")
+    final_grad_rms_eh_bohr: float = float("nan")
+    optimizer: str = "prfo"
 
 
 def prfo_optimize_saddle(
@@ -265,6 +271,7 @@ def prfo_optimize_saddle(
     trust_bohr_init: float = 0.12,
     recompute_hessian_every: int = 20,
     eps_bohr: float = 2.0e-3,
+    final_hessian_on_fail: bool = True,
 ) -> PRFOResult:
     """Optimize an initial TS guess to an exact Morse index-1 saddle via internal P-RFO + Bofill."""
     n = mol_init.n_atoms
@@ -291,9 +298,11 @@ def prfo_optimize_saddle(
             evecs_mw=np.zeros((3 * n, 0)),
             steps_done=0,
             oracle_calls=calls,
-            spin_contamination=0.0,
+            spin_contamination=float("nan"),
         )
 
+    init_grad_rms = float(np.sqrt(np.mean(f_cur * f_cur)))
+    min_grad_rms_seen = init_grad_rms
     g_cur_mw = -f_cur.ravel() * inv_sqrt_m3
     h_mw, evals, evecs_mw, freqs_cm1, h_ok, h_calls = compute_exact_hessian_mw(
         oracle, mol_init, eps_bohr=eps_bohr
@@ -316,6 +325,9 @@ def prfo_optimize_saddle(
             steps_done=0,
             oracle_calls=calls,
             spin_contamination=max(0.0, float(s2_cur - mol_init.exact_s2)) if np.isfinite(s2_cur) else float("nan"),
+            init_grad_rms_eh_bohr=init_grad_rms,
+            min_grad_rms_eh_bohr=min_grad_rms_seen,
+            final_grad_rms_eh_bohr=init_grad_rms,
         )
 
     target_mw: np.ndarray | None = None
@@ -365,6 +377,8 @@ def prfo_optimize_saddle(
                 g_new_mw = -f_new.ravel() * inv_sqrt_m3
                 h_mw = bofill_hessian_update(h_mw, dx_mw, g_new_mw - g_cur_mw)
                 new_rms = float(np.sqrt(np.mean(f_new * f_new)))
+                if new_rms < min_grad_rms_seen:
+                    min_grad_rms_seen = new_rms
                 if new_rms < rms_f * 1.25:
                     trust = min(0.18, trust * 1.1)
                 else:
@@ -377,19 +391,24 @@ def prfo_optimize_saddle(
         if not accepted:
             break
 
+    max_f = float(np.max(np.abs(f_cur)))
+    rms_f = float(np.sqrt(np.mean(f_cur * f_cur)))
+    opt_conv = bool(max_f <= grad_max_tol and rms_f <= grad_rms_tol)
+
     final_mol = MoleculeInput(mol_init.atomic_numbers, pos_b / BOHR_PER_ANGSTROM, mol_init.charge, mol_init.uhf)
-    # Final exact Hessian certification at converged geometry
-    if steps_done > 0:
+    # Final exact Hessian certification at converged geometry (optional on failure)
+    if steps_done > 0 and (opt_conv or bool(final_hessian_on_fail)):
         _, evals, evecs_mw, freqs_cm1, h_ok_fin, h_calls_fin = compute_exact_hessian_mw(
             oracle, final_mol, eps_bohr=eps_bohr
         )
         calls += h_calls_fin
-    else:
+    elif steps_done == 0:
         h_ok_fin = True
-
-    max_f = float(np.max(np.abs(f_cur)))
-    rms_f = float(np.sqrt(np.mean(f_cur * f_cur)))
-    opt_conv = bool(max_f <= grad_max_tol and rms_f <= grad_rms_tol)
+    else:
+        evals = np.zeros(0)
+        evecs_mw = np.zeros((3 * n, 0))
+        freqs_cm1 = np.zeros(0)
+        h_ok_fin = False
     if h_ok_fin and len(freqs_cm1) >= 2:
         nu1 = float(freqs_cm1[0])
         nu2 = float(freqs_cm1[1])
@@ -414,6 +433,9 @@ def prfo_optimize_saddle(
         steps_done=steps_done,
         oracle_calls=calls,
         spin_contamination=max(0.0, float(s2_cur - mol_init.exact_s2)) if np.isfinite(s2_cur) else float("nan"),
+        init_grad_rms_eh_bohr=init_grad_rms,
+        min_grad_rms_eh_bohr=min_grad_rms_seen,
+        final_grad_rms_eh_bohr=rms_f,
     )
 
 
