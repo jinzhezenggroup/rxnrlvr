@@ -603,12 +603,18 @@ def audit_single_candidate(
     final_hessian_on_fail: bool = True,
     certify_rerouted_endpoints: bool = False,
     seed_target_mode: bool = False,
+    endpoint_optimizer: str = "lbfgs",
 ) -> dict[str, Any]:
     """Run strict Issue #12 three-stationary-point audit on one anonymized candidate."""
     opt_mode = str(optimizer).lower().strip()
     if opt_mode not in ("prfo", "prfo_v4", "geometric_tric"):
         raise ValueError(
             f"Unknown optimizer {optimizer!r}; expected 'prfo', 'prfo_v4', or 'geometric_tric'."
+        )
+    ep_opt_mode = str(endpoint_optimizer).lower().strip()
+    if ep_opt_mode not in ("lbfgs", "geometric_tric"):
+        raise ValueError(
+            f"Unknown endpoint_optimizer {endpoint_optimizer!r}; expected 'lbfgs' or 'geometric_tric'."
         )
     track = assert_single_engine_no_cross_fallback(oracle, expected_track=expected_track)
     acc0 = _snapshot_with_gpu(oracle)
@@ -662,6 +668,7 @@ def audit_single_candidate(
             "engine_name": str(oracle.name),
             "engine_method": m_cur,
             "optimizer": opt_mode,
+            "endpoint_optimizer": ep_opt_mode,
             "rerouted_certified": False,
             "finished_utc": utc_now_iso(),
         }
@@ -860,6 +867,7 @@ def audit_single_candidate(
             n_steps=int(connectivity_steps),
             grad_rms_tol_eh_bohr=float(max_endpoint_grad_rms_meh) / 1000.0,
             e_ts_eh=float(prfo.energy_eh),
+            endpoint_optimizer=ep_opt_mode,
         )
         calls_conn += int(c_a + c_b)
     except OracleBudgetExceededError:
@@ -1157,6 +1165,7 @@ def make_resume_fingerprint(
     optimizer: str = "prfo",
     final_hessian_on_fail: bool = True,
     certify_rerouted_endpoints: bool = False,
+    endpoint_optimizer: str = "lbfgs",
 ) -> dict[str, Any]:
     fp: dict[str, Any] = {
         "queue_sha256": str(queue_sha256),
@@ -1193,6 +1202,8 @@ def make_resume_fingerprint(
         fp["final_hessian_on_fail"] = False
     if bool(certify_rerouted_endpoints):
         fp["certify_rerouted_endpoints"] = True
+    if str(endpoint_optimizer).lower().strip() != "lbfgs":
+        fp["endpoint_optimizer"] = str(endpoint_optimizer).lower().strip()
     return fp
 
 
@@ -1677,6 +1688,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--min-imag-tol-cm1", type=float, default=STRICT_MIN_IMAG_TOL_CM1)
     ap.add_argument("--max-endpoint-grad-rms-meh", type=float, default=STRICT_ENDPOINT_GRAD_RMS_MEH)
     ap.add_argument("--optimizer", choices=("prfo", "prfo_v4", "geometric_tric"), default="prfo")
+    ap.add_argument("--endpoint-optimizer", choices=("lbfgs", "geometric_tric"), default="lbfgs")
     ap.add_argument("--no-final-hessian-on-fail", action="store_true", default=False)
     ap.add_argument("--certify-rerouted-endpoints", action="store_true", default=False)
     return ap
@@ -1763,6 +1775,7 @@ def run_audit(
     selected_uuids = [str(c["candidate_uuid"]) for _, c in shard_pairs]
 
     opt_mode = str(args.optimizer).lower().strip()
+    ep_opt_mode = str(args.endpoint_optimizer).lower().strip()
     if args.trust_bohr_init is None:
         args.trust_bohr_init = 0.12 if opt_mode == "prfo_v4" else (0.10 if opt_mode == "geometric_tric" else 0.08)
     if args.recompute_hessian_every is None:
@@ -1806,6 +1819,7 @@ def run_audit(
         optimizer=opt_mode,
         final_hessian_on_fail=final_hess_on_fail,
         certify_rerouted_endpoints=bool(args.certify_rerouted_endpoints),
+        endpoint_optimizer=ep_opt_mode,
     )
     thresholds = {
         "ts_grad_rms_meh_max": STRICT_TS_GRAD_RMS_EH_BOHR * 1000.0,
@@ -1843,6 +1857,7 @@ def run_audit(
             "out_json": str(out_json),
             "checkpoint_jsonl": str(jsonl_path),
             "priority_order": bool(args.priority_order),
+            "endpoint_optimizer": ep_opt_mode,
             "cross_fallback_allowed": False,
             "thresholds": thresholds,
             "resume_fingerprint": fingerprint,
@@ -1952,6 +1967,7 @@ def run_audit(
                 optimizer=opt_mode,
                 final_hessian_on_fail=final_hess_on_fail,
                 certify_rerouted_endpoints=bool(args.certify_rerouted_endpoints),
+                endpoint_optimizer=ep_opt_mode,
             )
             verdicts.append(v)
             if bool(v.get("budget_exhausted")):

@@ -22,6 +22,8 @@ from rxnrlvr.crn.certify import (
     ElementaryStep,
     _geometric_tric_optimize_saddle,
     _prfo_optimize_saddle_pluggable,
+    _relax_minimum_geometric_tric,
+    bidirectional_endpoint_connectivity,
     certify_step_full_dft,
 )
 from rxnrlvr.data import make_synthetic_dataset
@@ -938,3 +940,394 @@ def test_v3_2_audit_v4_cli_flags_and_rerouted_endpoints() -> None:
     assert v_rr["failure_reason"] == "product_mismatch"
     assert v_rr["rerouted_certified"] is True
     assert v_rr["r_is_minimum"] is True and v_rr["p_is_minimum"] is True
+
+
+# ---------------------------------------------------------------------------
+# 5. geometric_tric endpoint relaxation + CLI/protocol wiring
+# ---------------------------------------------------------------------------
+
+
+class _QuadraticMinOracle:
+    """Exact analytical quadratic minimum oracle (E=0, F=0 at x_min_ang) with budget cap."""
+
+    engine_track = "gpu4pyscf"
+    name = "mock_quad_min"
+    supports_open_shell = True
+
+    def __init__(
+        self,
+        x_min_ang: np.ndarray,
+        *,
+        k_eh_bohr2: float = 0.25,
+        max_calls: int | None = None,
+    ) -> None:
+        self.x_min_b = np.asarray(x_min_ang, dtype=np.float64) * BOHR_PER_ANGSTROM
+        self.k = float(k_eh_bohr2)
+        self.max_calls = max_calls
+        self.total_calls = 0
+        self.n_hessian_calls = 0
+        self.eval_coords_ang: list[np.ndarray] = []
+        self.capabilities = OracleCapabilities(
+            name=self.name,
+            supported_elements=frozenset({1, 6, 7, 8, 9}),
+            supports_open_shell=True,
+            supports_charged=True,
+            supports_electronic_features=False,
+            variational_forces=True,
+            is_non_circular_auditor=True,
+            supports_analytic_hessian=False,
+            supports_analytic_hvp=False,
+            engine_track="gpu4pyscf",
+        )
+
+    def evaluate_one(self, molecule: MoleculeInput, *, want_forces: bool = True):
+        if self.max_calls is not None and self.total_calls + 1 > self.max_calls:
+            raise OracleBudgetExceededError("quad mock budget exhausted")
+        self.total_calls += 1
+        coords_ang = np.asarray(molecule.coords_ang, dtype=np.float64)
+        self.eval_coords_ang.append(coords_ang.copy())
+        diff_b = coords_ang * BOHR_PER_ANGSTROM - self.x_min_b
+        energy = 0.5 * self.k * float(np.sum(diff_b * diff_b))
+        forces = (-self.k * diff_b) if want_forces else None
+        return energy, forces, True, 0.0
+
+
+def test_relax_minimum_geometric_tric_contract_and_connectivity(monkeypatch: pytest.MonkeyPatch) -> None:
+    z = np.array([6, 1, 8, 9], dtype=np.int32)
+    x_min = np.array(
+        [[-1.50, 0.00, 0.00], [-0.45, 0.45, 0.25], [1.45, 0.05, -0.10], [-2.10, -1.05, 0.85]],
+        dtype=np.float64,
+    )
+    x_start = x_min + np.array(
+        [[0.04, -0.02, 0.01], [-0.03, 0.05, -0.02], [0.02, 0.01, 0.03], [-0.01, -0.04, 0.02]],
+        dtype=np.float64,
+    )
+    x_mid = 0.5 * (x_start + x_min)
+    x_bad = x_min + np.array(
+        [[0.25, 0.0, 0.0], [0.0, 0.25, 0.0], [0.0, 0.0, 0.25], [-0.25, 0.0, 0.0]],
+        dtype=np.float64,
+    )
+    captured: dict[str, Any] = {}
+
+    # Subtest A: engine adapter contract (transition=False, hessian="never", 0 FD calls, step-0 reuse)
+    def _fake_min_optimizer(**kw: Any) -> Any:
+        captured["kwargs"] = dict(kw)
+        eng = kw["customengine"]
+        r0 = eng.calc_new((x_start * BOHR_PER_ANGSTROM).ravel(), kw["prefix"] + ".tmp")
+        captured["r0"] = r0
+        captured["extra_after_r0"] = eng.extra_calls
+        r1 = eng.calc_new((x_min * BOHR_PER_ANGSTROM).ravel(), kw["prefix"] + ".tmp")
+        captured["r1"] = r1
+        return types.SimpleNamespace(xyzs=[x_start.copy(), x_min.copy()])
+
+    _install_fake_geometric(monkeypatch, _fake_min_optimizer)
+    q_ora = _QuadraticMinOracle(x_min)
+    best_x, best_e, fin_grms, fin_gmax, conv, n_evals, bud = _relax_minimum_geometric_tric(
+        q_ora,  # type: ignore[arg-type]
+        z,
+        x_start,
+        0.0,
+        1,
+    )
+    assert conv is True
+    assert bud is False
+    assert n_evals == 2
+    assert q_ora.total_calls == 2
+    assert q_ora.n_hessian_calls == 0
+    assert captured["extra_after_r0"] == 0
+    assert captured["kwargs"]["transition"] is False
+    assert captured["kwargs"]["coordsys"] == "tric"
+    assert captured["kwargs"]["hessian"] == "never"
+    assert captured["kwargs"]["frequency"] is False
+    assert captured["kwargs"]["convergence_grms"] == pytest.approx(4.5e-4)
+    assert captured["kwargs"]["convergence_gmax"] == pytest.approx(1.2e-3)
+    assert captured["kwargs"]["convergence_drms"] == pytest.approx(1.0e-1)
+    assert captured["kwargs"]["convergence_dmax"] == pytest.approx(2.0e-1)
+    assert captured["kwargs"]["convergence_energy"] == pytest.approx(1.0e-2)
+    assert captured["kwargs"]["trust"] == pytest.approx(0.10)
+    assert captured["kwargs"]["tmax"] == pytest.approx(0.25)
+    e_s, f_s, _, _ = _QuadraticMinOracle(x_min).evaluate_one(MoleculeInput(z, x_start, charge=0.0, uhf=1))
+    assert f_s is not None
+    assert captured["r0"]["energy"] == pytest.approx(e_s)
+    np.testing.assert_allclose(captured["r0"]["gradient"], (-f_s).ravel(), atol=1.0e-12)
+    assert best_e == pytest.approx(0.0, abs=1.0e-12)
+    assert fin_grms == pytest.approx(0.0, abs=1.0e-12)
+    assert fin_gmax == pytest.approx(0.0, abs=1.0e-12)
+    np.testing.assert_allclose(best_x, x_min, atol=1.0e-12)
+
+    # Subtest B: geometric.errors.Error caught cleanly and picks best low-energy/gradient visited state
+    def _fake_error_optimizer(**kw: Any) -> Any:
+        import geometric.errors as gerr
+
+        eng = kw["customengine"]
+        eng.calc_new((x_start * BOHR_PER_ANGSTROM).ravel(), kw["prefix"] + ".tmp")
+        eng.calc_new((x_mid * BOHR_PER_ANGSTROM).ravel(), kw["prefix"] + ".tmp")
+        eng.calc_new((x_bad * BOHR_PER_ANGSTROM).ravel(), kw["prefix"] + ".tmp")
+        raise gerr.Error("simulated TRIC coordinate breakdown")
+
+    _install_fake_geometric(monkeypatch, _fake_error_optimizer)
+    err_ora = _QuadraticMinOracle(x_min)
+    bx_err, be_err, grms_err, _, conv_err, n_ev_err, bud_err = _relax_minimum_geometric_tric(
+        err_ora,  # type: ignore[arg-type]
+        z,
+        x_start,
+        0.0,
+        1,
+    )
+    assert conv_err is False
+    assert bud_err is False
+    assert n_ev_err == 3
+    np.testing.assert_allclose(bx_err, x_mid, atol=1.0e-12)
+    assert be_err < e_s and grms_err > 4.5e-4
+
+    # Subtest C: OracleBudgetExceededError caught cleanly -> budget_exhausted=True
+    _install_fake_geometric(monkeypatch, _fake_min_optimizer)
+    tiny_ora = _QuadraticMinOracle(x_min, max_calls=1)  # step 0 succeeds, step 1 hits cap
+    _, _, _, _, conv_b, n_ev_b, bud_b = _relax_minimum_geometric_tric(
+        tiny_ora,  # type: ignore[arg-type]
+        z,
+        x_start,
+        0.0,
+        1,
+    )
+    assert conv_b is False
+    assert bud_b is True
+    assert n_ev_b == 1
+
+    zero_ora = _QuadraticMinOracle(x_min, max_calls=0)  # step 0 hits cap
+    _, _, _, _, conv_b0, n_ev_b0, bud_b0 = _relax_minimum_geometric_tric(
+        zero_ora,  # type: ignore[arg-type]
+        z,
+        x_start,
+        0.0,
+        1,
+    )
+    assert conv_b0 is False
+    assert bud_b0 is True
+    assert n_ev_b0 == 0
+
+    # Subtest D: bidirectional_endpoint_connectivity(..., endpoint_optimizer="geometric_tric")
+    # MUST run initial damped SD steps first (identical to lbfgs), and default "lbfgs" stays untouched!
+    rec, base_ora, step = _make_step(seed=0, pert=0.0)
+    mol_ts = MoleculeInput(rec.atomic_numbers, rec.ts_coords_ang, charge=0.0, uhf=0)
+    _, _, evecs, _, ok_h, _ = compute_exact_hessian_mw(base_ora, mol_ts)
+    assert ok_h
+    inv_sm3 = 1.0 / np.repeat(np.sqrt(atomic_masses_au(rec.atomic_numbers)), 3)
+    v1_cart = (evecs[:, 0] * inv_sm3).reshape(-1, 3)
+    v1_cart /= float(np.linalg.norm(v1_cart))
+    e_ts, _, _, _ = base_ora.evaluate_one(mol_ts)
+
+    lbfgs_calls: list[np.ndarray] = []
+    tric_calls: list[dict[str, Any]] = []
+    orig_lbfgs = certify_mod.relax_minimum_lbfgs
+    orig_tric = certify_mod._relax_minimum_geometric_tric
+
+    def _spy_lbfgs(ora, mol_in, **kw):
+        lbfgs_calls.append(mol_in.coords_ang.copy())
+        return orig_lbfgs(ora, mol_in, **kw)
+
+    def _spy_tric(ora, z_in, c_in, q_in, u_in, **kw):
+        tric_calls.append(
+            {
+                "coords_ang": np.asarray(c_in, dtype=np.float64).copy(),
+                "calls_before": int(ora.total_calls),
+                "kwargs": dict(kw),
+            }
+        )
+        # Delegate to L-BFGS on mock to reach exact well while keeping real TRIC signature
+        m_min, e_m, g_m, n_c = orig_lbfgs(
+            ora,
+            MoleculeInput(z_in, c_in, charge=q_in, uhf=u_in),
+            max_steps=int(kw.get("max_steps", 40)),
+            grad_rms_tol=float(kw.get("grad_rms_tol_eh_bohr", 4.5e-4)),
+        )
+        return m_min.coords_ang, e_m, g_m, g_m, bool(g_m <= float(kw.get("grad_rms_tol_eh_bohr", 4.5e-4))), n_c, False
+
+    monkeypatch.setattr(certify_mod, "relax_minimum_lbfgs", _spy_lbfgs)
+    monkeypatch.setattr(certify_mod, "_relax_minimum_geometric_tric", _spy_tric)
+
+    # Default ("lbfgs"): calls relax_minimum_lbfgs and NEVER _relax_minimum_geometric_tric
+    ora_def = _AnalyticWrapperOracle(base_ora)
+    bidirectional_endpoint_connectivity(ora_def, mol_ts, v1_cart, n_steps=20, e_ts_eh=e_ts)  # type: ignore[arg-type]
+    assert len(lbfgs_calls) >= 2
+    assert len(tric_calls) == 0
+
+    # Opt-in ("geometric_tric"): initial SD runs FIRST (matching exact first SD coords), then TRIC!
+    lbfgs_calls.clear()
+    ora_tric = _AnalyticWrapperOracle(base_ora)
+    bidirectional_endpoint_connectivity(
+        ora_tric,  # type: ignore[arg-type]
+        mol_ts,
+        v1_cart,
+        n_steps=20,
+        e_ts_eh=e_ts,
+        endpoint_optimizer="geometric_tric",
+    )
+    assert len(lbfgs_calls) == 0
+    assert len(tric_calls) >= 2
+    assert tric_calls[0]["calls_before"] >= 1
+    assert tric_calls[1]["calls_before"] > tric_calls[0]["calls_before"]
+    for tc in tric_calls[:2]:
+        # Never launched straight from TS without SD displacement!
+        assert float(np.max(np.abs(tc["coords_ang"] - rec.ts_coords_ang))) > 1.0e-2
+        assert tc["kwargs"]["grad_rms_tol_eh_bohr"] == pytest.approx(4.5e-4)
+        assert tc["kwargs"]["grad_max_tol_eh_bohr"] == pytest.approx(1.2e-3)
+    # Exact first SD coordinate matches lbfgs path for 100% cache reuse
+    np.testing.assert_allclose(ora_tric.eval_coords_ang[0], ora_def.eval_coords_ang[0], atol=1.0e-12)
+
+    # Budget exhaustion inside _relax_minimum_geometric_tric propagates cleanly into certify_step_full_dft
+    monkeypatch.setattr(
+        certify_mod,
+        "_relax_minimum_geometric_tric",
+        lambda ora, z_in, c_in, q_in, u_in, **kw: (c_in, float("nan"), float("inf"), float("inf"), False, 1, True),
+    )
+    cert_ep_bud = certify_step_full_dft(
+        _AnalyticWrapperOracle(base_ora),  # type: ignore[arg-type]
+        step,
+        max_prfo_steps=20,
+        irc_steps=20,
+        hessian_method="analytic",
+        expected_track="gpu4pyscf",
+        endpoint_optimizer="geometric_tric",
+    )
+    assert cert_ep_bud.budget_exhausted is True
+    assert cert_ep_bud.passed_full_certification is False
+    assert cert_ep_bud.endpoint_optimizer == "geometric_tric"
+
+    # Restore original _relax_minimum_geometric_tric and verify missing geometric fails closed
+    monkeypatch.setattr(certify_mod, "_relax_minimum_geometric_tric", orig_tric)
+    monkeypatch.setitem(sys.modules, "geometric", None)  # type: ignore[arg-type]
+    monkeypatch.setitem(sys.modules, "geometric.engine", None)  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match="geometric"):
+        _relax_minimum_geometric_tric(
+            _QuadraticMinOracle(x_min),  # type: ignore[arg-type]
+            z,
+            x_start,
+            0.0,
+            1,
+        )
+
+
+def test_relax_minimum_geometric_tric_real_smoke_if_installed() -> None:
+    pytest.importorskip("geometric")
+    z = np.array([6, 1, 8, 9], dtype=np.int32)
+    r = np.array(
+        [[-1.50, 0.00, 0.00], [-0.45, 0.45, 0.25], [1.45, 0.05, -0.10], [-2.10, -1.05, 0.85]],
+        dtype=np.float64,
+    )
+    p = np.array(
+        [[-1.55, -0.02, 0.02], [0.52, 0.35, -0.15], [1.42, 0.04, -0.06], [-2.15, -1.08, 0.88]],
+        dtype=np.float64,
+    )
+    ts = 0.5 * (r + p)
+    rng = np.random.default_rng(29)
+    r_pert = r + rng.normal(0.0, 0.04, size=r.shape)
+    base_ora = HarmonicSaddleMockOracle(r, ts, p, barrier_eh=0.04, k_perp_eh_bohr2=0.35)
+    an_ora = _AnalyticWrapperOracle(base_ora)
+    e_pert, _, _, _ = base_ora.evaluate_one(MoleculeInput(z, r_pert, charge=0.0, uhf=1))
+
+    _, best_e, fin_grms, fin_gmax, conv, n_evals, bud = _relax_minimum_geometric_tric(
+        an_ora,  # type: ignore[arg-type]
+        z,
+        r_pert,
+        0.0,
+        1,
+        max_steps=40,
+    )
+    assert conv is True
+    assert bud is False
+    assert fin_grms <= 4.5e-4
+    assert fin_gmax <= 1.2e-3
+    assert best_e < e_pert
+    assert an_ora.n_hessian_calls == 0
+    assert an_ora.total_calls == n_evals
+
+    # End-to-end bidirectional_endpoint_connectivity with TRIC endpoint relaxation
+    mol_ts = MoleculeInput(z, ts, charge=0.0, uhf=1)
+    _, _, evecs, _, ok_h, _ = compute_exact_hessian_mw(base_ora, mol_ts)
+    assert ok_h
+    inv_sm3 = 1.0 / np.repeat(np.sqrt(atomic_masses_au(z)), 3)
+    v1_cart = (evecs[:, 0] * inv_sm3).reshape(-1, 3)
+    v1_cart /= float(np.linalg.norm(v1_cart))
+    e_ts, _, _, _ = base_ora.evaluate_one(mol_ts)
+
+    an_ora2 = _AnalyticWrapperOracle(base_ora)
+    (mol_a, e_a, g_a, _), (mol_b, e_b, g_b, _) = bidirectional_endpoint_connectivity(
+        an_ora2,  # type: ignore[arg-type]
+        mol_ts,
+        v1_cart,
+        n_steps=40,
+        e_ts_eh=e_ts,
+        endpoint_optimizer="geometric_tric",
+    )
+    assert g_a <= 4.5e-4 and g_b <= 4.5e-4
+    assert e_a < e_ts and e_b < e_ts
+    assert an_ora2.n_hessian_calls == 0
+    assert float(np.max(np.abs(mol_a.coords_ang - mol_b.coords_ang))) > 0.2
+
+
+def test_endpoint_optimizer_cli_and_signatures(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # 1. v3_2_blind_dft_audit: default "lbfgs" preserves v3 fingerprint; "geometric_tric" adds key
+    audit_mod = _load_script("v3_2_blind_dft_audit_ep_mod", "scripts/v3_2_blind_dft_audit.py")
+    ap_a = audit_mod.build_arg_parser()
+    assert ap_a.parse_args([]).endpoint_optimizer == "lbfgs"
+    assert ap_a.parse_args(["--endpoint-optimizer", "geometric_tric"]).endpoint_optimizer == "geometric_tric"
+    fp_def = audit_mod.make_resume_fingerprint(
+        queue_sha256="a", track="gpu4pyscf", method="wb97x/def2-svp", basis="def2-svp",
+        hessian_method="analytic", lanczos_m=10, connectivity_steps=48,
+    )
+    assert "endpoint_optimizer" not in fp_def
+    fp_tric = audit_mod.make_resume_fingerprint(
+        queue_sha256="a", track="gpu4pyscf", method="wb97x/def2-svp", basis="def2-svp",
+        hessian_method="analytic", lanczos_m=10, connectivity_steps=48,
+        endpoint_optimizer="geometric_tric",
+    )
+    assert fp_tric["endpoint_optimizer"] == "geometric_tric"
+
+    # 2. v4_0_optts_solver_bench: --solvers geometric_tric runs alone + --endpoint-optimizer wires cleanly
+    bench_mod = _load_script("v4_0_optts_solver_bench_ep_mod", "scripts/v4_0_optts_solver_bench.py")
+    ap_b = bench_mod.build_arg_parser()
+    assert ap_b.parse_args(["--mode", "dft_replay"]).endpoint_optimizer == "lbfgs"
+    q_ok = tmp_path / "anon_q.json"
+    v_ok = tmp_path / "anon_v.json"
+    q_ok.write_text(json.dumps({"schema": "blind-quantum-audit-queue/v1", "candidates": []}), encoding="utf-8")
+    v_ok.write_text(json.dumps({"resume_fingerprint": {"density_fit": False}, "verdicts": []}), encoding="utf-8")
+    rc = bench_mod.main(
+        [
+            "--mode",
+            "dft_replay",
+            "--queue-json",
+            str(q_ok),
+            "--verdicts-json",
+            str(v_ok),
+            "--solvers",
+            "geometric_tric",
+            "--endpoint-optimizer",
+            "geometric_tric",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["solvers"] == ["geometric_tric"]
+    assert plan["endpoint_optimizer"] == "geometric_tric"
+
+    # 3. v4_2_certify_crn_dft: _protocol_signature includes endpoint_optimizer & refuses mixing verdicts
+    crn_mod = _load_script("v4_2_certify_crn_dft_ep_mod", "scripts/v4_2_certify_crn_dft.py")
+    ap_c = crn_mod.build_arg_parser()
+    ns_lbfgs = ap_c.parse_args(["--queue", str(q_ok)])
+    ns_tric = ap_c.parse_args(["--queue", str(q_ok), "--endpoint-optimizer", "geometric_tric"])
+    assert ns_lbfgs.endpoint_optimizer == "lbfgs"
+    assert ns_tric.endpoint_optimizer == "geometric_tric"
+    sig_lbfgs = crn_mod._protocol_signature(ns_lbfgs)
+    sig_tric = crn_mod._protocol_signature(ns_tric)
+    assert sig_lbfgs["endpoint_optimizer"] == "lbfgs"
+    assert sig_tric["endpoint_optimizer"] == "geometric_tric"
+    assert sig_lbfgs != sig_tric
+
+    ckpt = tmp_path / "ckpt.jsonl"
+    legacy_sig = {k: v for k, v in sig_lbfgs.items() if k != "endpoint_optimizer"}
+    ckpt.write_text(json.dumps({"step_id": "s0", "protocol_signature": legacy_sig}) + "\n", encoding="utf-8")
+    assert "s0" in crn_mod._load_resume_checkpoint(ckpt, sig_lbfgs)
+    with pytest.raises(ValueError, match="protocol mismatch"):
+        crn_mod._load_resume_checkpoint(ckpt, sig_tric)

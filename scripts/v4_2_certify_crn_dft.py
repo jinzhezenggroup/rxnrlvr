@@ -147,6 +147,7 @@ def _protocol_signature(args: argparse.Namespace) -> dict[str, Any]:
         "grid_response": bool(args.grid_response),
         "hessian_method": str(args.hessian_method).lower(),
         "optimizer": str(args.optimizer).lower(),
+        "endpoint_optimizer": str(args.endpoint_optimizer).lower(),
         "verify_endpoint_hessians": bool(args.verify_endpoint_hessians),
         "max_endpoint_grad_rms_meh": float(args.max_endpoint_grad_rms_meh),
         "ts_nu2_min_cm1": float(args.ts_nu2_min_cm1),
@@ -166,10 +167,13 @@ def _load_resume_checkpoint(ckpt_jsonl: Path, proto_sig: dict[str, Any]) -> dict
         row = json.loads(s)
         if not isinstance(row, dict) or "step_id" not in row:
             continue
-        if row.get("protocol_signature") != proto_sig:
+        raw_sig = row.get("protocol_signature")
+        if isinstance(raw_sig, dict) and "endpoint_optimizer" not in raw_sig:
+            raw_sig = {**raw_sig, "endpoint_optimizer": "lbfgs"}
+        if raw_sig != proto_sig:
             raise ValueError(
                 f"Resume checkpoint {ckpt_jsonl} protocol mismatch (refusing to mix incompatible "
-                f"DFT/density_fit/optimizer verdicts). Pass --no-resume or a fresh --out-dir."
+                f"DFT/density_fit/optimizer/endpoint_optimizer verdicts). Pass --no-resume or a fresh --out-dir."
             )
         done[str(row["step_id"])] = row
     return done
@@ -271,6 +275,7 @@ def _budget_skipped_row(cand: dict[str, Any], proto_sig: dict[str, Any], engine_
         "engine_track": "gpu4pyscf",
         "engine_name": engine_name,
         "density_fit": bool(proto_sig["density_fit"]),
+        "endpoint_optimizer": str(proto_sig["endpoint_optimizer"]),
         "protocol_signature": proto_sig,
         "finished_utc": _utc_now_iso(),
     }
@@ -376,7 +381,7 @@ def _certify_queue(
         f"=== [V4.2 CRN DFT Certify] queue={queue_path.name} n_cands={len(candidates)} "
         f"resumed={len(resumed)} xc={args.xc}/{args.basis} grid={args.grid_level} "
         f"df={args.density_fit} grid_resp={args.grid_response} opt={args.optimizer} "
-        f"max_calls={args.max_calls} ===",
+        f"ep_opt={args.endpoint_optimizer} max_calls={args.max_calls} ===",
         flush=True,
     )
 
@@ -422,6 +427,7 @@ def _certify_queue(
             final_hessian_on_fail=bool(args.final_hessian_on_fail),
             seed_target_mode=bool(args.seed_target_mode),
             certify_rerouted_endpoints=bool(args.certify_rerouted_endpoints),
+            endpoint_optimizer=str(args.endpoint_optimizer),
         )
         gfn2_ea = cand.get("gfn2_barrier_fwd_kcal")
         dft_minus_gfn2: float | None = None
@@ -561,6 +567,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.set_defaults(grid_response=True)
     ap.add_argument("--hessian-method", choices=("analytic", "fd", "lanczos", "auto"), default="analytic")
     ap.add_argument("--optimizer", choices=("geometric_tric", "prfo_v4", "prfo"), default="geometric_tric")
+    ap.add_argument("--endpoint-optimizer", choices=("lbfgs", "geometric_tric"), default="lbfgs")
     ap.add_argument("--max-prfo-steps", type=int, default=80)
     ap.add_argument("--irc-steps", type=int, default=26)
     ap.add_argument("--max-endpoint-grad-rms-meh", type=float, default=1.5)

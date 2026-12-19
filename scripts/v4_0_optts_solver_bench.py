@@ -434,8 +434,14 @@ def _run_one_dft_replay(
     group: str,
     bin_label: str,
     density_fit: bool,
+    endpoint_optimizer: str = "lbfgs",
 ) -> dict[str, Any]:
     """Run one solver on one anonymous candidate with identical strict #12 pass/fail gates."""
+    ep_opt_mode = str(endpoint_optimizer).lower().strip()
+    if ep_opt_mode not in ("lbfgs", "geometric_tric"):
+        raise ValueError(
+            f"Unknown endpoint_optimizer {endpoint_optimizer!r}; expected 'lbfgs' or 'geometric_tric'."
+        )
     assert_single_engine_no_cross_fallback(oracle, expected_track="gpu4pyscf")
     acc0 = _oracle_accounting_snapshot(oracle)
     t0 = time.monotonic()
@@ -479,6 +485,7 @@ def _run_one_dft_replay(
                 "group": group,
                 "bin": bin_label,
                 "solver": solver,
+                "endpoint_optimizer": ep_opt_mode,
                 "density_fit": bool(density_fit),
                 "reused_cached_verdict": False,
                 "gfn2_grad_rms_meh": gfn2_grms_meh,
@@ -648,6 +655,7 @@ def _run_one_dft_replay(
             n_steps=int(connectivity_steps),
             grad_rms_tol_eh_bohr=STRICT_ENDPOINT_GRAD_RMS_MEH / 1000.0,
             e_ts_eh=float(prfo.energy_eh),
+            endpoint_optimizer=ep_opt_mode,
         )
     except OracleBudgetExceededError:
         return _finish(
@@ -811,6 +819,8 @@ def _run_one_dft_replay(
             "final_grad_max_meh": fin_gmax_meh,
             "ts_nu1_cm1": float(prfo.nu1_cm1),
             "ts_nu2_cm1": float(prfo.nu2_cm1),
+            "r_grad_rms_meh": g_r_meh,
+            "p_grad_rms_meh": g_p_meh,
             "r_min_nu1_cm1": r_nu1,
             "p_min_nu1_cm1": p_nu1,
             "dft_barrier_fwd_kcal": bar_fwd,
@@ -835,6 +845,7 @@ def _cached_v3_row(
         "group": group,
         "bin": bin_label,
         "solver": "prfo",
+        "endpoint_optimizer": "lbfgs",
         "density_fit": bool(density_fit),
         "reused_cached_verdict": True,
         "gfn2_grad_rms_meh": gfn2_g_meh,
@@ -933,6 +944,12 @@ def run_dft_replay(args: argparse.Namespace) -> int:
     )
     out_dir = Path(args.out_dir)
     df_tag = "df" if bool(args.density_fit) else "nodf"
+    ep_opt_mode = str(args.endpoint_optimizer).lower().strip()
+    if ep_opt_mode not in ("lbfgs", "geometric_tric"):
+        raise ValueError(
+            f"Unknown --endpoint-optimizer {args.endpoint_optimizer!r}; expected 'lbfgs' or 'geometric_tric'."
+        )
+    ep_suffix = "" if ep_opt_mode == "lbfgs" else f"_{ep_opt_mode}"
     cache_dir: Path | None = None
     if not bool(args.no_cache):
         cache_dir = Path(args.cache_dir) if args.cache_dir is not None else (out_dir / f"cache_gpu4pyscf_{df_tag}")
@@ -951,6 +968,7 @@ def run_dft_replay(args: argparse.Namespace) -> int:
         "selected_bins": dict(sorted(Counter(f"{x['group']}:{x['bin']}" for x in selected).items())),
         "selected_uuids": [x["candidate_uuid"] for x in selected],
         "solvers": solvers,
+        "endpoint_optimizer": ep_opt_mode,
         "reuse_cached_prfo": bool(args.reuse_cached_prfo),
         "archived_max_prfo_steps": archived_max_prfo_steps if bool(args.reuse_cached_prfo) else None,
         "max_prfo_steps": int(args.max_prfo_steps),
@@ -970,7 +988,7 @@ def run_dft_replay(args: argparse.Namespace) -> int:
         return 0
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    progress_jsonl = out_dir / f"dft_replay_progress_{df_tag}.jsonl"
+    progress_jsonl = out_dir / f"dft_replay_progress_{df_tag}{ep_suffix}.jsonl"
     completed: dict[tuple[str, str], dict[str, Any]] = {}
     if bool(args.resume) and progress_jsonl.is_file():
         for line in progress_jsonl.read_text(encoding="utf-8").splitlines():
@@ -978,6 +996,9 @@ def run_dft_replay(args: argparse.Namespace) -> int:
                 continue
             row = json.loads(line)
             if bool(row.get("density_fit", False)) != bool(args.density_fit):
+                continue
+            row_ep_opt = str(row.get("endpoint_optimizer", "lbfgs")).lower().strip()
+            if row_ep_opt != ep_opt_mode and not (row.get("solver") == "prfo" and row.get("reused_cached_verdict")):
                 continue
             if not bool(row.get("budget_exhausted", False)):
                 completed[(str(row["solver"]), str(row["candidate_uuid"]))] = row
@@ -1044,6 +1065,7 @@ def run_dft_replay(args: argparse.Namespace) -> int:
                         group=item["group"],
                         bin_label=item["bin"],
                         density_fit=bool(args.density_fit),
+                        endpoint_optimizer=ep_opt_mode,
                     )
                     with progress_jsonl.open("a", encoding="utf-8") as fh:
                         fh.write(json.dumps(json_sanitize(row), allow_nan=False) + "\n")
@@ -1087,7 +1109,7 @@ def run_dft_replay(args: argparse.Namespace) -> int:
         "summary_all": by_solver_all,
         "rows": all_rows,
     }
-    out_json = out_dir / f"v4_0_dft_replay_summary_{df_tag}.json"
+    out_json = out_dir / f"v4_0_dft_replay_summary_{df_tag}{ep_suffix}.json"
     digest = atomic_write_json(out_json, summary)
     write_sha256_sidecar(out_json, digest)
     print(f"\n=== [V4-0 DFT REPLAY DONE] -> {out_json} (sha256={digest[:12]}) ===", flush=True)
@@ -1568,6 +1590,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--selection", choices=("quartiles", "fixed_bins", "sorted_grad"), default="quartiles")
     ap.add_argument("--n-pass-sanity", type=int, default=2)
     ap.add_argument("--solvers", type=str, default="prfo,prfo_v4,geometric_tric")
+    ap.add_argument("--endpoint-optimizer", choices=("lbfgs", "geometric_tric"), default="lbfgs")
     ap.add_argument("--reuse-cached-prfo", dest="reuse_cached_prfo", action="store_true", default=True)
     ap.add_argument("--no-reuse-cached-prfo", dest="reuse_cached_prfo", action="store_false")
     ap.add_argument("--max-prfo-steps", type=int, default=80)

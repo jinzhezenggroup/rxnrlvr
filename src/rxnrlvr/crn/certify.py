@@ -203,6 +203,7 @@ class DFTFullCertification:
     init_grad_rms_meh: float = float("nan")
     min_grad_rms_meh: float = float("nan")
     rerouted_certified: bool = False
+    endpoint_optimizer: str = "lbfgs"
 
 
 def assert_single_engine_no_cross_fallback(
@@ -1366,6 +1367,238 @@ def _geometric_tric_optimize_saddle(
     )
 
 
+def _relax_minimum_geometric_tric(
+    oracle: QuantumOracle,
+    z: np.ndarray,
+    coords_ang: np.ndarray,
+    charge: float,
+    uhf: int,
+    *,
+    max_steps: int = 40,
+    grad_rms_tol_eh_bohr: float = 4.5e-4,
+    grad_max_tol_eh_bohr: float = 1.2e-3,
+    trust: float = 0.10,
+    tmax: float = 0.25,
+) -> tuple[np.ndarray, float, float, float, bool, int, bool]:
+    """Single-engine TRIC local-minimum relaxation via ``geomeTRIC`` (lazy import).
+
+    Fails closed with :class:`RuntimeError` if ``geometric`` is unavailable (zero silent
+    fallback). Uses ``transition=False``, ``coordsys="tric"``, ``hessian="never"`` (0 FD
+    Hessian calls), and ``frequency=False``.
+
+    Returns ``(best_coords_ang, best_energy_eh, final_grad_rms, final_grad_max,
+    converged, n_evals, budget_exhausted)``.
+    """
+    try:
+        from geometric import errors as _geom_errors
+        from geometric.engine import Engine as _GeometricEngine
+        from geometric.errors import EngineError as _GeometricEngineError
+        from geometric.errors import GeomOptNotConvergedError as _GeometricNotConvError
+        from geometric.molecule import Molecule as _GeometricMolecule
+        from geometric.optimize import run_optimizer as _geometric_run_optimizer
+    except ImportError as exc:
+        raise RuntimeError(
+            "endpoint_optimizer='geometric_tric' requires the 'geometric' package "
+            "(not installed in this environment; zero silent fallback)."
+        ) from exc
+    _geom_base_err = getattr(_geom_errors, "Error", None)
+    _geom_exc_types: tuple[type[BaseException], ...] = (
+        _GeometricNotConvError,
+        _GeometricEngineError,
+        RuntimeError,
+        ValueError,
+        OSError,
+    ) + (
+        (_geom_base_err,)
+        if isinstance(_geom_base_err, type) and issubclass(_geom_base_err, BaseException)
+        else ()
+    )
+
+    z_arr = np.asarray(z, dtype=np.int32).reshape(-1)
+    n = int(len(z_arr))
+    q_val = float(charge)
+    uhf_val = int(uhf)
+    pos0_ang = np.asarray(coords_ang, dtype=np.float64).reshape(n, 3).copy()
+    pos0_bohr = pos0_ang * BOHR_PER_ANGSTROM
+
+    mol0 = MoleculeInput(z_arr, pos0_ang, charge=q_val, uhf=uhf_val)
+    n_evals = 0
+    try:
+        e0, f0, ok0, _ = oracle.evaluate_one(mol0, want_forces=True)
+        n_evals += 1
+    except OracleBudgetExceededError:
+        return pos0_ang, float("nan"), float("inf"), float("inf"), False, n_evals, True
+
+    if (not ok0) or f0 is None or (not np.isfinite(e0)) or (not bool(np.all(np.isfinite(f0)))):
+        return pos0_ang, float("nan"), float("inf"), float("inf"), False, n_evals, False
+
+    f0_arr = np.asarray(f0, dtype=np.float64).reshape(n, 3)
+    grms0 = float(np.sqrt(np.mean(f0_arr * f0_arr)))
+    gmax0 = float(np.max(np.abs(f0_arr)))
+    grms_tol = float(grad_rms_tol_eh_bohr)
+    gmax_tol = float(grad_max_tol_eh_bohr)
+
+    if grms0 <= grms_tol and gmax0 <= gmax_tol:
+        return pos0_ang, float(e0), grms0, gmax0, True, n_evals, False
+    if int(max_steps) <= 0:
+        return pos0_ang, float(e0), grms0, gmax0, False, n_evals, False
+
+    class _SingleOracleMinGeometricEngine(_GeometricEngine):
+        def __init__(self, molecule: Any) -> None:
+            super().__init__(molecule)
+            self.extra_calls = 0
+            self.n_evals = 0
+            self.used_initial = False
+            self.budget_exhausted = False
+            self.scf_failed = False
+            init_state = (pos0_ang.copy(), float(e0), grms0, gmax0)
+            self.last_state = init_state
+            self.states: list[tuple[np.ndarray, float, float, float]] = [init_state]
+
+        def calc_new(self, coords: np.ndarray, dirname: str) -> dict[str, Any]:
+            _ = dirname
+            coords_b = np.asarray(coords, dtype=np.float64).reshape(n, 3)
+            if (not self.used_initial) and float(np.max(np.abs(coords_b - pos0_bohr))) < 1.0e-10:
+                self.used_initial = True
+                self.n_evals += 1
+                return {
+                    "energy": float(e0),
+                    "gradient": (-f0_arr).ravel().copy(),
+                }
+            coords_try_ang = coords_b * ANGSTROM_PER_BOHR
+            mol_try = MoleculeInput(z_arr, coords_try_ang, charge=q_val, uhf=uhf_val)
+            try:
+                e_new, f_new, ok_new, _ = oracle.evaluate_one(mol_try, want_forces=True)
+            except OracleBudgetExceededError:
+                self.budget_exhausted = True
+                raise
+            self.extra_calls += 1
+            self.n_evals += 1
+            if (
+                (not ok_new)
+                or f_new is None
+                or (not np.isfinite(e_new))
+                or (not bool(np.all(np.isfinite(f_new))))
+            ):
+                self.scf_failed = True
+                raise _GeometricEngineError("Single-engine SCF failed inside geometric_tric endpoint relaxation")
+            f_arr = np.asarray(f_new, dtype=np.float64).reshape(n, 3)
+            g_rms = float(np.sqrt(np.mean(f_arr * f_arr)))
+            g_max = float(np.max(np.abs(f_arr)))
+            st = (coords_try_ang.copy(), float(e_new), g_rms, g_max)
+            self.last_state = st
+            self.states.append(st)
+            return {
+                "energy": float(e_new),
+                "gradient": (-f_arr).ravel().copy(),
+            }
+
+    mol_g = _GeometricMolecule()
+    mol_g.elem = [Z_TO_SYMBOL.get(int(zi), "X") for zi in z_arr]
+    mol_g.xyzs = [pos0_ang.copy()]
+    if hasattr(mol_g, "build_topology") and callable(mol_g.build_topology):
+        mol_g.build_topology()
+
+    eng = _SingleOracleMinGeometricEngine(mol_g)
+    trust_init = float(trust)
+    tmax_val = max(float(tmax), trust_init)
+    progress: Any = None
+    geom_converged = False
+
+    root_logger = logging.getLogger()
+    prev_handlers = list(root_logger.handlers)
+    prev_level = root_logger.level
+    prev_disabled = {
+        name: lg.disabled
+        for name, lg in list(logging.Logger.manager.loggerDict.items())
+        if isinstance(lg, logging.Logger)
+    }
+    with tempfile.TemporaryDirectory(prefix="rxnrlvr_geom_min_") as tmpdir:
+        log_ini_path = os.path.join(tmpdir, "log.ini")
+        with open(log_ini_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                "[loggers]\nkeys=root\n"
+                "[handlers]\nkeys=file_handler\n"
+                "[formatters]\nkeys=formatter\n"
+                "[logger_root]\nlevel=WARNING\nhandlers=file_handler\n"
+                "[handler_file_handler]\nclass=logging.FileHandler\nlevel=WARNING\n"
+                "formatter=formatter\nargs=(r'%(logfilename)s', 'w')\n"
+                "[formatter_formatter]\nformat=%(message)s\n"
+            )
+        try:
+            progress = _geometric_run_optimizer(
+                customengine=eng,
+                prefix=os.path.join(tmpdir, "min"),
+                logIni=log_ini_path,
+                transition=False,
+                coordsys="tric",
+                hessian="never",
+                frequency=False,
+                maxiter=int(max_steps),
+                trust=trust_init,
+                tmax=tmax_val,
+                convergence_grms=grms_tol,
+                convergence_gmax=gmax_tol,
+                convergence_energy=1.0e-2,
+                convergence_drms=1.0e-1,
+                convergence_dmax=2.0e-1,
+                verbose=False,
+            )
+            geom_converged = True
+        except OracleBudgetExceededError:
+            eng.budget_exhausted = True
+        except _geom_exc_types:
+            geom_converged = False
+        finally:
+            cur_handlers = list(root_logger.handlers)
+            for hdl in cur_handlers:
+                if hdl not in prev_handlers:
+                    root_logger.removeHandler(hdl)
+                    try:
+                        hdl.close()
+                    except Exception:
+                        pass
+            root_logger.handlers[:] = prev_handlers
+            root_logger.setLevel(prev_level)
+            for name, was_disabled in prev_disabled.items():
+                lg = logging.Logger.manager.loggerDict.get(name)
+                if isinstance(lg, logging.Logger):
+                    lg.disabled = was_disabled
+
+    n_evals += int(eng.extra_calls)
+
+    chosen = eng.last_state
+    if progress is not None and hasattr(progress, "xyzs") and len(progress.xyzs) > 0:
+        x_prog = np.asarray(progress.xyzs[-1], dtype=np.float64).reshape(n, 3)
+        for st in reversed(eng.states):
+            if float(np.max(np.abs(st[0] - x_prog))) < 1.0e-7:
+                chosen = st
+                break
+
+    conv_states = [st for st in eng.states if st[2] <= grms_tol and st[3] <= gmax_tol]
+    if geom_converged and chosen[2] <= grms_tol and chosen[3] <= gmax_tol:
+        best = chosen
+    elif conv_states:
+        best = min(conv_states, key=lambda st: (st[1], st[2]))
+    else:
+        min_e = min(st[1] for st in eng.states)
+        near_min = [st for st in eng.states if st[1] <= min_e + 5.0e-4]
+        best = min(near_min, key=lambda st: (st[2], st[1]))
+
+    best_coords_ang, best_e, best_grms, best_gmax = best
+    if eng.budget_exhausted:
+        return best_coords_ang, float(best_e), float(best_grms), float(best_gmax), False, n_evals, True
+
+    converged = bool(
+        np.isfinite(best_e)
+        and np.isfinite(best_grms)
+        and np.isfinite(best_gmax)
+        and best_grms <= grms_tol
+        and best_gmax <= gmax_tol
+    )
+    return best_coords_ang, float(best_e), float(best_grms), float(best_gmax), converged, n_evals, False
+
+
 def bidirectional_endpoint_connectivity_direction(
     oracle: QuantumOracle,
     mol_ts: MoleculeInput,
@@ -1380,19 +1613,40 @@ def bidirectional_endpoint_connectivity_direction(
     min_steps: int = 4,
     min_energy_drop_kcal: float = 0.5,
     flat_grad_rms_tol_eh_bohr: float = 2.5e-4,
+    endpoint_optimizer: str = "lbfgs",
+    endpoint_grad_rms_tol_eh_bohr: float | None = None,
 ) -> tuple[MoleculeInput, float, float, int]:
-    """One branch of short damped SD + L-BFGS ``bidirectional_endpoint_connectivity`` from TS ± delta * v1.
+    """One branch of short damped SD + endpoint relaxation ``bidirectional_endpoint_connectivity`` from TS ± delta * v1.
 
-    Includes a cache-preserving ridge-escape guard: ``init_disp_bohr`` and standard SD steps
-    (when ``rms_f >= 2.0e-3``) are unchanged so cached descending trajectories remain exact
-    hits, while early-stopping on ``rms_f <= grad_rms_tol_eh_bohr`` requires ``step >= min_steps``
-    and an energy drop of at least ``min_energy_drop_kcal`` below ``e_ts_eh`` (unless
-    ``rms_f <= flat_grad_rms_tol_eh_bohr`` at ``step >= max(min_steps, 6)`` for a genuinely
-    converged shallow/flat-shoulder minimum).
+    ALWAYS runs the initial ``sd_limit = min(8, n_steps)`` damped SD descent (with
+    cache-preserving ridge-escape guard) along ``±v_ts`` FIRST so the branch commits into
+    the true downhill valley, and ONLY THEN relaxes to a local minimum via Cartesian L-BFGS
+    (``endpoint_optimizer="lbfgs"``, default) or TRIC BFGS (``endpoint_optimizer="geometric_tric"``).
 
     Note: this is a local endpoint-connectivity check, NOT a full mass-weighted IRC integration.
     Returns ``(mol_min, energy_eh, grad_rms_eh_bohr, oracle_calls)``.
     """
+    ep_opt = str(endpoint_optimizer).lower().strip()
+    if ep_opt not in ("lbfgs", "geometric_tric"):
+        raise ValueError(
+            f"Unknown endpoint_optimizer {endpoint_optimizer!r}; expected 'lbfgs' or 'geometric_tric'."
+        )
+    if ep_opt == "geometric_tric":
+        tric_grms_tol = (
+            float(endpoint_grad_rms_tol_eh_bohr)
+            if endpoint_grad_rms_tol_eh_bohr is not None
+            else min(4.5e-4, float(grad_rms_tol_eh_bohr))
+        )
+        tric_gmax_tol = (
+            1.2e-3 if tric_grms_tol <= 4.5e-4 else max(1.2e-3, tric_grms_tol * (1.2e-3 / 4.5e-4))
+        )
+    else:
+        lbfgs_grms_tol = (
+            float(endpoint_grad_rms_tol_eh_bohr)
+            if endpoint_grad_rms_tol_eh_bohr is not None
+            else float(grad_rms_tol_eh_bohr)
+        )
+
     pos_start = mol_ts.coords_ang + direction * (init_disp_bohr / BOHR_PER_ANGSTROM) * mode_cart_unit
     calls = 0
     pos = pos_start.copy()
@@ -1467,8 +1721,8 @@ def bidirectional_endpoint_connectivity_direction(
                     dropped_enough or (rms_f <= flat_tol and step_idx >= flat_stop_step)
                 )
             else:
-                # rms_f > grad_rms_tol_eh_bohr: L-BFGS still descends; hand off directly to
-                # preserve cached paths (post-L-BFGS guard rescues early stop on a flat ridge).
+                # rms_f > grad_rms_tol_eh_bohr: minimum relaxer still descends; hand off directly to
+                # preserve cached paths (post-relaxation guard rescues early stop on a flat ridge).
                 can_stop = True
             if can_stop:
                 break
@@ -1482,15 +1736,37 @@ def bidirectional_endpoint_connectivity_direction(
             pos = pos + step
             last_was_kick = False
 
+    def _run_relax(mol_in: MoleculeInput, max_s: int) -> tuple[MoleculeInput, float, float, int]:
+        if ep_opt == "lbfgs":
+            return relax_minimum_lbfgs(
+                oracle,
+                mol_in,
+                max_steps=max_s,
+                grad_rms_tol=lbfgs_grms_tol,
+                max_step_ang=max_step_ang,
+            )
+        b_coords, b_e, b_grms, _, _, n_ev, ep_budget_hit = _relax_minimum_geometric_tric(
+            oracle,
+            mol_in.atomic_numbers,
+            mol_in.coords_ang,
+            mol_in.charge,
+            mol_in.uhf,
+            max_steps=max_s,
+            grad_rms_tol_eh_bohr=tric_grms_tol,
+            grad_max_tol_eh_bohr=tric_gmax_tol,
+        )
+        if ep_budget_hit:
+            raise OracleBudgetExceededError("geometric_tric endpoint relaxation budget exhausted")
+        return (
+            MoleculeInput(mol_in.atomic_numbers, b_coords, charge=mol_in.charge, uhf=mol_in.uhf),
+            float(b_e),
+            float(b_grms),
+            int(n_ev),
+        )
+
     cur = MoleculeInput(mol_ts.atomic_numbers, pos, mol_ts.charge, mol_ts.uhf)
     rem = max(n_steps - 8, 8)
-    mol_min, e_min, g_min, c_rel = relax_minimum_lbfgs(
-        oracle,
-        cur,
-        max_steps=rem,
-        grad_rms_tol=grad_rms_tol_eh_bohr,
-        max_step_ang=max_step_ang,
-    )
+    mol_min, e_min, g_min, c_rel = _run_relax(cur, rem)
     calls += c_rel
     if e_ts_ref is not None and kick_active and np.isfinite(e_min):
         rem_left = max(rem - c_rel, 0)
@@ -1511,13 +1787,7 @@ def bidirectional_endpoint_connectivity_direction(
             e_try, f_try, ok_try, _ = oracle.evaluate_one(mol_try, want_forces=True)
             calls += 1
             if ok_try and f_try is not None and np.isfinite(e_try) and e_try <= e_min + 1.0e-7:
-                mol_min, e_min, g_min, c_extra = relax_minimum_lbfgs(
-                    oracle,
-                    mol_try,
-                    max_steps=rem_left,
-                    grad_rms_tol=grad_rms_tol_eh_bohr,
-                    max_step_ang=max_step_ang,
-                )
+                mol_min, e_min, g_min, c_extra = _run_relax(mol_try, rem_left)
                 calls += c_extra
                 rem_left = max(rem_left - c_extra, 0)
             else:
@@ -1538,11 +1808,13 @@ def bidirectional_endpoint_connectivity(
     min_steps: int = 4,
     min_energy_drop_kcal: float = 0.5,
     flat_grad_rms_tol_eh_bohr: float = 2.5e-4,
+    endpoint_optimizer: str = "lbfgs",
+    endpoint_grad_rms_tol_eh_bohr: float | None = None,
 ) -> tuple[
     tuple[MoleculeInput, float, float, int],
     tuple[MoleculeInput, float, float, int],
 ]:
-    """Run short damped SD + L-BFGS ``bidirectional_endpoint_connectivity`` in ``+v1`` and ``-v1``."""
+    """Run short damped SD + L-BFGS/TRIC ``bidirectional_endpoint_connectivity`` in ``+v1`` and ``-v1``."""
     branch_a = bidirectional_endpoint_connectivity_direction(
         oracle,
         mol_ts,
@@ -1556,6 +1828,8 @@ def bidirectional_endpoint_connectivity(
         min_steps=min_steps,
         min_energy_drop_kcal=min_energy_drop_kcal,
         flat_grad_rms_tol_eh_bohr=flat_grad_rms_tol_eh_bohr,
+        endpoint_optimizer=endpoint_optimizer,
+        endpoint_grad_rms_tol_eh_bohr=endpoint_grad_rms_tol_eh_bohr,
     )
     branch_b = bidirectional_endpoint_connectivity_direction(
         oracle,
@@ -1570,6 +1844,8 @@ def bidirectional_endpoint_connectivity(
         min_steps=min_steps,
         min_energy_drop_kcal=min_energy_drop_kcal,
         flat_grad_rms_tol_eh_bohr=flat_grad_rms_tol_eh_bohr,
+        endpoint_optimizer=endpoint_optimizer,
+        endpoint_grad_rms_tol_eh_bohr=endpoint_grad_rms_tol_eh_bohr,
     )
     return branch_a, branch_b
 
@@ -1601,12 +1877,14 @@ def certify_step_full_dft(
     final_hessian_on_fail: bool = False,
     seed_target_mode: np.ndarray | bool | None = None,
     certify_rerouted_endpoints: bool = False,
+    endpoint_optimizer: str = "lbfgs",
+    endpoint_grad_rms_tol_eh_bohr: float | None = None,
 ) -> DFTFullCertification:
     """Execute hardened single-engine hybrid-DFT certification of an elementary step.
 
     Stages:
-    (1) DFT P-RFO OptTS, (2) second-order TS curvature check (``n_imag == 1``),
-    (3) short damped SD + L-BFGS ``bidirectional_endpoint_connectivity``, and
+    (1) DFT P-RFO/TRIC OptTS, (2) second-order TS curvature check (``n_imag == 1``),
+    (3) short damped SD + L-BFGS/TRIC ``bidirectional_endpoint_connectivity``, and
     (4) endpoint minima gradient convergence (``<= max_endpoint_grad_rms_meh``, default 1.5 mEh/bohr)
         and Hessian verification.
 
@@ -1618,6 +1896,11 @@ def certify_step_full_dft(
     if opt_mode not in ("prfo", "prfo_v4", "geometric_tric"):
         raise ValueError(
             f"Unknown optimizer {optimizer!r}; expected 'prfo', 'prfo_v4', or 'geometric_tric'."
+        )
+    ep_opt = str(endpoint_optimizer).lower().strip()
+    if ep_opt not in ("lbfgs", "geometric_tric"):
+        raise ValueError(
+            f"Unknown endpoint_optimizer {endpoint_optimizer!r}; expected 'lbfgs' or 'geometric_tric'."
         )
     trust_init_eff = float(
         trust_bohr_init
@@ -1703,6 +1986,7 @@ def certify_step_full_dft(
             failure_reason="budget_exhausted",
             endpoint_hessians_verified=False,
             optimizer=opt_mode,
+            endpoint_optimizer=ep_opt,
         )
 
     key_r_exp, _ = canonical_graph_key(z, covalent_adjacency(z, step.r_coords_ang), charge=q, uhf=uhf)
@@ -1838,6 +2122,7 @@ def certify_step_full_dft(
             optimizer=opt_mode,
             init_grad_rms_meh=float(getattr(prfo, "init_grad_rms_eh_bohr", float("nan")) * 1000.0),
             min_grad_rms_meh=float(getattr(prfo, "min_grad_rms_eh_bohr", float("nan")) * 1000.0),
+            endpoint_optimizer=ep_opt,
         )
 
     masses_au = atomic_masses_au(z)
@@ -1854,6 +2139,8 @@ def certify_step_full_dft(
             n_steps=n_conn_steps,
             grad_rms_tol_eh_bohr=float(max_endpoint_grad_rms_meh) / 1000.0,
             e_ts_eh=float(prfo.energy_eh),
+            endpoint_optimizer=ep_opt,
+            endpoint_grad_rms_tol_eh_bohr=endpoint_grad_rms_tol_eh_bohr,
         )
         calls_conn += int(c_a + c_b)
     except OracleBudgetExceededError:
@@ -2072,4 +2359,5 @@ def certify_step_full_dft(
         init_grad_rms_meh=float(getattr(prfo, "init_grad_rms_eh_bohr", float("nan")) * 1000.0),
         min_grad_rms_meh=float(getattr(prfo, "min_grad_rms_eh_bohr", float("nan")) * 1000.0),
         rerouted_certified=rerouted_certified,
+        endpoint_optimizer=ep_opt,
     )
