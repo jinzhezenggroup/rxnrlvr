@@ -1,0 +1,247 @@
+{
+  "reviewer": "6.3astra",
+  "date": "2026-12-19",
+  "reviewed_commit": "8e33a8bd0e70256b1c568d1e569c9e21a0bd991b",
+  "purpose": "Post hoc review of Gate V3-G2 (#12) and prerequisites for #14. No change to the official verdicts.",
+  "reproduce": {
+    "from": "repository root",
+    "commands": [
+      "python3 scripts/check_rxnrlvr_static.py",
+      "OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 python3 scripts/rxnrlvr_review.py"
+    ],
+    "tested_with": {
+      "python": "3.12.16",
+      "numpy": "2.3.5",
+      "scipy": "1.17.0"
+    },
+    "static_checks": "PASS",
+    "full_pytest_run": false,
+    "training_runs_added": 0,
+    "new_quantum_chemistry_calls": 0,
+    "sha256": {
+      "scripts/rxnrlvr_review.py": "7c0542e53bac2760f446c88de4533bdcd250532d98c8e9cf5c0339c8d23684f6",
+      "docs/evidence/v3_1_six_arm_matrix_online.json": "7fb295e2e8eed27f5b9d7c82fb0dc383711d5887361e7e6dc9bb9c43b84641e2",
+      "docs/evidence/v3_2_verdict_gpu4pyscf.json": "34f8c8f15fb51c88ff220ff0a96dcad585badd00e1998c0dce9a153d9987d96d",
+      "docs/evidence/v3_2_verdict_generativeqc.json": "200b53fdc8864f981890b26196ed86cc3f2837da38a1433c1946b60142b6e654"
+    }
+  },
+  "findings": [
+    {
+      "section": 1,
+      "priority": "P0",
+      "finding": "送审覆盖不足仍能作出确定裁决",
+      "evidence": "原解码函数可复现，第二轨归档的假设性扰动可翻转裁决",
+      "suggested_check": "预先规定每母体每组的预算和配对送审方案。区分没有生成候选、已审失败、未审与预算耗尽。对缺测做上下界分析。若有效审核不足或合理缺测情形能翻转裁决，科学判定应返回证据不足。不要简单删除未审核的母体。"
+    },
+    {
+      "section": 2,
+      "priority": "P0",
+      "finding": "前缀使用更晚的候选作为代表",
+      "evidence": "原聚类和解码函数可复现，实际影响数未知",
+      "suggested_check": "按采样顺序冻结前缀代表。若评估某个方法单独部署的表现，跨方法复用还应限制为相同求解输入，或单列近似复用。加入 K>2 的候选后，K≤2 的送审几何、排序、成本和命中均应不变。用原队列与映射表统计代表步号晚于记功步号的次数。"
+    },
+    {
+      "section": 3,
+      "priority": "P0",
+      "finding": "截断 Lanczos 可漏掉第二个虚频",
+      "evidence": "已知完整谱的模拟势可复现，真实假阳性数未知",
+      "suggested_check": "搜索阶段可继续用截断谱。正式通过的 TS 和两端极小点使用同轨完整 Hessian 或具备充分谱验证的等价方法。不能认证时另列“曲率未确认”。不同程序同时使用不同泛函与求谱方法，不能从现有轨间差异估计哪一轨错了多少次。先在固定几何、同泛函下比对。"
+    },
+    {
+      "section": 4,
+      "priority": "P0（针对 #14）",
+      "finding": "两种不同位点的编辑被合并",
+      "evidence": "显式氢分子图反例可复现",
+      "suggested_check": "分开记录产物图、带原子映射的成断键事件和 TS 构象。对反应物与产物的联合图做规范化，边标记为保留、断裂、新增。在反应物对称性下消除等价映射。测试应同时满足“随机重编号和等价氢交换不改键”与“上述两组编辑可区分”。两轨使用同一规范化实现，必要时对疑似合并做精确同构核对。"
+    },
+    {
+      "section": 5,
+      "priority": "P1",
+      "finding": "D0/D1 和 F0/F 混入其他训练差异",
+      "evidence": "归档摘要与代码一致",
+      "suggested_check": "机制消融对比离线 D0 与离线 D1，匹配训练步数、数据次序和初始权重。固定同一几何，分别控制 GAD 初始方向与验证器种子。F/F0 共用监督起点、回放数据、监督损失及更新次数，再切换事件策略梯度。将在线采样策略造成的差异作为第二个问题单列。"
+    },
+    {
+      "section": 6,
+      "priority": "P1",
+      "finding": "训练与盲测输入缺少角色和清单绑定",
+      "evidence": "静态检查发现，没有实际泄漏证据",
+      "suggested_check": "在正式运行第一笔计算前，按用途核对摘要、母体 ID 和记录数。交换 World B/C 或把盲测文件改名后用于开发，均应报错。正式归档保存实际输入摘要。现有 World C 中 29/32 个母体属于来源标签为分子内氢迁移的家族，不能据此宣称已覆盖多种自由基机制。来源标签也不等于模型找到的产物。"
+    },
+    {
+      "section": 7,
+      "priority": "P1",
+      "finding": "回本量单位混用，低垒筛选未启用",
+      "evidence": "归档值可复算",
+      "suggested_check": "分别报告按命中母体和按输入母体计算的回本量。预先指定低垒阈值及其能量基准，另报阈值敏感性。"
+    }
+  ],
+  "synthetic_examples": {
+    "interpretation": "These counterexamples establish possible behavior only. The number of affected real candidates is unknown.",
+    "coverage": {
+      "parents": 32,
+      "all_other_UUIDs": "budget_exhausted",
+      "single_track": [
+        {
+          "E_passes": 0,
+          "verdict": "PIVOT_INIT",
+          "D1_approx_E_tost": true,
+          "unlock_flag": false
+        },
+        {
+          "E_passes": 8,
+          "verdict": "GO_COORD_RL_GAIN",
+          "D1_approx_E_tost": false,
+          "unlock_flag": true
+        }
+      ]
+    },
+    "prefix": {
+      "initial_representative": "A@1",
+      "after_adding_D0_at_K4": "D0@4",
+      "k_min_first_seen": 1,
+      "rmsd_ang": 0.017663,
+      "A_at_K2_credited_if_new_representative_passes": true
+    },
+    "graph_keys": {
+      "reactant": "n-pentane",
+      "product": "isopentane",
+      "broken_bond_carbon_degrees": [
+        [
+          1,
+          2
+        ],
+        [
+          2,
+          2
+        ]
+      ],
+      "shared_key": "chan_0d55335e55e94f36",
+      "physical_paths_verified": false
+    },
+    "saddle": {
+      "model": "10 atoms, 24 internal modes, constructed quadratic",
+      "all_converged": true,
+      "results": [
+        {
+          "method": "full FD",
+          "lowest_two_cm1": [
+            -800,
+            -120
+          ],
+          "is_index1_saddle": false
+        },
+        {
+          "method": "Lanczos m=10",
+          "lowest_two_cm1": [
+            -800,
+            200
+          ],
+          "is_index1_saddle": true
+        },
+        {
+          "method": "Lanczos m=24",
+          "lowest_two_cm1": [
+            -800,
+            -120
+          ],
+          "is_index1_saddle": false
+        }
+      ]
+    }
+  },
+  "generativeqc_sensitivity": {
+    "K": 4,
+    "intervention": "Hypothetically turn one D0 miss into a hit, one parent at a time, among joint A and D0 misses. Recompute only D0 comparisons. No new observation.",
+    "bootstrap_seed": 20261218,
+    "bootstrap_resamples": 10000,
+    "delta_eq": 0.1,
+    "original_D0_minus_A_ci95": [
+      -0.09375,
+      0.09375
+    ],
+    "original_verdict": "PIVOT_INIT",
+    "trials": [
+      {
+        "D0_minus_A_ci95": [
+          -0.0625,
+          0.125
+        ],
+        "verdict": "INCONCLUSIVE",
+        "count": 19
+      },
+      {
+        "D0_minus_A_ci95": [
+          -0.0625,
+          0.15625
+        ],
+        "verdict": "INCONCLUSIVE",
+        "count": 9
+      }
+    ]
+  },
+  "generativeqc_C_vs_A_at_K4": {
+    "training_ef_calls": 44904,
+    "test_ef_saved": 13,
+    "hits_each": 3,
+    "parents": 32,
+    "break_even_hits_rounded": 10362,
+    "break_even_inputs_rounded": 110533
+  },
+  "archived_K4": {
+    "gpu4pyscf": {
+      "verdict": "INCONCLUSIVE",
+      "low_barrier_max_kcal": null,
+      "unique_uuid_counts": {
+        "A": {
+          "total": 64,
+          "passed": 5,
+          "failed": 10,
+          "budget_exhausted": 0,
+          "unaudited": 49
+        },
+        "D0": {
+          "total": 69,
+          "passed": 4,
+          "failed": 12,
+          "budget_exhausted": 0,
+          "unaudited": 53
+        },
+        "Classical_SE_GAD": {
+          "total": 26,
+          "passed": 0,
+          "failed": 1,
+          "budget_exhausted": 0,
+          "unaudited": 25
+        }
+      }
+    },
+    "generativeqc": {
+      "verdict": "PIVOT_INIT",
+      "low_barrier_max_kcal": null,
+      "unique_uuid_counts": {
+        "A": {
+          "total": 64,
+          "passed": 3,
+          "failed": 5,
+          "budget_exhausted": 7,
+          "unaudited": 49
+        },
+        "D0": {
+          "total": 69,
+          "passed": 4,
+          "failed": 3,
+          "budget_exhausted": 9,
+          "unaudited": 53
+        },
+        "Classical_SE_GAD": {
+          "total": 26,
+          "passed": 0,
+          "failed": 1,
+          "budget_exhausted": 0,
+          "unaudited": 25
+        }
+      }
+    }
+  }
+}
