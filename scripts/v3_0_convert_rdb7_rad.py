@@ -61,8 +61,10 @@ from rxnrlvr.data import (
 from rxnrlvr.geometry import (
     SYMBOL_TO_Z,
     center_coords,
+    compute_kekule_be_matrix,
     distance_matrix_mae,
     min_interatomic_distance,
+    valence_electrons,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -466,6 +468,7 @@ def convert_rdb7_rad(args: argparse.Namespace) -> dict[str, Any]:
         rmg_raw = str(row["RMG_family"]).strip()
         parsed_row = {
             "idx": idx_i,
+            "rsmi": rsmi,
             "rinchi": rinchi,
             "formula": formula,
             "dE0": de0,
@@ -507,6 +510,7 @@ def convert_rdb7_rad(args: argparse.Namespace) -> dict[str, Any]:
         member_name = f"{prefix}/{rel_path}" if prefix else rel_path
         _assert_reactant_log_member(member_name)
         info = {
+            "rsmi": rep["rsmi"],
             "rinchi": rinchi,
             "rep_idx": rep_idx,
             "formula": formula,
@@ -558,6 +562,10 @@ def convert_rdb7_rad(args: argparse.Namespace) -> dict[str, Any]:
     # 5. Build strictly R-only unimolecular ReactionRecord objects
     records: list[ReactionRecord] = []
     state_counts: Counter[str] = Counter()
+    be_source_counts: Counter[str] = Counter()
+    n_be_multi_bond = 0
+    n_be_exact_e = 0
+    n_be_odd_matches_uhf = 0
     for info in sorted(reps, key=lambda x: x["rep_idx"]):
         rep_idx = info["rep_idx"]
         z, coords_raw, charge, uhf = parsed_logs[rep_idx]
@@ -580,6 +588,29 @@ def convert_rdb7_rad(args: argparse.Namespace) -> dict[str, Any]:
         if not args.allow_closed_shell and uhf <= 0:
             raise ValueError(f"rxn{rep_idx:06d}: closed-shell record (uhf={uhf}) rejected")
 
+        b_r_kek, b_r_src = compute_kekule_be_matrix(
+            z,
+            coords_ang=coords_c,
+            adj=None,
+            charge=float(charge),
+            uhf=int(uhf),
+            smiles=info["rsmi"],
+            inchi=info["rinchi"],
+            covalent_scale=float(args.covalent_scale),
+        )
+        b_r_f32 = b_r_kek.astype(np.float32)
+        b_r_i = np.rint(b_r_f32).astype(np.int64)
+        off_i = b_r_i.copy()
+        np.fill_diagonal(off_i, 0)
+        if bool(np.any(off_i >= 2)):
+            n_be_multi_bond += 1
+        target_e = sum(valence_electrons(int(zi)) for zi in z.tolist()) - int(round(charge))
+        if abs(float(b_r_f32.sum()) - float(target_e)) <= 1.0e-4:
+            n_be_exact_e += 1
+        if int(np.sum(np.diag(b_r_i) % 2)) == int(uhf):
+            n_be_odd_matches_uhf += 1
+        be_source_counts[b_r_src] += 1
+
         fam = info["reaction_family"]
         rec = ReactionRecord(
             reaction_id=f"rdb7_rad_{rep_idx:06d}",
@@ -588,12 +619,13 @@ def convert_rdb7_rad(args: argparse.Namespace) -> dict[str, Any]:
             r_coords_ang=coords_c.astype(np.float64),
             charge=float(charge),
             uhf=int(uhf),
+            b_r=b_r_f32,
             mechanism_class=fam,
             formula=parsed_formula,
             parent_group=parsed_formula,
             reaction_family=fam,
             n_components_r=n_comp,
-            metadata={"stoich_n_reactants": 1},
+            metadata={"stoich_n_reactants": 1, "b_r_source": b_r_src},
         )
         rec_se = rec.strip_targets_for_single_ended(
             require_unimolecular=True,
@@ -676,6 +708,10 @@ def convert_rdb7_rad(args: argparse.Namespace) -> dict[str, Any]:
             "n_atoms_range": [min(n_atoms_all), max(n_atoms_all)] if n_atoms_all else None,
             "elements": sorted({int(z) for r in records for z in r.atomic_numbers}),
             "electronic_state_counts": dict(sorted(state_counts.items())),
+            "b_r_source_counts": dict(sorted(be_source_counts.items())),
+            "n_b_r_with_multi_bond": n_be_multi_bond,
+            "n_b_r_exact_electron_sum": n_be_exact_e,
+            "n_b_r_odd_diag_matches_uhf": n_be_odd_matches_uhf,
             "n_tar_members_scanned": n_tar_members_scanned,
             "n_reactant_logs_opened": n_reactant_logs_opened,
             "n_ts_or_p_logs_opened": 0,

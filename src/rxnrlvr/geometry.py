@@ -262,16 +262,1094 @@ def canonical_channel_key(
     return f"chan_{digest}", f"{g_disp} [{delta_sig}]"
 
 
+_NEUTRAL_TARGET_VALENCE: dict[int, int] = {
+    1: 1, 3: 1, 4: 2, 5: 3, 6: 4, 7: 3, 8: 2, 9: 1,
+    11: 1, 12: 2, 13: 3, 14: 4, 15: 3, 16: 2, 17: 1,
+    33: 3, 34: 2, 35: 1, 53: 1,
+}
+
+_PAULING_ENEG: dict[int, float] = {
+    1: 2.20, 3: 0.98, 4: 1.57, 5: 2.04, 6: 2.55, 7: 3.04, 8: 3.44, 9: 3.98,
+    11: 0.93, 12: 1.31, 13: 1.61, 14: 1.90, 15: 2.19, 16: 2.58, 17: 3.16,
+    33: 2.18, 34: 2.55, 35: 2.96, 53: 2.66,
+}
+
+_KEKULE_SCALE_PROBES: tuple[float, ...] = (1.20, 1.30, 1.15, 1.35, 1.10, 1.40)
+
+
+def valence_electrons(atomic_number: int) -> int:
+    """Return neutral valence-electron count used in Dugundji-Ugi BE accounting."""
+    return int(VALENCE_ELECTRONS.get(int(atomic_number), 4))
+
+
+def is_valid_integer_be_matrix(
+    z: np.ndarray,
+    b_mat: np.ndarray | None,
+    *,
+    charge: float = 0.0,
+    tol: float = 1.0e-5,
+    max_diag: int = 8,
+) -> bool:
+    """Check whether ``b_mat`` is a symmetric integer Dugundji-Ugi BE matrix with exact electron sum.
+
+    Off-diagonal entries must lie in ``{0, 1, 2, 3}`` and diagonal entries in ``[0, max_diag]``.
+    """
+    if b_mat is None:
+        return False
+    z_arr = np.asarray(z, dtype=np.int32).ravel()
+    n = int(len(z_arr))
+    b = np.asarray(b_mat, dtype=np.float64)
+    if b.shape != (n, n):
+        return False
+    if n == 0:
+        return abs(float(charge)) <= tol
+    if not bool(np.all(np.isfinite(b))):
+        return False
+    if float(np.max(np.abs(b - b.T))) > tol:
+        return False
+    b_int = np.rint(b).astype(np.int64)
+    if float(np.max(np.abs(b - b_int))) > tol:
+        return False
+    diag = np.diag(b_int)
+    if bool(np.any(diag < 0)) or bool(np.any(diag > int(max_diag))):
+        return False
+    off = b_int.copy()
+    np.fill_diagonal(off, 0)
+    if bool(np.any(off < 0)) or bool(np.any(off > 3)):
+        return False
+    target_e = sum(float(valence_electrons(int(zi))) for zi in z_arr) - float(charge)
+    return abs(float(b_int.sum()) - target_e) <= max(tol, 1.0e-4)
+
+
+def _target_valence_for_charge(zi: int, fc: int, deg: int, has_term_chalcogen: bool) -> int:
+    """Preferred covalent bond-order sum for atomic number ``zi`` at formal charge ``fc``."""
+    ve = valence_electrons(zi)
+    eff_ve = ve - int(fc)
+    if eff_ve <= 0:
+        return 0
+    if zi == 1:
+        return 1 if eff_ve == 1 else 0
+    if zi in (3, 11):
+        return 1 if eff_ve == 1 else 0
+    if zi in (4, 12):
+        return min(eff_ve, 2)
+    if zi in (5, 13):
+        return min(eff_ve, 4)
+    if zi in (6, 7, 8, 9):
+        return max(0, min(eff_ve, 8 - eff_ve))
+    if zi in (15, 33) and fc == 0 and (deg >= 4 or (deg == 3 and has_term_chalcogen)):
+        return 5
+    if zi in (16, 34) and fc == 0:
+        if deg >= 4:
+            return 6
+        if deg == 3 and has_term_chalcogen:
+            return 4
+        if deg == 2 and has_term_chalcogen:
+            return 4
+    if zi in (17, 35, 53) and fc == 0 and deg > 1:
+        if deg == 2:
+            return 3
+        if deg == 3:
+            return 5
+        if deg >= 4:
+            return 7
+    return max(0, min(eff_ve, 8 - eff_ve)) if eff_ve <= 8 else max(0, eff_ve - 8)
+
+
+def _solve_deficit_promotions(
+    n: int,
+    edges: list[tuple[int, int]],
+    w1: list[float],
+    w2: list[float],
+    deficits: list[int],
+    max_promo: int,
+    *,
+    node_budget: int = 4096,
+) -> tuple[list[int], int, float]:
+    """Choose integer increments ``inc[e] in {0, 1, 2}`` maximizing count then weight."""
+    m = len(edges)
+    if m == 0 or max_promo <= 0:
+        return [0] * m, 0, 0.0
+
+    # Fast leaf-first greedy seed (exact on trees/chains/simple cycles).
+    def _greedy_seed() -> tuple[list[int], int, float]:
+        rem = list(deficits)
+        inc = [0] * m
+        cnt = 0
+        wt = 0.0
+        while cnt < max_promo:
+            act_deg = [0] * n
+            for e_idx, (u, v) in enumerate(edges):
+                if inc[e_idx] < 2 and rem[u] > 0 and rem[v] > 0:
+                    act_deg[u] += 1
+                    act_deg[v] += 1
+            best_e = -1
+            best_key: tuple[int, float, int] | None = None
+            for e_idx, (u, v) in enumerate(edges):
+                if inc[e_idx] >= 2 or rem[u] <= 0 or rem[v] <= 0:
+                    continue
+                step_w = w1[e_idx] if inc[e_idx] == 0 else w2[e_idx]
+                min_d = min(act_deg[u], act_deg[v])
+                is_leaf = 0 if min_d == 1 else 1
+                key = (is_leaf, -step_w, e_idx)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_e = e_idx
+            if best_e < 0:
+                break
+            u, v = edges[best_e]
+            wt += w1[best_e] if inc[best_e] == 0 else w2[best_e]
+            inc[best_e] += 1
+            rem[u] -= 1
+            rem[v] -= 1
+            cnt += 1
+        return inc, cnt, wt
+
+    best_inc, best_cnt, best_wt = _greedy_seed()
+
+    # Exact branch-and-bound with bounded budget over active edges (also checks higher-weight ties).
+    max_step_w = max((max(a, b) for a, b in zip(w1, w2, strict=True)), default=0.0)
+    adj_edges: list[list[int]] = [[] for _ in range(n)]
+    for e_idx, (u, v) in enumerate(edges):
+        adj_edges[u].append(e_idx)
+        adj_edges[v].append(e_idx)
+
+    rem = list(deficits)
+    cur_inc = [0] * m
+    decided = [False] * m
+    nodes_left = [int(node_budget)]
+
+    def _dfs(cur_cnt: int, cur_wt: float, rem_sum: int) -> None:
+        nonlocal best_inc, best_cnt, best_wt
+        if nodes_left[0] <= 0:
+            return
+        nodes_left[0] -= 1
+
+        rem_cap = min(max_promo - cur_cnt, rem_sum // 2)
+        if cur_cnt + rem_cap < best_cnt:
+            return
+        if cur_cnt + rem_cap == best_cnt and cur_wt + rem_cap * max_step_w <= best_wt + 1.0e-12:
+            return
+
+        if cur_cnt > best_cnt or (cur_cnt == best_cnt and cur_wt > best_wt + 1.0e-12):
+            best_cnt = cur_cnt
+            best_wt = cur_wt
+            best_inc = cur_inc.copy()
+
+        if rem_cap <= 0:
+            return
+
+        # MRV heuristic: pick active vertex with fewest undecided usable incident edges.
+        chosen_e = -1
+        chosen_key: tuple[int, float, int] | None = None
+        for u in range(n):
+            if rem[u] <= 0:
+                continue
+            usable = [e for e in adj_edges[u] if (not decided[e]) and rem[edges[e][0]] > 0 and rem[edges[e][1]] > 0]
+            if not usable:
+                continue
+            top_e = max(usable, key=lambda e: (w1[e], -e))
+            key = (len(usable), -w1[top_e], top_e)
+            if chosen_key is None or key < chosen_key:
+                chosen_key = key
+                chosen_e = top_e
+                if len(usable) == 1 and rem[u] == 1:
+                    break
+
+        if chosen_e < 0:
+            return
+
+        u, v = edges[chosen_e]
+        decided[chosen_e] = True
+        k_max = min(2, rem[u], rem[v], max_promo - cur_cnt)
+        for k in range(k_max, -1, -1):
+            cur_inc[chosen_e] = k
+            rem[u] -= k
+            rem[v] -= k
+            dw = 0.0 if k == 0 else (w1[chosen_e] if k == 1 else (w1[chosen_e] + w2[chosen_e]))
+            _dfs(cur_cnt + k, cur_wt + dw, rem_sum - 2 * k)
+            rem[u] += k
+            rem[v] += k
+        cur_inc[chosen_e] = 0
+        decided[chosen_e] = False
+
+    _dfs(0, 0.0, int(sum(deficits)))
+    return best_inc, best_cnt, best_wt
+
+
+def _infer_kekule_be_from_graph(
+    z_arr: np.ndarray,
+    adj_bool: np.ndarray,
+    coords_ang: np.ndarray | None,
+    charge: int,
+    uhf: int,
+) -> np.ndarray:
+    """Deterministic integer Kekulé + open-shell Dugundji-Ugi BE inference without RDKit."""
+    n = int(len(z_arr))
+    if n == 0:
+        return np.zeros((0, 0), dtype=np.float64)
+    z_list = [int(zi) for zi in z_arr.tolist()]
+    ve_list = [valence_electrons(zi) for zi in z_list]
+    target_e = int(sum(ve_list) - int(charge))
+
+    if n == 1:
+        diag0 = max(0, target_e)
+        return np.array([[float(diag0)]], dtype=np.float64)
+
+    a = (np.asarray(adj_bool) > 0).copy()
+    a = a | a.T
+    np.fill_diagonal(a, False)
+    nbrs: list[list[int]] = [np.flatnonzero(a[i]).tolist() for i in range(n)]
+    deg = [len(nbrs[i]) for i in range(n)]
+    all_edges: list[tuple[int, int]] = [(i, j) for i in range(n) for j in nbrs[i] if i < j]
+    has_term_chalc = [
+        any(z_list[j] in (8, 16) and deg[j] == 1 for j in nbrs[i]) for i in range(n)
+    ]
+
+    dmat: np.ndarray | None = None
+    if coords_ang is not None:
+        pos = np.asarray(coords_ang, dtype=np.float64).reshape(n, 3)
+        if bool(np.all(np.isfinite(pos))):
+            dmat = pairwise_distances(pos)
+
+    def _edge_ratio(i: int, j: int) -> float:
+        if dmat is None:
+            return 1.0
+        r_sum = COVALENT_RADII_ANG.get(z_list[i], 1.0) + COVALENT_RADII_ANG.get(z_list[j], 1.0)
+        return float(dmat[i, j] / max(r_sum, 0.2))
+
+    def _edge_weights(i: int, j: int) -> tuple[float, float]:
+        tie = -float(i * n + j) * 1.0e-7
+        if dmat is not None:
+            ratio = _edge_ratio(i, j)
+            w1_val = max(0.05, 4.0 * (1.15 - ratio)) + tie
+            w2_val = max(0.01, 4.0 * (1.15 - ratio) - 0.10) + tie
+            return w1_val, w2_val
+        eneg_bonus = 0.08 * (
+            (1.0 if z_list[i] == 8 else (0.5 if z_list[i] in (7, 16) else 0.0))
+            + (1.0 if z_list[j] == 8 else (0.5 if z_list[j] in (7, 16) else 0.0))
+        )
+        return 1.0 + eneg_bonus + tie, 0.90 + eneg_bonus + tie
+
+    parity_possible = (target_e >= 0) and ((target_e % 2) == (int(uhf) % 2))
+    if parity_possible:
+        target_uhf = int(max(0, uhf))
+    else:
+        target_uhf = 0 if (target_e % 2 == 0) else 1
+
+    # 1. Base mandatory formal charges from single-bond degree + neutral nitro groups.
+    base_fc = [0] * n
+    for i in range(n):
+        zi = z_list[i]
+        di = deg[i]
+        if zi == 7 and di == 4:
+            base_fc[i] = 1
+        elif zi == 8 and di == 3:
+            base_fc[i] = 1
+        elif zi == 5 and di == 4:
+            base_fc[i] = -1
+        elif zi == 15 and di == 4 and not has_term_chalc[i]:
+            base_fc[i] = 1
+        elif zi == 16 and di == 3 and not has_term_chalc[i]:
+            base_fc[i] = 1
+
+    for i in range(n):
+        if z_list[i] == 7 and deg[i] == 3 and base_fc[i] == 0:
+            term_os = [j for j in nbrs[i] if z_list[j] == 8 and deg[j] == 1 and base_fc[j] == 0]
+            if len(term_os) >= 2:
+                # Longer N-O receives -1 so shorter N-O becomes N+=O.
+                term_os.sort(key=lambda j: (-_edge_ratio(i, j), j))
+                base_fc[i] = 1
+                base_fc[term_os[0]] = -1
+
+    def _expand_charge(fc_init: list[int], delta: int, beam: int = 8) -> list[list[int]]:
+        if delta == 0:
+            return [fc_init]
+        step = 1 if delta > 0 else -1
+        states: dict[tuple[int, ...], list[int]] = {tuple(fc_init): list(fc_init)}
+        for _ in range(abs(delta)):
+            scored_next: list[tuple[tuple[Any, ...], tuple[int, ...]]] = []
+            for fc_t in states:
+                fc_cur = list(fc_t)
+                for i in range(n):
+                    new_fc = fc_cur[i] + step
+                    if abs(new_fc) > 2:
+                        continue
+                    zi = z_list[i]
+                    eff_ve = ve_list[i] - new_fc
+                    if eff_ve - deg[i] < 0 or eff_ve - deg[i] > 8:
+                        continue
+                    tv_new = _target_valence_for_charge(zi, new_fc, deg[i], has_term_chalc[i])
+                    if deg[i] > tv_new and abs(new_fc) > abs(fc_cur[i]):
+                        # Avoid creating invalid over-valent atoms unless no other option exists.
+                        over_pen = 1
+                    else:
+                        over_pen = 0
+                    exact_deg_bonus = 0 if deg[i] == tv_new else 1
+                    eneg = _PAULING_ENEG.get(zi, 2.2)
+                    eneg_rank = -eneg if step < 0 else eneg
+                    if nbrs[i]:
+                        avg_ratio = sum(_edge_ratio(i, j) for j in nbrs[i]) / float(len(nbrs[i]))
+                    else:
+                        avg_ratio = 1.0
+                    # For -1 prefer longer bond (leaves shorter bond as double); for +1 prefer shorter.
+                    len_rank = -avg_ratio if step < 0 else avg_ratio
+                    # Prefer placing charges on heavy atoms unless H0/Li/Na/K.
+                    heavy_pen = 0 if (zi > 1 or deg[i] == 0) else 1
+                    nxt = list(fc_cur)
+                    nxt[i] = new_fc
+                    nxt_t = tuple(nxt)
+                    rank = (over_pen, heavy_pen, exact_deg_bonus, round(eneg_rank, 4), round(len_rank, 4), i)
+                    scored_next.append((rank, nxt_t))
+            if not scored_next:
+                break
+            scored_next.sort(key=lambda item: item[0])
+            new_states: dict[tuple[int, ...], list[int]] = {}
+            for _rk, nxt_t in scored_next:
+                if nxt_t not in new_states:
+                    new_states[nxt_t] = list(nxt_t)
+                    if len(new_states) >= beam:
+                        break
+            states = new_states
+        return list(states.values())
+
+    rem_chg = int(charge) - int(sum(base_fc))
+    fc_candidates = _expand_charge(base_fc, rem_chg, beam=8)
+
+    # 2. Evaluate a formal-charge candidate by promoting bond orders across deficits.
+    eval_cache: dict[tuple[int, ...], tuple[tuple[Any, ...], np.ndarray, list[int], list[int]]] = {}
+
+    def _eval_fc(fc: list[int]) -> tuple[tuple[Any, ...], np.ndarray, list[int], list[int]]:
+        fc_t = tuple(fc)
+        if fc_t in eval_cache:
+            return eval_cache[fc_t]
+
+        tv = [_target_valence_for_charge(z_list[i], fc[i], deg[i], has_term_chalc[i]) for i in range(n)]
+        deficits = [max(0, tv[i] - deg[i]) for i in range(n)]
+        sum_def = int(sum(deficits))
+        max_promo = max(0, (sum_def - target_uhf) // 2)
+
+        act_edges: list[tuple[int, int]] = []
+        act_w1: list[float] = []
+        act_w2: list[float] = []
+        for i, j in all_edges:
+            if deficits[i] > 0 and deficits[j] > 0:
+                act_edges.append((i, j))
+                w1_v, w2_v = _edge_weights(i, j)
+                act_w1.append(w1_v)
+                act_w2.append(w2_v)
+
+        # Solve connected components of active-deficit subgraph independently when max_promo is non-binding.
+        inc_all = [0] * len(act_edges)
+        total_wt = 0.0
+        if act_edges and max_promo > 0:
+            if target_uhf <= 1:
+                comp_visited = [False] * n
+                act_adj: list[list[int]] = [[] for _ in range(n)]
+                for e_idx, (u, v) in enumerate(act_edges):
+                    act_adj[u].append(e_idx)
+                    act_adj[v].append(e_idx)
+                for start in range(n):
+                    if comp_visited[start] or not act_adj[start]:
+                        continue
+                    stack = [start]
+                    comp_visited[start] = True
+                    comp_nodes: list[int] = []
+                    comp_e_set: set[int] = set()
+                    while stack:
+                        u = stack.pop()
+                        comp_nodes.append(u)
+                        for e_idx in act_adj[u]:
+                            comp_e_set.add(e_idx)
+                            a_u, a_v = act_edges[e_idx]
+                            nxt = a_v if a_u == u else a_u
+                            if not comp_visited[nxt]:
+                                comp_visited[nxt] = True
+                                stack.append(nxt)
+                    comp_nodes.sort()
+                    comp_edges_idx = sorted(comp_e_set)
+                    loc_map = {g_u: l_u for l_u, g_u in enumerate(comp_nodes)}
+                    loc_edges = [(loc_map[act_edges[e][0]], loc_map[act_edges[e][1]]) for e in comp_edges_idx]
+                    loc_w1 = [act_w1[e] for e in comp_edges_idx]
+                    loc_w2 = [act_w2[e] for e in comp_edges_idx]
+                    loc_def = [deficits[g_u] for g_u in comp_nodes]
+                    loc_max = sum(loc_def) // 2
+                    c_inc, _c_cnt, c_wt = _solve_deficit_promotions(
+                        len(comp_nodes), loc_edges, loc_w1, loc_w2, loc_def, loc_max
+                    )
+                    for e_glob, iv in zip(comp_edges_idx, c_inc, strict=True):
+                        inc_all[e_glob] = iv
+                    total_wt += c_wt
+            else:
+                inc_all, _cnt, total_wt = _solve_deficit_promotions(
+                    n, act_edges, act_w1, act_w2, deficits, max_promo
+                )
+
+        b_int = np.zeros((n, n), dtype=np.int64)
+        for i, j in all_edges:
+            b_int[i, j] = 1
+            b_int[j, i] = 1
+        for (i, j), iv in zip(act_edges, inc_all, strict=True):
+            if iv > 0:
+                b_int[i, j] += iv
+                b_int[j, i] += iv
+
+        bo_sum = b_int.sum(axis=1).tolist()
+        rem_def = [max(0, tv[i] - bo_sum[i]) for i in range(n)]
+        raw_diag = [ve_list[i] - bo_sum[i] - fc[i] for i in range(n)]
+        n_neg_raw = sum(1 for d in raw_diag if d < 0)
+        n_over_raw = sum(1 for d in raw_diag if d > 8)
+
+        diag = [max(0, d) for d in raw_diag]
+        off_sum = int(b_int.sum())
+        diff = target_e - (off_sum + sum(diag))
+        if diff != 0:
+            guard = 0
+            while diff != 0 and guard < 8 * n + 8:
+                guard += 1
+                if diff > 0:
+                    cands = [i for i in range(n) if diag[i] < 8 and not (z_list[i] == 1 and bo_sum[i] + diag[i] >= 2)]
+                    if not cands:
+                        cands = [i for i in range(n) if diag[i] < 8]
+                    if not cands:
+                        break
+                    best_i = max(cands, key=lambda i: (1 if z_list[i] > 1 else 0, _PAULING_ENEG.get(z_list[i], 2.2), -diag[i], -i))
+                    diag[best_i] += 1
+                    diff -= 1
+                else:
+                    cands = [i for i in range(n) if diag[i] > 0]
+                    if not cands:
+                        break
+                    best_i = max(cands, key=lambda i: (-_PAULING_ENEG.get(z_list[i], 2.2), diag[i], -i))
+                    diag[best_i] -= 1
+                    diff += 1
+
+        np.fill_diagonal(b_int, diag)
+        exact_e_ok = int(b_int.sum()) == target_e
+        n_odd = sum(d % 2 for d in diag)
+        n_octet_viol = 0
+        for i in range(n):
+            zi = z_list[i]
+            shell = 2 * bo_sum[i] + diag[i]
+            if zi == 1 and shell != 2:
+                n_octet_viol += 1
+            elif zi in (6, 7, 8, 9) and shell != 8:
+                n_octet_viol += 1
+
+        sum_abs_fc = sum(abs(c) for c in fc)
+        eneg_pen = round(sum(float(fc[i]) * (_PAULING_ENEG.get(z_list[i], 2.5) - 2.5) for i in range(n)), 6)
+        sum_rem_def = int(sum(rem_def))
+        score = (
+            0 if exact_e_ok else 1,
+            n_neg_raw,
+            n_over_raw,
+            abs(n_odd - target_uhf),
+            sum_rem_def,
+            n_octet_viol,
+            sum_abs_fc,
+            eneg_pen,
+            round(-total_wt, 9),
+            fc_t,
+        )
+        res = (score, b_int.astype(np.float64), rem_def, list(fc))
+        eval_cache[fc_t] = res
+        return res
+
+    best = min((_eval_fc(fc) for fc in fc_candidates), key=lambda item: item[0])
+
+    # 3. If residual deficit or octet violations exceed target_uhf, test adjacent zwitterionic shifts
+    #    (handles CO, O3, N2O, azides R-N3, isonitriles R-NC, diazo, amine oxides, etc.).
+    for _round in range(2):
+        best_score, _best_b, best_rem_def, best_fc = best
+        if best_score[4] <= target_uhf and best_score[5] <= target_uhf:
+            break
+        zw_pairs: list[tuple[int, int]] = []
+        for u in range(n):
+            if best_fc[u] != 0 or z_list[u] not in (7, 8, 15, 16, 17, 35, 53):
+                continue
+            tv0 = _target_valence_for_charge(z_list[u], 0, deg[u], has_term_chalc[u])
+            tv_p = _target_valence_for_charge(z_list[u], 1, deg[u], has_term_chalc[u])
+            if tv_p <= tv0:
+                continue
+            for v in nbrs[u]:
+                if best_fc[v] != 0 or z_list[v] not in (5, 6, 7, 8, 16):
+                    continue
+                if best_rem_def[v] > 0 or z_list[v] in (7, 8):
+                    zw_pairs.append((u, v))
+        improved = False
+        for u, v in zw_pairs[:24]:
+            cand_fc = list(best_fc)
+            cand_fc[u] += 1
+            cand_fc[v] -= 1
+            cand = _eval_fc(cand_fc)
+            if cand[0] < best[0]:
+                best = cand
+                improved = True
+        if not improved:
+            break
+
+    return best[1]
+
+
+def _rdkit_ensure_explicit_hs(mol: Any, *, allow_add: bool = True) -> Any:
+    from rdkit import Chem
+
+    mol.UpdatePropertyCache(strict=False)
+    n_pending = sum(int(a.GetNumImplicitHs()) + int(a.GetNumExplicitHs()) for a in mol.GetAtoms())
+    if n_pending > 0:
+        if not allow_add:
+            raise ValueError(f"RDKit molecule has {n_pending} non-explicit hydrogen(s)")
+        return Chem.AddHs(mol)
+    return mol
+
+
+def _rdkit_kekulize_copy(mol: Any) -> Any:
+    from rdkit import Chem
+
+    work = Chem.Mol(mol)
+    if not work.GetRingInfo().IsInitialized():
+        Chem.GetSymmSSSR(work)
+    if any(b.GetIsAromatic() for b in work.GetBonds()):
+        Chem.Kekulize(work, clearAromaticFlags=True)
+    else:
+        try:
+            Chem.Kekulize(work, clearAromaticFlags=True)
+        except Exception:
+            if any(b.GetIsAromatic() for b in work.GetBonds()):
+                raise
+    return work
+
+
+def be_matrix_from_rdkit_mol(
+    mol: Any,
+    charge: int,
+    uhf: int,
+    atom_order: Any = None,
+    *,
+    strict_parity: bool = False,
+    require_exact_radicals: bool = False,
+) -> np.ndarray:
+    """Convert an RDKit ``Mol`` to a Kekulé integer Dugundji-Ugi BE matrix (``float32``).
+
+    Follows the exact Transition1x / FlowER convention:
+    - Off-diagonal entries are strictly integer Kekulé bond orders ``{0, 1, 2, 3}`` (never ``1.5``).
+    - Diagonal entries are non-bonding valence electrons
+      ``B[i, i] = valence_electrons(Z_i) - sum_{j != i} B[i, j] - formal_charge_i``
+      (lone pairs plus unpaired radical electrons, so radicals carry odd diagonals).
+    - ``atom_order[i_rd]`` (if provided) specifies the target output index for RDKit atom ``i_rd``,
+      matching the convention returned by ``target_mol.GetSubstructMatch(rd_mol)``.
+    """
+    from rdkit import Chem, RDLogger
+
+    RDLogger.DisableLog("rdApp.*")
+    if mol is None:
+        raise ValueError("mol must not be None")
+    chg_f = float(charge)
+    chg_i = int(round(chg_f))
+    if abs(chg_f - chg_i) > 1.0e-6:
+        raise ValueError(f"charge must be an integer, got {charge!r}")
+    uhf_i = int(uhf)
+    if uhf_i < 0:
+        raise ValueError(f"uhf must be >= 0, got {uhf_i}")
+
+    work = Chem.Mol(mol)
+    work = _rdkit_ensure_explicit_hs(work, allow_add=(atom_order is None))
+    work = _rdkit_kekulize_copy(work)
+
+    n = int(work.GetNumAtoms())
+    if n == 0:
+        if chg_i != 0:
+            raise ValueError(f"Empty molecule cannot carry charge={chg_i}")
+        return np.zeros((0, 0), dtype=np.float32)
+
+    bo_map = {
+        Chem.BondType.SINGLE: 1,
+        Chem.BondType.DOUBLE: 2,
+        Chem.BondType.TRIPLE: 3,
+    }
+    b_rd = np.zeros((n, n), dtype=np.int64)
+    for bond in work.GetBonds():
+        bt = bond.GetBondType()
+        if bt not in bo_map:
+            raise ValueError(f"Unsupported non-Kekulé bond type {bt!r}")
+        u = int(bond.GetBeginAtomIdx())
+        v = int(bond.GetEndAtomIdx())
+        bo = bo_map[bt]
+        b_rd[u, v] = bo
+        b_rd[v, u] = bo
+
+    total_fc = 0
+    total_ve = 0
+    for i, atom in enumerate(work.GetAtoms()):
+        zi = int(atom.GetAtomicNum())
+        ve = valence_electrons(zi)
+        fc = int(atom.GetFormalCharge())
+        bo_sum = int(b_rd[i].sum())
+        diag_i = ve - bo_sum - fc
+        if diag_i < 0 or diag_i > 8:
+            raise ValueError(
+                f"Invalid BE diagonal {diag_i} on atom {i} (Z={zi}, ve={ve}, bo_sum={bo_sum}, fc={fc})"
+            )
+        b_rd[i, i] = diag_i
+        total_fc += fc
+        total_ve += ve
+
+    if total_fc != chg_i:
+        raise ValueError(f"RDKit formal charge sum {total_fc} != expected charge {chg_i}")
+    target_e = total_ve - chg_i
+    if int(b_rd.sum()) != target_e:
+        raise ValueError(f"BE electron sum {int(b_rd.sum())} != target {target_e}")
+    n_odd = int(np.sum(np.diag(b_rd) % 2))
+    if strict_parity and (n_odd % 2 != uhf_i % 2):
+        raise ValueError(f"Odd-diagonal parity {n_odd} conflicts with uhf={uhf_i}")
+    if require_exact_radicals:
+        n_rad_rd = sum(int(a.GetNumRadicalElectrons()) for a in work.GetAtoms())
+        if n_rad_rd != uhf_i:
+            raise ValueError(
+                f"RDKit NumRadicalElectrons sum {n_rad_rd} != expected uhf={uhf_i}"
+            )
+
+    if atom_order is not None:
+        order = [int(x) for x in atom_order]
+        if len(order) != n or len(set(order)) != n or min(order) != 0 or max(order) != n - 1:
+            raise ValueError(f"atom_order must be a permutation of 0..{n - 1}, got {order!r}")
+        inv = np.argsort(np.asarray(order, dtype=np.int64))
+        b_rd = b_rd[np.ix_(inv, inv)]
+
+    return b_rd.astype(np.float32)
+
+
+def _bond_length_consistency_score(
+    z_arr: np.ndarray,
+    b_mat: np.ndarray,
+    dmat: np.ndarray | None,
+) -> float:
+    """Higher score indicates multiple bonds (order >= 2) sit on shorter 3D covalent bonds."""
+    if dmat is None:
+        return 0.0
+    n = int(len(z_arr))
+    b_int = np.rint(b_mat).astype(np.int64)
+    score = 0.0
+    for i in range(n):
+        ri = COVALENT_RADII_ANG.get(int(z_arr[i]), 1.0)
+        for j in range(i + 1, n):
+            bo = int(b_int[i, j])
+            if bo >= 2:
+                rj = COVALENT_RADII_ANG.get(int(z_arr[j]), 1.0)
+                ratio = float(dmat[i, j] / max(ri + rj, 0.2))
+                score += float(bo - 1) * (1.15 - ratio)
+    return score
+
+
+def _map_rdkit_mol_to_target(
+    rd_mol: Any,
+    b_rd_int: np.ndarray,
+    z_arr: np.ndarray,
+    adj_candidates: list[np.ndarray],
+    dmat: np.ndarray | None,
+) -> list[int] | None:
+    """Find a verified atom-index isomorphism ``order[i_rd] = i_target`` via explicit-H graph matching."""
+    from rdkit import Chem
+
+    n = int(len(z_arr))
+    if int(rd_mol.GetNumAtoms()) != n:
+        return None
+    z_rd = [int(a.GetAtomicNum()) for a in rd_mol.GetAtoms()]
+    z_t = [int(v) for v in z_arr.tolist()]
+    if sorted(z_rd) != sorted(z_t):
+        return None
+
+    adj_rd = np.zeros((n, n), dtype=bool)
+    for bond in rd_mol.GetBonds():
+        u = int(bond.GetBeginAtomIdx())
+        v = int(bond.GetEndAtomIdx())
+        adj_rd[u, v] = True
+        adj_rd[v, u] = True
+    n_bonds_rd = int(np.sum(np.triu(adj_rd, k=1)))
+    deg_sig_rd = sorted((z_rd[i], int(adj_rd[i].sum())) for i in range(n))
+    multi_edges_rd = [
+        (i, j, int(b_rd_int[i, j]))
+        for i in range(n)
+        for j in range(i + 1, n)
+        if int(b_rd_int[i, j]) >= 2
+    ]
+
+    def _score_order(order: list[int]) -> tuple[float, tuple[int, ...]]:
+        if dmat is None or not multi_edges_rd:
+            return (0.0, tuple(order))
+        sc = 0.0
+        for i, j, bo in multi_edges_rd:
+            ti, tj = order[i], order[j]
+            r_sum = COVALENT_RADII_ANG.get(z_t[ti], 1.0) + COVALENT_RADII_ANG.get(z_t[tj], 1.0)
+            sc += float(bo - 1) * (1.15 - float(dmat[ti, tj] / max(r_sum, 0.2)))
+        return (-round(sc, 9), tuple(order))
+
+    def _verify_order(order: list[int], a_t: np.ndarray) -> bool:
+        if len(order) != n or len(set(order)) != n:
+            return False
+        for i in range(n):
+            if z_rd[i] != z_t[order[i]]:
+                return False
+        idx = np.asarray(order, dtype=np.int64)
+        return bool(np.array_equal(adj_rd, a_t[np.ix_(idx, idx)]))
+
+    def _build_plain_skel(zs: list[int], adj_m: np.ndarray, isotopes: list[int] | None = None) -> Any:
+        rw = Chem.RWMol()
+        for k, zk in enumerate(zs):
+            at = Chem.Atom(int(zk))
+            at.SetNoImplicit(True)
+            if isotopes is not None:
+                at.SetIsotope(int(isotopes[k]))
+            rw.AddAtom(at)
+        nn = len(zs)
+        for i in range(nn):
+            for j in range(i + 1, nn):
+                if bool(adj_m[i, j]):
+                    rw.AddBond(i, j, Chem.BondType.SINGLE)
+        out = rw.GetMol()
+        out.UpdatePropertyCache(strict=False)
+        Chem.FastFindRings(out)
+        return out
+
+    heavy_rd = [i for i in range(n) if z_rd[i] != 1]
+    heavy_t = [i for i in range(n) if z_t[i] != 1]
+    h_nbrs_rd = {i: sorted(j for j in range(n) if bool(adj_rd[i, j]) and z_rd[j] == 1) for i in heavy_rd}
+    h_clean_rd = (len(heavy_rd) > 0) and (
+        sum(len(v) for v in h_nbrs_rd.values()) == n - len(heavy_rd)
+    ) and all(int(adj_rd[i].sum()) == 1 for i in range(n) if z_rd[i] == 1)
+
+    for adj_t in adj_candidates:
+        a_t = (np.asarray(adj_t) > 0).copy()
+        a_t = a_t | a_t.T
+        np.fill_diagonal(a_t, False)
+        if int(np.sum(np.triu(a_t, k=1))) != n_bonds_rd:
+            continue
+        if n_bonds_rd == 0:
+            order_z = [0] * n
+            buckets: dict[int, list[int]] = {}
+            for ti, zval in enumerate(z_t):
+                buckets.setdefault(zval, []).append(ti)
+            for ri, zval in enumerate(z_rd):
+                order_z[ri] = buckets[zval].pop(0)
+            if _verify_order(order_z, a_t):
+                return order_z
+            continue
+
+        deg_sig_t = sorted((z_t[i], int(a_t[i].sum())) for i in range(n))
+        if deg_sig_rd != deg_sig_t:
+            continue
+
+        # Fast path: match heavy-atom skeleton with H-count isotope tags to avoid H-permutation blowup.
+        valid_orders: list[list[int]] = []
+        h_nbrs_t = {i: sorted(j for j in range(n) if bool(a_t[i, j]) and z_t[j] == 1) for i in heavy_t}
+        h_clean_t = h_clean_rd and (
+            sum(len(v) for v in h_nbrs_t.values()) == n - len(heavy_t)
+        ) and all(int(a_t[i].sum()) == 1 for i in range(n) if z_t[i] == 1)
+        if h_clean_t and len(heavy_rd) == len(heavy_t):
+            hrd_idx = np.asarray(heavy_rd, dtype=np.int64)
+            ht_idx = np.asarray(heavy_t, dtype=np.int64)
+            q_h = _build_plain_skel(
+                [z_rd[i] for i in heavy_rd],
+                adj_rd[np.ix_(hrd_idx, hrd_idx)],
+                isotopes=[100 + len(h_nbrs_rd[i]) for i in heavy_rd],
+            )
+            t_h = _build_plain_skel(
+                [z_t[i] for i in heavy_t],
+                a_t[np.ix_(ht_idx, ht_idx)],
+                isotopes=[100 + len(h_nbrs_t[i]) for i in heavy_t],
+            )
+            matches_h = t_h.GetSubstructMatches(q_h, uniquify=False, useChirality=False, maxMatches=256)
+            for mh in matches_h:
+                if len(mh) != len(heavy_rd):
+                    continue
+                order = [-1] * n
+                ok_expand = True
+                for k_rd, k_t in enumerate(mh):
+                    i_rd = heavy_rd[k_rd]
+                    i_t = heavy_t[k_t]
+                    if len(h_nbrs_rd[i_rd]) != len(h_nbrs_t[i_t]):
+                        ok_expand = False
+                        break
+                    order[i_rd] = i_t
+                    for hr, ht in zip(h_nbrs_rd[i_rd], h_nbrs_t[i_t], strict=True):
+                        order[hr] = ht
+                if ok_expand and _verify_order(order, a_t):
+                    valid_orders.append(order)
+
+        # Fallback: full-atom isomorphism (handles H2, bridging/hypervalent H, or isolated atoms).
+        if not valid_orders:
+            q_skel = _build_plain_skel(z_rd, adj_rd)
+            t_skel = _build_plain_skel(z_t, a_t)
+            matches = t_skel.GetSubstructMatches(q_skel, uniquify=False, useChirality=False, maxMatches=64)
+            for m in matches:
+                cand = [int(x) for x in m]
+                if _verify_order(cand, a_t):
+                    valid_orders.append(cand)
+
+        if valid_orders:
+            return min(valid_orders, key=_score_order)
+    return None
+
+
+def compute_kekule_be_matrix(
+    z: np.ndarray,
+    coords_ang: np.ndarray | None = None,
+    adj: np.ndarray | None = None,
+    charge: int | float = 0,
+    uhf: int = 0,
+    smiles: str | None = None,
+    inchi: str | None = None,
+    *,
+    covalent_scale: float = 1.25,
+) -> tuple[np.ndarray, str]:
+    """Compute an exact Kekulé + open-shell Dugundji-Ugi BE matrix and its provenance tag.
+
+    Returns ``(B_float32, source_tag)`` where ``source_tag`` is one of:
+    ``"rdkit_inchi"``, ``"rdkit_smiles"``, ``"rdkit_determine_bonds"``,
+    ``"graph_valence_fallback"``, ``"single_atom"``, ``"empty"``, or ``"legacy_fractional_charge"``.
+    Never assumes SMILES/InChI atom ordering matches XYZ ordering: always maps via verified
+    explicit-H graph isomorphism (``GetSubstructMatches``) and prefers shorter 3D bonds for
+    higher bond orders when symmetric automorphisms exist.
+    """
+    z_arr = np.asarray(z, dtype=np.int32).ravel()
+    n = int(len(z_arr))
+    if n == 0:
+        return np.zeros((0, 0), dtype=np.float32), "empty"
+
+    chg_f = float(charge)
+    chg_i = int(round(chg_f))
+    uhf_i = max(0, int(uhf))
+
+    pos: np.ndarray | None = None
+    dmat: np.ndarray | None = None
+    if coords_ang is not None:
+        pos = np.asarray(coords_ang, dtype=np.float64).reshape(n, 3)
+        if bool(np.all(np.isfinite(pos))):
+            dmat = pairwise_distances(pos)
+
+    if adj is not None:
+        adj_base = (np.asarray(adj) > 0).copy()
+        if adj_base.shape != (n, n):
+            raise ValueError(f"adj shape {adj_base.shape} does not match len(z)={n}")
+        adj_base = adj_base | adj_base.T
+        np.fill_diagonal(adj_base, False)
+        adj_candidates = [adj_base]
+        adj_explicit = True
+    elif pos is not None:
+        adj_base = covalent_adjacency(z_arr, pos, scale=covalent_scale)
+        adj_candidates = [adj_base] + [
+            covalent_adjacency(z_arr, pos, scale=sc)
+            for sc in _KEKULE_SCALE_PROBES
+            if abs(sc - float(covalent_scale)) > 1.0e-6
+        ]
+        adj_explicit = False
+    elif n == 1:
+        adj_base = np.zeros((1, 1), dtype=bool)
+        adj_candidates = [adj_base]
+        adj_explicit = False
+    else:
+        raise ValueError("Either coords_ang or adj must be provided to compute_kekule_be_matrix")
+
+    if abs(chg_f - chg_i) > 1.0e-6:
+        b_leg = approximate_be_from_graph(
+            z_arr, adj_base, charge=chg_f, uhf=uhf_i, allow_legacy_binary=True
+        )
+        return b_leg.astype(np.float32), "legacy_fractional_charge"
+
+    if n == 1:
+        diag0 = valence_electrons(int(z_arr[0])) - chg_i
+        if 0 <= diag0 <= 8:
+            return np.array([[float(diag0)]], dtype=np.float32), "single_atom"
+        b_fb = _infer_kekule_be_from_graph(z_arr, adj_base, pos, chg_i, uhf_i)
+        return b_fb.astype(np.float32), "graph_valence_fallback"
+
+    target_e = sum(valence_electrons(int(zi)) for zi in z_arr.tolist()) - chg_i
+    parity_possible = (target_e >= 0) and ((target_e % 2) == (uhf_i % 2))
+    best_fallback: tuple[tuple[int, float, int], np.ndarray, str] | None = None
+
+    def _consider(b_cand: np.ndarray, tag: str, priority: int) -> bool:
+        nonlocal best_fallback
+        if not is_valid_integer_be_matrix(z_arr, b_cand, charge=chg_i):
+            return False
+        diag = np.rint(np.diag(b_cand)).astype(np.int64)
+        n_odd = int(np.sum(diag % 2))
+        if parity_possible and (n_odd % 2 != uhf_i % 2):
+            return False
+        odd_gap = abs(n_odd - uhf_i) if parity_possible else 0
+        bl_sc = _bond_length_consistency_score(z_arr, b_cand, dmat)
+        rank = (odd_gap, -round(bl_sc, 9), priority)
+        if best_fallback is None or rank < best_fallback[0]:
+            best_fallback = (rank, b_cand.astype(np.float32, copy=True), tag)
+        return odd_gap == 0
+
+    try:
+        from rdkit import Chem, RDLogger
+
+        RDLogger.DisableLog("rdApp.*")
+        has_rdkit = True
+    except Exception:
+        Chem = None  # type: ignore[assignment]
+        has_rdkit = False
+
+    if has_rdkit and Chem is not None:
+        # Strategies 1 & 2: Explicit InChI / SMILES parsed with explicit Hs and verified isomorphism.
+        # When both are provided and valid with exact odd-diagonal count, bond-length consistency
+        # breaks resonance-form ties (with InChI preferred on exact tie).
+        rdkit_string_specs: list[tuple[str, str, int]] = []
+        if inchi and str(inchi).strip():
+            rdkit_string_specs.append(("inchi", str(inchi).strip(), 0))
+        if smiles and str(smiles).strip():
+            rdkit_string_specs.append(("smiles", str(smiles).strip(), 1))
+
+        got_exact_from_str = False
+        for kind, raw_str, prio in rdkit_string_specs:
+            try:
+                mol = None
+                if kind == "inchi":
+                    try:
+                        mol = Chem.MolFromInchi(raw_str, sanitize=True, removeHs=False)
+                    except TypeError:
+                        mol = Chem.MolFromInchi(raw_str)
+                    tag = "rdkit_inchi"
+                else:
+                    params = Chem.SmilesParserParams()
+                    params.removeHs = False
+                    params.sanitize = True
+                    mol = Chem.MolFromSmiles(raw_str, params)
+                    tag = "rdkit_smiles"
+                if mol is None:
+                    continue
+                mol = _rdkit_ensure_explicit_hs(mol, allow_add=True)
+                mol = _rdkit_kekulize_copy(mol)
+                if int(mol.GetNumAtoms()) != n:
+                    continue
+                b_rd = be_matrix_from_rdkit_mol(
+                    mol,
+                    chg_i,
+                    uhf_i,
+                    strict_parity=parity_possible,
+                    require_exact_radicals=parity_possible,
+                )
+                b_rd_int = np.rint(b_rd).astype(np.int64)
+                order = _map_rdkit_mol_to_target(mol, b_rd_int, z_arr, adj_candidates, dmat)
+                if order is None:
+                    continue
+                inv = np.argsort(np.asarray(order, dtype=np.int64))
+                b_mapped = b_rd[np.ix_(inv, inv)]
+                if _consider(b_mapped, tag, prio):
+                    got_exact_from_str = True
+            except Exception:
+                continue
+
+        if got_exact_from_str and best_fallback is not None:
+            return best_fallback[1], best_fallback[2]
+
+        # Strategy 3: rdDetermineBonds from 3D XYZ coordinates (preserves exact XYZ atom order).
+        if pos is not None and parity_possible:
+            try:
+                from rdkit.Chem import rdDetermineBonds
+            except Exception:
+                rdDetermineBonds = None  # type: ignore[assignment]
+
+            if rdDetermineBonds is not None and all(int(zi) in Z_TO_SYMBOL for zi in z_arr.tolist()):
+                xyz_lines = [str(n), ""] + [
+                    f"{Z_TO_SYMBOL[int(zi)]} {float(pos[i, 0]):.8f} {float(pos[i, 1]):.8f} {float(pos[i, 2]):.8f}"
+                    for i, zi in enumerate(z_arr.tolist())
+                ]
+                xyz_block = "\n".join(xyz_lines) + "\n"
+
+                def _same_adj(m_chk: Any) -> bool:
+                    a_m = np.zeros((n, n), dtype=bool)
+                    for bd in m_chk.GetBonds():
+                        u_i, v_i = int(bd.GetBeginAtomIdx()), int(bd.GetEndAtomIdx())
+                        a_m[u_i, v_i] = True
+                        a_m[v_i, u_i] = True
+                    return bool(np.array_equal(a_m, adj_base))
+
+                def _try_db_mol(m_in: Any, *, mode: str, allow_charged: bool) -> bool:
+                    if m_in is None:
+                        return False
+                    if mode == "bonds":
+                        try:
+                            rdDetermineBonds.DetermineBonds(
+                                m_in, charge=chg_i, allowChargedFragments=allow_charged
+                            )
+                        except TypeError:
+                            if not allow_charged:
+                                return False
+                            rdDetermineBonds.DetermineBonds(m_in, charge=chg_i)
+                    else:
+                        rw = Chem.RWMol(m_in)
+                        for i in range(n):
+                            for j in range(i + 1, n):
+                                if bool(adj_base[i, j]):
+                                    rw.AddBond(i, j, Chem.BondType.SINGLE)
+                        m_in = rw.GetMol()
+                        m_in.UpdatePropertyCache(strict=False)
+                        try:
+                            rdDetermineBonds.DetermineBondOrders(
+                                m_in, charge=chg_i, allowChargedFragments=allow_charged
+                            )
+                        except TypeError:
+                            if not allow_charged:
+                                return False
+                            rdDetermineBonds.DetermineBondOrders(m_in, charge=chg_i)
+                    if adj_explicit and not _same_adj(m_in):
+                        return False
+                    b_db = be_matrix_from_rdkit_mol(m_in, chg_i, uhf_i, strict_parity=True)
+                    return _consider(b_db, "rdkit_determine_bonds", 2)
+
+                db_attempts = [
+                    ("orders", True),
+                    ("bonds", True),
+                    ("orders", False),
+                    ("bonds", False),
+                ]
+                for mode, allow_chg in db_attempts:
+                    try:
+                        m_xyz = Chem.MolFromXYZBlock(xyz_block)
+                        if _try_db_mol(m_xyz, mode=mode, allow_charged=allow_chg):
+                            assert best_fallback is not None
+                            return best_fallback[1], best_fallback[2]
+                    except Exception:
+                        continue
+
+    # Strategy 4: Deterministic pure-NumPy/Python bond-order promotion + radical/charge placement.
+    b_graph = _infer_kekule_be_from_graph(z_arr, adj_base, pos, chg_i, uhf_i)
+    _consider(b_graph, "graph_valence_fallback", 3)
+    if best_fallback is not None:
+        return best_fallback[1], best_fallback[2]
+
+    # Ultimate fallback (only reached if e.g. severely clashing graph makes sum(off) > target_e).
+    return b_graph.astype(np.float32), "graph_valence_fallback"
+
+
 def approximate_be_from_graph(
     z: np.ndarray,
     adj: np.ndarray,
     *,
     charge: float = 0.0,
     uhf: int = 0,
+    coords_ang: np.ndarray | None = None,
+    allow_legacy_binary: bool = False,
 ) -> np.ndarray:
-    """Symmetric conserved BE matrix from covalent adjacency with exact valence-electron sum."""
+    """Symmetric conserved BE matrix from covalent adjacency with exact valence-electron sum.
+
+    By default (``allow_legacy_binary=False``), performs deterministic integer Kekulé bond-order
+    promotion and formal-charge/radical placement (no fractional ``-q/n_heavy`` diagonal smearing
+    and no fake odd diagonals from dropped π-bonds). Set ``allow_legacy_binary=True`` to reproduce
+    the legacy binary ``{0, 1}`` approximation (used only for non-integer charges or regression tests).
+    """
     z_arr = np.asarray(z, dtype=np.int32)
     n = len(z_arr)
+    chg_f = float(charge)
+    chg_i = int(round(chg_f))
+    if (not allow_legacy_binary) and abs(chg_f - chg_i) <= 1.0e-6:
+        b_int = _infer_kekule_be_from_graph(
+            z_arr, np.asarray(adj) > 0, coords_ang, chg_i, max(0, int(uhf))
+        )
+        return b_int.astype(np.float64)
+
     a = (np.asarray(adj) > 0).astype(np.float64)
     np.fill_diagonal(a, 0.0)
     b_mat = 0.5 * (a + a.T)
@@ -279,7 +1357,7 @@ def approximate_be_from_graph(
     for i in range(n):
         ve = float(VALENCE_ELECTRONS.get(int(z_arr[i]), 4))
         diag[i] = max(0.0, ve - float(b_mat[i].sum()))
-    target_e = sum(float(VALENCE_ELECTRONS.get(int(zi), 4)) for zi in z_arr) - float(charge)
+    target_e = sum(float(VALENCE_ELECTRONS.get(int(zi), 4)) for zi in z_arr) - chg_f
     delta_e = target_e - float(b_mat.sum() + diag.sum())
     if abs(delta_e) > 1.0e-9 and n > 0:
         heavy = np.where(z_arr > 1)[0]

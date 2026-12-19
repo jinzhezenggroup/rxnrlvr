@@ -27,8 +27,10 @@ from rxnrlvr.geometry import (
     approximate_be_from_graph,
     canonical_graph_key,
     center_coords,
+    compute_kekule_be_matrix,
     covalent_adjacency,
     idpp_midpoint,
+    is_valid_integer_be_matrix,
     kabsch_align,
     map_endpoints_wl,
     min_interatomic_distance,
@@ -90,6 +92,8 @@ _TARGET_METADATA_PREFIXES: tuple[str, ...] = (
     "_adj_p",
     "_adj_ts",
     "b_p",
+    "pinchi",
+    "psmi",
 )
 
 
@@ -321,7 +325,12 @@ class ReactionRecord:
     def reactant_mol(self) -> MoleculeInput:
         return MoleculeInput(self.atomic_numbers, self.r_coords_ang, self.charge, self.uhf)
 
-    def ensure_reactant_metadata(self, *, covalent_scale: float = 1.25) -> None:
+    def ensure_reactant_metadata(
+        self,
+        *,
+        covalent_scale: float = 1.25,
+        force_recompute_be: bool = False,
+    ) -> None:
         self.charge, self.uhf = _validate_explicit_electronic_state(
             self.charge, self.uhf, context=f"ReactionRecord({self.reaction_id!r})"
         )
@@ -342,10 +351,30 @@ class ReactionRecord:
                 dataset=self.dataset,
                 formula=self.formula,
             )
-        if self.b_r is None:
-            self.b_r = approximate_be_from_graph(
-                self.atomic_numbers, adj_r, charge=self.charge, uhf=self.uhf
-            ).astype(np.float32)
+        existing_src = str(self.metadata.get("b_r_source", "")).strip()
+        need_be = bool(force_recompute_be) or (self.b_r is None)
+        if (not need_be) and self.b_r is not None and existing_src != "precomputed_t1x":
+            if not is_valid_integer_be_matrix(self.atomic_numbers, self.b_r, charge=self.charge):
+                need_be = True
+        if need_be:
+            smiles_raw = self.metadata.get("rsmi") or self.metadata.get("smiles")
+            inchi_raw = self.metadata.get("rinchi") or self.metadata.get("inchi")
+            smiles_r = str(smiles_raw).strip() if smiles_raw is not None else None
+            inchi_r = str(inchi_raw).strip() if inchi_raw is not None else None
+            b_kek, b_src = compute_kekule_be_matrix(
+                self.atomic_numbers,
+                coords_ang=self.r_coords_ang,
+                adj=None,
+                charge=self.charge,
+                uhf=self.uhf,
+                smiles=smiles_r or None,
+                inchi=inchi_r or None,
+                covalent_scale=covalent_scale,
+            )
+            self.b_r = b_kek.astype(np.float32)
+            self.metadata["b_r_source"] = b_src
+        elif not existing_src:
+            self.metadata["b_r_source"] = "precomputed_exact"
 
     @property
     def midpoint_ang(self) -> np.ndarray:
@@ -622,6 +651,7 @@ def load_t1x_m0_records(
                 mechanism_class=str(formulas[idx]),
                 formula=str(formulas[idx]),
                 parent_group=str(parent_ids[idx]),
+                metadata={"b_r_source": "precomputed_t1x"},
             )
             rec.ensure_reactant_metadata()
             records.append(rec)
@@ -752,9 +782,12 @@ def load_bh9_refdata_unimolecular(
             else None
         )
 
-        adj_p = covalent_adjacency(zr, p_al, scale=covalent_scale)
-        b_r = approximate_be_from_graph(zr, adj_r, charge=chg_r, uhf=uhf_r).astype(np.float32)
-        b_p = approximate_be_from_graph(zr, adj_p, charge=chg_r, uhf=uhf_r).astype(np.float32)
+        b_r, b_r_src = compute_kekule_be_matrix(
+            zr, coords_ang=r_c, adj=None, charge=chg_r, uhf=uhf_r, covalent_scale=covalent_scale
+        )
+        b_p, b_p_src = compute_kekule_be_matrix(
+            zr, coords_ang=p_al, adj=None, charge=chg_r, uhf=uhf_r, covalent_scale=covalent_scale
+        )
         rec = ReactionRecord(
             reaction_id=ts_name,
             dataset="BH9_refdata",
@@ -762,8 +795,8 @@ def load_bh9_refdata_unimolecular(
             r_coords_ang=r_c,
             p_coords_ang=p_al,
             ts_coords_ang=ts_al,
-            b_r=b_r,
-            b_p=b_p,
+            b_r=b_r.astype(np.float32),
+            b_p=b_p.astype(np.float32),
             charge=chg_r,
             uhf=uhf_r,
             ref_barrier_fwd_kcal=bar_fwd,
@@ -776,7 +809,7 @@ def load_bh9_refdata_unimolecular(
                 dataset="BH9_refdata",
                 taxonomy=family_taxonomy,
             ),
-            metadata={"stoich_n_reactants": 1},
+            metadata={"stoich_n_reactants": 1, "b_r_source": b_r_src, "b_p_source": b_p_src},
         )
         rec.ensure_reactant_metadata(covalent_scale=covalent_scale)
         records.append(rec)
@@ -1074,7 +1107,12 @@ def load_cyclo70_refdata(
             else None
         )
         adj_r = covalent_adjacency(zp, r_c, scale=covalent_scale)
-        adj_p = covalent_adjacency(zp, p_al, scale=covalent_scale)
+        b_r, b_r_src = compute_kekule_be_matrix(
+            zp, coords_ang=r_c, adj=None, charge=chg_ts, uhf=uhf_ts, covalent_scale=covalent_scale
+        )
+        b_p, b_p_src = compute_kekule_be_matrix(
+            zp, coords_ang=p_al, adj=None, charge=chg_ts, uhf=uhf_ts, covalent_scale=covalent_scale
+        )
         rec = ReactionRecord(
             reaction_id=f"CYCLO70::{ts_name}",
             dataset="CYCLO70_refdata",
@@ -1082,8 +1120,8 @@ def load_cyclo70_refdata(
             r_coords_ang=r_c,
             p_coords_ang=p_al,
             ts_coords_ang=ts_al,
-            b_r=approximate_be_from_graph(zp, adj_r, charge=chg_ts, uhf=uhf_ts).astype(np.float32),
-            b_p=approximate_be_from_graph(zp, adj_p, charge=chg_ts, uhf=uhf_ts).astype(np.float32),
+            b_r=b_r.astype(np.float32),
+            b_p=b_p.astype(np.float32),
             charge=chg_ts,
             uhf=uhf_ts,
             ref_barrier_fwd_kcal=bar_fwd,
@@ -1091,7 +1129,12 @@ def load_cyclo70_refdata(
             mechanism_class=mech_cls,
             n_components_r=count_connected_components(adj_r),
             reaction_family=mech_cls,
-            metadata={"stoich_n_reactants": 1, "product_aligned_reactant": False},
+            metadata={
+                "stoich_n_reactants": 1,
+                "product_aligned_reactant": False,
+                "b_r_source": b_r_src,
+                "b_p_source": b_p_src,
+            },
         )
         rec.ensure_reactant_metadata(covalent_scale=covalent_scale)
         records.append(rec)
@@ -2006,6 +2049,9 @@ def save_records_npz(
         "quarantine_reasons": np.array([r.quarantine_reason for r in records], dtype=object),
         "single_ended_firewall": np.array(bool(single_ended_only), dtype=bool),
     }
+    b_r_sources = [str(r.metadata.get("b_r_source", "")) for r in records]
+    if any(b_r_sources):
+        payload["b_r_sources"] = np.array(b_r_sources, dtype=object)
 
     if not single_ended_only:
         has_p = np.array([r.p_coords_ang is not None for r in records], dtype=bool)
@@ -2139,6 +2185,7 @@ def load_records_npz(
         reaction_families = d["reaction_families"] if "reaction_families" in files else None
         quarantined_arr = d["quarantined"] if "quarantined" in files else None
         quarantine_reasons = d["quarantine_reasons"] if "quarantine_reasons" in files else None
+        b_r_sources = d["b_r_sources"] if "b_r_sources" in files else None
 
         # Target-side arrays: NEVER read when include_targets=False or require_single_ended=True
         bar_fwd = None
@@ -2216,6 +2263,7 @@ def load_records_npz(
             reaction_family=str(reaction_families[i]) if reaction_families is not None else "",
             quarantined=quar,
             quarantine_reason=q_reason,
+            metadata=({"b_r_source": str(b_r_sources[i])} if (b_r_sources is not None and str(b_r_sources[i])) else {}),
         )
         records.append(rec)
     return records
