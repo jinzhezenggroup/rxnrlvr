@@ -607,7 +607,9 @@ def test_final_hessian_on_fail_skips_wasted_hessian() -> None:
 
 
 def test_verify_endpoint_hessians_false_and_rerouted_certification() -> None:
-    rec, base_ora, step = _make_step(seed=0, pert=0.01)
+    # Match test_v3_dft_and_certify.py:262 (unperturbed TS; make_synthetic_dataset(seed=0) is nearly
+    # planar with signed volume ~0.036 A^3, so unaligned Gaussian jitter leaves a tiny flat torsion).
+    rec, base_ora, step = _make_step(seed=0, pert=0.0)
     cert = certify_step_full_dft(base_ora, step, max_prfo_steps=20, irc_steps=20, verify_endpoint_hessians=False)
     assert cert.passed_full_certification is True
     assert cert.failure_reason is None
@@ -763,16 +765,31 @@ def test_geometric_tric_engine_adapter_contract_and_budget(monkeypatch: pytest.M
 
 def test_geometric_tric_real_smoke_if_installed() -> None:
     pytest.importorskip("geometric")
-    rec, base_ora, step = _make_step(seed=0, pert=0.02)
+    # Strongly non-planar 4-atom H-transfer saddle (matches test_v3_saddle_and_mode.py convention)
+    # so all 6 pairwise distances span the 6 internal DoFs with strictly positive nu2 (no near-planar
+    # degenerate torsion from make_synthetic_dataset).
+    z = np.array([6, 1, 8, 9], dtype=np.int32)
+    r = np.array(
+        [[-1.50, 0.00, 0.00], [-0.45, 0.45, 0.25], [1.45, 0.05, -0.10], [-2.10, -1.05, 0.85]],
+        dtype=np.float64,
+    )
+    p = np.array(
+        [[-1.55, -0.02, 0.02], [0.52, 0.35, -0.15], [1.42, 0.04, -0.06], [-2.15, -1.08, 0.88]],
+        dtype=np.float64,
+    )
+    ts = 0.5 * (r + p)
+    rng = np.random.default_rng(19)
+    ts_pert = ts + rng.normal(0.0, 0.02, size=ts.shape)
+    base_ora = HarmonicSaddleMockOracle(r, ts, p, barrier_eh=0.04, k_perp_eh_bohr2=0.35)
     an_ora = _AnalyticWrapperOracle(base_ora)
     res, _ = _geometric_tric_optimize_saddle(
         an_ora,  # type: ignore[arg-type]
-        MoleculeInput(rec.atomic_numbers, step.ts_coords_ang, charge=0.0, uhf=0),
+        MoleculeInput(z, ts_pert, charge=0.0, uhf=1),
         hessian_method="analytic",
         max_steps=30,
         final_hessian_on_fail=False,
     )
-    assert res.converged is True and res.is_index1_saddle is True
+    assert res.converged is True and res.is_index1_saddle is True and res.nu2_cm1 > 20.0
     assert an_ora.n_hessian_calls == 2
 
 
