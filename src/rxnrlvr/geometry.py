@@ -807,16 +807,9 @@ def _rdkit_kekulize_copy(mol: Any) -> Any:
     from rdkit import Chem
 
     work = Chem.Mol(mol)
-    if not work.GetRingInfo().IsInitialized():
+    if any(b.GetIsAromatic() or b.GetBondType() == Chem.BondType.AROMATIC for b in work.GetBonds()):
         Chem.GetSymmSSSR(work)
-    if any(b.GetIsAromatic() for b in work.GetBonds()):
         Chem.Kekulize(work, clearAromaticFlags=True)
-    else:
-        try:
-            Chem.Kekulize(work, clearAromaticFlags=True)
-        except Exception:
-            if any(b.GetIsAromatic() for b in work.GetBonds()):
-                raise
     return work
 
 
@@ -1238,7 +1231,7 @@ def compute_kekule_be_matrix(
                 b_mapped = b_rd[np.ix_(inv, inv)]
                 if _consider(b_mapped, tag, prio):
                     got_exact_from_str = True
-            except Exception:
+            except (ValueError, RuntimeError, TypeError):
                 continue
 
         if got_exact_from_str and best_fallback is not None:
@@ -1299,19 +1292,19 @@ def compute_kekule_be_matrix(
                     b_db = be_matrix_from_rdkit_mol(m_in, chg_i, uhf_i, strict_parity=True)
                     return _consider(b_db, "rdkit_determine_bonds", 2)
 
-                db_attempts = [
-                    ("orders", True),
-                    ("bonds", True),
-                    ("orders", False),
-                    ("bonds", False),
-                ]
+                if target_e % 2 == 1:
+                    db_attempts = [("orders", False), ("bonds", False)]
+                elif uhf_i > 0:
+                    db_attempts = [("orders", False), ("bonds", False), ("orders", True), ("bonds", True)]
+                else:
+                    db_attempts = [("orders", True), ("bonds", True), ("orders", False), ("bonds", False)]
                 for mode, allow_chg in db_attempts:
                     try:
                         m_xyz = Chem.MolFromXYZBlock(xyz_block)
                         if _try_db_mol(m_xyz, mode=mode, allow_charged=allow_chg):
                             assert best_fallback is not None
                             return best_fallback[1], best_fallback[2]
-                    except Exception:
+                    except (ValueError, RuntimeError, TypeError):
                         continue
 
     # Strategy 4: Deterministic pure-NumPy/Python bond-order promotion + radical/charge placement.
