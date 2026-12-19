@@ -1,0 +1,489 @@
+{
+  "schema": "rxnrlvr-gate-g2-ledger/v3",
+  "issue": "#12 (Gate V3-G2)",
+  "milestone": "v3: Self-Improving Physical Search (A-F MDE)",
+  "created_utc": "2026-12-19T00:25:26Z",
+  "repo_commit": "0a8482f87135f807506d0e62233e0f1ca12a41e7",
+  "repo_commit_short": "0a8482f",
+  "gate_status": {
+    "track_a_verdict": "INCONCLUSIVE",
+    "track_a_formal_gate": "INCONCLUSIVE",
+    "track_a_unlocks_issue_13": false,
+    "track_b_verdict": "PIVOT_INIT",
+    "track_b_formal_gate": "PIVOT",
+    "track_b_unlocks_issue_13": false,
+    "verdicts_agree": false,
+    "verdict_divergence_flagged": true,
+    "divergence_note": "FIRST-CLASS FINDING — Cross-engine verdict divergence: Track A (gpu4pyscf)=INCONCLUSIVE vs Track B (generativeqc)=PIVOT_INIT. Do NOT hide either track; investigate functional, grid, Hessian, and convergence differences before unlocking #13.",
+    "unlocks_issue_13": false,
+    "issue_13_status": "SUSPENDED_BY_GATE_V3_G2",
+    "issue_13_quota_spent": 0,
+    "track_a_sole_non_pivot_reason": "D0_vs_A K=4 paired bootstrap 95% CI [-0.125, +0.125] exceeds +0.100 (delta_eq); all other trained arms vs A have upper bound <= +0.09375."
+  },
+  "jobs": {
+    "track_a_gpu4pyscf": {
+      "job_id": 7044,
+      "run_id": "rxnrlvr-v32-g4p-01",
+      "host": "node2",
+      "cuda_device": 1,
+      "cpus": 2,
+      "gpus": 1,
+      "commit": "0a8482f",
+      "state": "COMPLETED",
+      "exit_code": 0,
+      "retries": 0,
+      "started_cst": "2026-12-18 19:04:50 CST",
+      "ended_cst": "2026-12-19 07:56:40 CST",
+      "finished_utc": "2026-12-18T23:56:39Z",
+      "slurm_wall_hms": "12:51:50",
+      "slurm_wall_sec": 46310,
+      "script_gpu_sec": 46277.997137,
+      "gpu_hours_spent": 12.864,
+      "gpu_hours_cap": 18.0,
+      "cli_max_gpu_hours": 17.5,
+      "cpu_hours_spent": 25.73,
+      "method": "wb97x/def2-svp",
+      "hessian_method": "analytic",
+      "hessian_grid_response": true,
+      "engine_versions": {
+        "pyscf": "2.14.0",
+        "gpu4pyscf": "1.8.1",
+        "cupy": "14.2.0"
+      },
+      "rdkit_available": true,
+      "cross_fallback_allowed": false,
+      "calls_spent": 2882,
+      "calls_cap": 3200,
+      "n_hessian_calls": 205,
+      "n_hvp_calls": 0,
+      "n_cache_hits": 0,
+      "n_failures": 13,
+      "cold_call_sec": 18.080093,
+      "warm_call_sec_mean": 13.275269,
+      "candidates_in_prefix": 64,
+      "candidates_audited": 64,
+      "candidates_passed": 7,
+      "candidates_failed": 57,
+      "candidates_budget_exhausted": 0,
+      "pass_rate_of_audited": 0.1094,
+      "passed_ranks_and_natoms": [
+        {
+          "rank": 4,
+          "n_atoms": 13
+        },
+        {
+          "rank": 20,
+          "n_atoms": 12
+        },
+        {
+          "rank": 42,
+          "n_atoms": 14
+        },
+        {
+          "rank": 52,
+          "n_atoms": 10
+        },
+        {
+          "rank": 55,
+          "n_atoms": 10
+        },
+        {
+          "rank": 56,
+          "n_atoms": 12
+        },
+        {
+          "rank": 63,
+          "n_atoms": 13
+        }
+      ],
+      "failure_breakdown": {
+        "optts_non_converged": 47,
+        "endpoint_r_not_minimum": 4,
+        "ts_nu2_not_positive": 3,
+        "endpoint_p_not_minimum": 2,
+        "product_mismatch": 1
+      },
+      "disk_used": "15M"
+    },
+    "track_b_generativeqc": {
+      "job_id": 7045,
+      "run_id": "rxnrlvr-v32-gqc-01",
+      "host": "node2",
+      "cuda_device": 2,
+      "cpus": 2,
+      "gpus": 1,
+      "commit": "0a8482f",
+      "state": "COMPLETED",
+      "exit_code": 0,
+      "retries": 0,
+      "started_cst": "2026-12-18 20:06:18 CST",
+      "ended_cst": "2026-12-19 05:57:59 CST",
+      "finished_utc": "2026-12-18T21:57:58Z",
+      "slurm_wall_hms": "09:51:41",
+      "slurm_wall_sec": 35501,
+      "script_gpu_sec": 35475.714961,
+      "gpu_hours_spent": 9.861,
+      "gpu_hours_cap": 10.0,
+      "cli_max_gpu_hours": 9.8,
+      "cpu_hours_spent": 19.72,
+      "method": "pbe0-d3(bj)/def2-svp",
+      "hessian_method": "lanczos",
+      "lanczos_m": 10,
+      "engine_version": "0.1.0+cu129",
+      "executed_backends_seen": [
+        "cuda"
+      ],
+      "rdkit_available": false,
+      "cross_fallback_allowed": false,
+      "calls_spent": 3199,
+      "calls_cap_option_a": 7500,
+      "calls_cap_original": 3200,
+      "n_hessian_calls": 0,
+      "n_hvp_calls": 0,
+      "n_cache_hits": 3,
+      "n_failures": 0,
+      "cold_call_sec": 21.596306,
+      "warm_call_sec_mean": 11.086341,
+      "candidates_in_prefix": 64,
+      "candidates_audited": 28,
+      "candidates_passed": 6,
+      "candidates_failed": 22,
+      "candidates_budget_exhausted": 36,
+      "pass_rate_of_audited": 0.2143,
+      "failure_breakdown_of_28_audited": {
+        "optts_non_converged": 21,
+        "product_mismatch": 1
+      },
+      "budget_exhausted": true,
+      "stop_reason": "Clean stop upon reaching CLI max_gpu_hours=9.8 (Slurm wall 9.861 / 10.0 GPU-h); 3,199 calls spent (1 call below even the original 3,200 cap, well under Option A 7,500).",
+      "disk_used": "15M"
+    },
+    "dual_lock_decode": {
+      "mode": "cpu_only_local_on_n2",
+      "flags": [
+        "--require-lockfiles",
+        "--allow-partial-queue"
+      ],
+      "wall_sec": 4.0,
+      "ef_calls": 0,
+      "dft_calls": 0,
+      "decode_start_utc": "2026-12-19T00:18:01.861904Z",
+      "decoded_utc_track_a": "2026-12-19T00:18:02Z",
+      "decoded_utc_track_b": "2026-12-19T00:18:03Z",
+      "disk_used": "704K"
+    }
+  },
+  "dual_lock_and_sha256s": {
+    "verified_before_opening_mapping_key": true,
+    "decode_start_utc": "2026-12-19T00:18:01.861904Z",
+    "track_a_finished_before_decode": true,
+    "track_b_finished_before_decode": true,
+    "mapping_key_sidecar_verified": false,
+    "mapping_key_sidecar_note": "v3_1_arm_mapping_key.json had no .sha256 sidecar file; its SHA-256 matched docs/evidence/v3_1_export_summary.json verbatim. Both raw anonymous verdict .sha256 sidecars verified true.",
+    "n2_only_sealed_or_raw_artifacts": {
+      "v3_1_blind_dft_queue_anon.json": {
+        "path_n2": "/data/lhshen/rxnrlvr/runs/v3_1/blind_queue/v3_1_blind_dft_queue_anon.json",
+        "sha256": "7f0bcac7c62730f97486d921d02de722bc5002916d4456891f36e7f7802f84fe",
+        "size": "9.0M",
+        "committed_to_git": false
+      },
+      "v3_1_arm_mapping_key.json": {
+        "path_n2": "/data/lhshen/rxnrlvr/runs/v3_1/blind_queue/v3_1_arm_mapping_key.json",
+        "sha256": "de8fd57b596dc4fefc4d164a8007b3e041178d1eecacbfe7b785a10230f5c44a",
+        "size": "222K",
+        "committed_to_git": false
+      },
+      "v3_2_anon_verdicts_gpu4pyscf.json": {
+        "path_n2": "/data/lhshen/rxnrlvr/runs/v3_2_gpu4pyscf/v3_2_anon_verdicts_gpu4pyscf.json",
+        "sha256": "830325c89b6f0432733c69d99b6be931fd5145ec4652b5d74918bfa2e89f27d3",
+        "sidecar_lockfile_verified": true,
+        "finished_utc": "2026-12-18T23:56:39Z",
+        "n_verdicts": 64,
+        "n_missing_from_queue": 386,
+        "size": "531K",
+        "committed_to_git": false
+      },
+      "v3_2_anon_verdicts_generativeqc.json": {
+        "path_n2": "/data/lhshen/rxnrlvr/runs/v3_2_generativeqc/v3_2_anon_verdicts_generativeqc.json",
+        "sha256": "73ddf2a194f0b22b9e19222808d4d52145f1107a0279be132ff2525a66893b0a",
+        "sidecar_lockfile_verified": true,
+        "finished_utc": "2026-12-18T21:57:58Z",
+        "n_verdicts": 64,
+        "n_missing_from_queue": 386,
+        "size": "455K",
+        "committed_to_git": false
+      }
+    },
+    "archived_decoded_repo_files": {
+      "docs/evidence/v3_2_verdict_gpu4pyscf.json": {
+        "sha256": "34f8c8f15fb51c88ff220ff0a96dcad585badd00e1998c0dce9a153d9987d96d",
+        "bytes": 340457
+      },
+      "docs/evidence/v3_2_verdict_generativeqc.json": {
+        "sha256": "200b53fdc8864f981890b26196ed86cc3f2837da38a1433c1946b60142b6e654",
+        "bytes": 341040
+      },
+      "docs/evidence/v3_2_cross_engine_concordance.json": {
+        "sha256": "f02ac116299377017cb0eb2e4c779881fe8929542d9833ef1aa9f5a4eddb51e3",
+        "bytes": 14811
+      }
+    }
+  },
+  "pre_registered_parameters": {
+    "delta_eq": 0.1,
+    "n_boot": 10000,
+    "bootstrap_seed": 20261218,
+    "primary_k": 4,
+    "k_values": [
+      2,
+      4
+    ],
+    "n_parents_world_c": 32,
+    "queue_total_unique_candidates": 450,
+    "queue_total_raw_candidates": 558,
+    "dedup_rmsd_tol_ang": 0.05,
+    "priority_order": "(k_min_first_seen, gfn2_barrier_fwd_kcal, candidate_uuid)",
+    "max_candidates": 64,
+    "prefix_composition": "All 64 candidates have k_min_first_seen=1, gfn2_barrier_fwd_kcal <= 49.96 kcal/mol, covering 27/32 unique World C parents (SE_GAD has only 1/26 in prefix due to 110.7 kcal/mol median GFN2 barrier).",
+    "max_prfo_steps": 35,
+    "connectivity_steps": 48,
+    "connectivity_method": "bidirectional_endpoint_connectivity",
+    "ts_nu2_min_cm1": 0.0,
+    "min_imag_tol_cm1": 0.0,
+    "track_a_cap": {
+      "calls": 3200,
+      "gpu_hours": 18.0,
+      "cli_max_gpu_hours": 17.5
+    },
+    "track_b_option_a_cap": {
+      "calls": 7500,
+      "gpu_hours": 10.0,
+      "cli_max_gpu_hours": 9.8
+    },
+    "track_b_original_cap": {
+      "calls": 3200,
+      "gpu_hours": 10.0
+    }
+  },
+  "concordance_summary": {
+    "n_common_all": 64,
+    "n_common_audited": 28,
+    "n_common_budget_exhausted_a": 0,
+    "n_common_budget_exhausted_b": 36,
+    "confusion_matrix": {
+      "both_pass": 1,
+      "a_only_pass": 1,
+      "b_only_pass": 5,
+      "both_fail": 21
+    },
+    "raw_agreement_rate": 0.7857142857142857,
+    "cohens_kappa": 0.15999999999999978,
+    "shared_pass_candidate": {
+      "priority_rank": 20,
+      "candidate_uuid_prefix": "bdff4b18",
+      "reactant_id": "rdb7_rad_000031",
+      "n_atoms": 12,
+      "ts_kabsch_rmsd_ang": 0.010677947056566646,
+      "abs_d_nu1_cm1": 167.1017253351274,
+      "abs_d_barrier_fwd_kcal": 4.732474645161595,
+      "abs_d_barrier_rev_kcal": 3.3191983539142598,
+      "abs_d_reaction_energy_kcal": 1.4132762912473424
+    },
+    "speedup_gpu_sec_b_over_a_cross_functional": {
+      "track_a_cold_call_sec": 18.080093,
+      "track_b_cold_call_sec": 21.596306,
+      "cold_call_speedup_b_over_a": 0.8371845166483566,
+      "track_a_warm_call_sec_mean": 13.275269,
+      "track_b_warm_call_sec_mean": 11.086341,
+      "warm_call_speedup_b_over_a": 1.197443683177344,
+      "track_a_mean_gpu_sec_per_common_candidate": 849.8396196071428,
+      "track_b_mean_gpu_sec_per_common_candidate": 1266.9898200357143,
+      "per_candidate_speedup_b_over_a": 0.6707548917663658,
+      "track_a_mean_gpu_sec_per_shared_pass": 670.704893,
+      "track_b_mean_gpu_sec_per_shared_pass": 784.941614,
+      "per_shared_pass_speedup_b_over_a": 0.8544646901597448
+    }
+  },
+  "milestone_v3_cumulative_budget_ledger": {
+    "source_caps": "GitHub issue #9 Milestone v3 master budget table",
+    "by_issue": {
+      "issue_10_v3_0_g0": {
+        "status": "CLOSED_PASS",
+        "online_ef_spent": 89,
+        "online_ef_cap": 7446,
+        "track_a_dft_spent": 256,
+        "track_a_dft_cap": 430,
+        "track_b_dft_spent": 381,
+        "track_b_dft_cap_orig": 430,
+        "track_b_dft_cap_option_a": 430,
+        "gpu_hours_main_spent": 0.579,
+        "gpu_hours_main_cap": 4.0,
+        "gpu_hours_track_b_spent": 0.397,
+        "gpu_hours_track_b_cap": 2.0,
+        "cpu_hours_spent_upper_bound_incl_queue_wait": 46.87,
+        "cpu_hours_spent_queue_adjusted_est": 37.81,
+        "cpu_hours_cap": 40.0,
+        "cpu_hours_note": "sacct disabled on n2. Strict upper bound (46.87 CPU-h) sums cpus * (max(scheduler.EndTime, exit-code mtime, output.log mtime) - submitted_at) across all 15 v30 jobs 7000-7018, incl. 7014 timeout (1201.1s * 32 = 10.677 CPU-h) and 7011 cancel (603.3s * 64 = 10.725 CPU-h). Subtracting the two verified GPU-queue waits (7012 logged wall=457.49s vs 1063.4s -> -1.341 CPU-h; 7009 gpu_sec=27.1s queued behind 7005 -> -7.719 CPU-h) yields ~37.81 CPU-h.",
+        "disk_used": "4.4M (runs/v3_0_pilot) + 200K (frozen_v3); /data/lhshen/rxnrlvr total was 262M incl. v2/external",
+        "disk_cap_new": "2 GiB"
+      },
+      "issue_11_v3_1_g1": {
+        "status": "COMPLETED_PASS",
+        "online_ef_spent": 304059,
+        "online_ef_cap": 305000,
+        "online_ef_breakdown": {
+          "train_5_online_arms": 224673,
+          "dev_curve": 11231,
+          "fixed_x0": 2217,
+          "world_c_9_arms": 65938
+        },
+        "track_a_dft_spent": 0,
+        "track_a_dft_cap": 0,
+        "track_b_dft_spent": 0,
+        "track_b_dft_cap_orig": 0,
+        "track_b_dft_cap_option_a": 0,
+        "gpu_hours_main_spent": 0.48,
+        "gpu_hours_main_cap": 22.0,
+        "gpu_hours_track_b_spent": 0.0,
+        "gpu_hours_track_b_cap": 0.0,
+        "cpu_hours_spent": 10.63,
+        "cpu_hours_cap": 360.0,
+        "disk_used": "245M (runs/v3_1)",
+        "disk_cap_new": "5 GiB"
+      },
+      "issue_12_v3_2_g2": {
+        "status": "COMPLETED_DIVERGENT_NO_UNLOCK",
+        "online_ef_spent": 0,
+        "online_ef_cap": 0,
+        "track_a_dft_spent": 2882,
+        "track_a_dft_cap": 3200,
+        "track_b_dft_spent": 3199,
+        "track_b_dft_cap_orig": 3200,
+        "track_b_dft_cap_option_a": 7500,
+        "gpu_hours_main_spent": 12.864,
+        "gpu_hours_main_cap": 18.0,
+        "gpu_hours_track_b_spent": 9.861,
+        "gpu_hours_track_b_cap": 10.0,
+        "cpu_hours_spent": 45.45,
+        "cpu_hours_cap": 60.0,
+        "disk_used": "30.7M (15M v3_2_gpu4pyscf + 15M v3_2_generativeqc + 704K v3_2_decoded)",
+        "disk_cap_new": "2 GiB"
+      },
+      "issue_13_v3_3_g3": {
+        "status": "SUSPENDED_BY_GATE_V3_G2",
+        "online_ef_spent": 0,
+        "online_ef_cap": 25000,
+        "track_a_dft_spent": 0,
+        "track_a_dft_cap": 600,
+        "track_b_dft_spent": 0,
+        "track_b_dft_cap_orig": 600,
+        "track_b_dft_cap_option_a": 600,
+        "gpu_hours_main_spent": 0.0,
+        "gpu_hours_main_cap": 4.0,
+        "gpu_hours_track_b_spent": 0.0,
+        "gpu_hours_track_b_cap": 2.0,
+        "cpu_hours_spent": 0.0,
+        "cpu_hours_cap": 40.0,
+        "disk_used": "0",
+        "disk_cap_new": "1 GiB"
+      }
+    },
+    "cumulative_totals": {
+      "online_ef": {
+        "spent": 304148,
+        "cap": 337446,
+        "remaining": 33298,
+        "pct_used": 90.13,
+        "within_cap": true
+      },
+      "track_a_dft_gpu4pyscf": {
+        "spent": 3138,
+        "cap": 4230,
+        "remaining": 1092,
+        "pct_used": 74.18,
+        "within_cap": true
+      },
+      "track_b_dft_generativeqc": {
+        "spent": 3580,
+        "cap_original": 4230,
+        "remaining_original": 650,
+        "pct_used_original": 84.63,
+        "within_cap_original": true,
+        "cap_option_a": 8530,
+        "remaining_option_a": 4950,
+        "pct_used_option_a": 41.97,
+        "within_cap_option_a": true
+      },
+      "combined_dft_calls_both_tracks": 6718,
+      "gpu_hours_main": {
+        "spent": 13.923,
+        "cap": 48.0,
+        "remaining": 34.077,
+        "pct_used": 29.01,
+        "within_cap": true
+      },
+      "gpu_hours_track_b": {
+        "spent": 10.258,
+        "cap": 14.0,
+        "remaining": 3.742,
+        "pct_used": 73.27,
+        "within_cap": true
+      },
+      "gpu_hours_combined": {
+        "spent": 24.181,
+        "cap": 62.0,
+        "remaining": 37.819,
+        "pct_used": 39.0,
+        "within_cap": true
+      },
+      "cpu_hours": {
+        "spent_upper_bound_incl_v30_queue_wait": 102.95,
+        "spent_queue_adjusted_est": 93.89,
+        "cap": 500.0,
+        "remaining_upper_bound": 397.05,
+        "remaining_queue_adjusted_est": 406.11,
+        "pct_used_upper_bound": 20.59,
+        "pct_used_queue_adjusted_est": 18.78,
+        "within_cap": true,
+        "sacct_disabled": true
+      },
+      "disk_n2": {
+        "path": "/data/lhshen/rxnrlvr",
+        "v3_new_runs_approx": "280M (4.4M v3_0_pilot + 200K frozen_v3 + 245M v3_1 + 30.7M v3_2)",
+        "cap_gib": 10.0,
+        "within_cap": true,
+        "note": "Total 537M includes historical v2 runs (~110M), external/ (138M), frozen/ (4.3M), repo/ (4.3M), staging_test/ (2.8M). Separate conda env /data/lhshen/envs is 4.1G.",
+        "apparent_bytes": 539779491,
+        "du_sh_allocated": "537M",
+        "apparent_gib": 0.503,
+        "allocated_gib_approx": 0.524
+      }
+    }
+  },
+  "key_findings": [
+    {
+      "id": "F1_gfn2_to_dft_prfo_non_convergence",
+      "title": "GFN2-xTB to hybrid-DFT P-RFO non-convergence dominates both tracks",
+      "detail": "At max_prfo_steps=35 initialized directly from GFN2-xTB TS geometries, optts_non_converged accounted for 47/64 (73.4%) on Track A (GPU4PySCF wB97X/def2-SVP) and 21/28 (75.0%) on Track B (GenerativeQC PBE0-D3(BJ)/def2-SVP). Four of the six cross-engine disagreements on the 28 common candidates (r=1, 17, 18 A-fail/B-pass; r=4 B-fail/A-pass) also stem from P-RFO convergence."
+    },
+    {
+      "id": "F2_lanczos_cauchy_interlacing_masking",
+      "title": "Lanczos m=10 Cauchy interlacing masks weak and second imaginary modes",
+      "detail": "On the 28 commonly audited candidates, raw agreement is 22/28 (78.6%) with Cohen's kappa=0.160 (both_pass=1, a_only=1, b_only=5, both_fail=21). Track B Lanczos m=10 overestimates nu2 by roughly +200 to +400 cm^-1 relative to Track A analytic Hessian, reporting +233 to +549 cm^-1 on 5 candidates with nu2 < 0 on Track A (r=2: -102.8, r=12: -31.0, r=13: -76.9, r=17: -807.5, r=27: -16.5 cm^-1), and accepting 2 endpoint soft-mode rejections (r=0: -53.2 vs +212.7; r=7: -92.4 vs +265.5 cm^-1; functional/PES differences may also contribute). Analytic Hessian certification or significantly higher Krylov dimension / shift-invert is required for strict index-1 saddle certification."
+    },
+    {
+      "id": "F3_frozen_sft_not_beaten_and_gqc_stability",
+      "title": "45k GFN2 online RL/distillation did not beat Frozen_SFT (A); GenerativeQC ran 3,199 CUDA calls with 0 failures",
+      "detail": "Neither track found any trained arm (B, C, D0, D1, E, F0, F) reliably exceeding Frozen_SFT (A) in blinded DFT (nor significantly on online GFN2-xTB). Track A K=4 >=1: A=4/32 (0.125, 5 ch) >= D0=4/32 (4 ch) > B=C=D1=3/32 > E=2/32 > F0=1/32 > F=SE_GAD=0/32 (INCONCLUSIVE due to D0_vs_A 95% CI [-0.125, +0.125]). Track B K=4 >=1 (28 audited): A=C=D0=F0=3/32 (0.094) > B=D1=2/32 > E=F=1/32 > SE_GAD=0/32 (PIVOT_INIT). Operational note: GenerativeQC 0.1.0+cu129 executed 3,199 uncached FP64 CUDA PBE0-D3(BJ)/def2-SVP energy+forces calls across 9h51m with 0 failures (3 cache hits; warm call 11.09s vs Track A 13.28s, cross-functional) and stopped cleanly at the 9.8 GPU-h CLI cap."
+    }
+  ],
+  "subtle_audit_notes": [
+    "Breakeven N* nuance: on Track A, n_star_parents is null for all arms (D0 has k_matched=2, n_star_k_matched_parents=0.0 only because its incremental c_train_ef_calls=0, excluding the 45k donor buffer). On Track B, arm C has a finite n_star_parents=10362.5 (44904 / 4.3333 E/F saved per hit parent, 7322/3 vs 7335/3 at K=4) and n_star_k_matched_parents=275.6 at k_matched=1 (C hits 3/32 at K=1 vs A 2/32 at K=1 and 3/32 at K=2); D0 also has n_star_k_matched_parents=0.0 at k_matched=1.",
+    "K=2 vs K=4 hit-rate plateau: the 64-candidate audit prefix consists exclusively of k_min_first_seen=1 candidates, so an arm gains a hit between K=2 and K=4 only when its K=3..4 sample deduplicates (0.05 A) into another arm's K=1 candidate (hence K=2 == K=4 for A, C, D0, D1, E on Track A and A, B, C, D0, D1, F on Track B).",
+    "world_b_scaling_curve is unavailable (queue_contains_final_checkpoints_only, stages_detected=[]).",
+    "Track B executed with rdkit_available=false in the torch-free rxnrlvr-gqc environment (Track A had rdkit_available=true).",
+    "Track B total cumulative DFT calls (3,580) remain within even the original unrelaxed #9 Milestone v3 cap (4,230; 650 remaining), as well as the Option A cap (8,530)."
+  ],
+  "issue_13_status": "SUSPENDED_BY_GATE_V3_G2",
+  "unlocks_issue_13": false
+}

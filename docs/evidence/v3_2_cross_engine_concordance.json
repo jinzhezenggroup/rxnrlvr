@@ -1,0 +1,424 @@
+{
+  "schema": "rxnrlvr-v3-2-cross-engine-concordance/v1",
+  "issue": "#12 (Gate V3-G2 cross-engine concordance & throughput report)",
+  "dual_lock": {
+    "verified_before_opening_mapping_key": true,
+    "decode_start_utc": "2026-12-19T00:18:01.861904Z",
+    "queue_sha256": "7f0bcac7c62730f97486d921d02de722bc5002916d4456891f36e7f7802f84fe",
+    "mapping_key_sha256": "de8fd57b596dc4fefc4d164a8007b3e041178d1eecacbfe7b785a10230f5c44a",
+    "mapping_key_sidecar_verified": false,
+    "gpu4pyscf": {
+      "path": "/data/lhshen/rxnrlvr/runs/v3_2_gpu4pyscf/v3_2_anon_verdicts_gpu4pyscf.json",
+      "sha256": "830325c89b6f0432733c69d99b6be931fd5145ec4652b5d74918bfa2e89f27d3",
+      "sidecar_lockfile_verified": true,
+      "finished_utc": "2026-12-18T23:56:39Z",
+      "n_verdicts": 64,
+      "n_missing_from_queue": 386,
+      "budget_exhausted": false
+    },
+    "generativeqc": {
+      "path": "/data/lhshen/rxnrlvr/runs/v3_2_generativeqc/v3_2_anon_verdicts_generativeqc.json",
+      "sha256": "73ddf2a194f0b22b9e19222808d4d52145f1107a0279be132ff2525a66893b0a",
+      "sidecar_lockfile_verified": true,
+      "finished_utc": "2026-12-18T21:57:58Z",
+      "n_verdicts": 64,
+      "n_missing_from_queue": 386,
+      "budget_exhausted": true
+    }
+  },
+  "track_a_method": "wb97x/def2-svp",
+  "track_b_method": "pbe0-d3(bj)/def2-svp",
+  "counts": {
+    "n_common_all": 64,
+    "n_common_audited": 28,
+    "n_common_budget_exhausted_a": 0,
+    "n_common_budget_exhausted_b": 36,
+    "n_only_a": 0,
+    "n_only_b": 0
+  },
+  "confusion_matrix": {
+    "both_pass": 1,
+    "a_only_pass": 1,
+    "b_only_pass": 5,
+    "both_fail": 21
+  },
+  "raw_agreement_rate": 0.7857142857142857,
+  "cohens_kappa": 0.15999999999999978,
+  "cohens_kappa_degenerate": false,
+  "cohens_kappa_note": null,
+  "shared_pass_geometry_and_energetics": {
+    "n_shared_pass": 1,
+    "ts_kabsch_rmsd_ang": {
+      "n": 1,
+      "mean": 0.010677947056566646,
+      "median": 0.010677947056566646,
+      "max": 0.010677947056566646
+    },
+    "abs_d_nu1_cm1": {
+      "n": 1,
+      "mean": 167.1017253351274,
+      "median": 167.1017253351274,
+      "max": 167.1017253351274
+    },
+    "abs_d_barrier_fwd_kcal": {
+      "n": 1,
+      "mae": 4.732474645161595,
+      "medae": 4.732474645161595,
+      "max": 4.732474645161595
+    },
+    "abs_d_barrier_rev_kcal": {
+      "n": 1,
+      "mae": 3.3191983539142598,
+      "medae": 3.3191983539142598,
+      "max": 3.3191983539142598
+    },
+    "abs_d_reaction_energy_kcal": {
+      "n": 1,
+      "mae": 1.4132762912473424,
+      "medae": 1.4132762912473424,
+      "max": 1.4132762912473424
+    }
+  },
+  "speedup_gpu_sec": {
+    "track_a_cold_call_sec": 18.080093,
+    "track_b_cold_call_sec": 21.596306,
+    "cold_call_speedup_b_over_a": 0.8371845166483566,
+    "track_a_warm_call_sec_mean": 13.275269,
+    "track_b_warm_call_sec_mean": 11.086341,
+    "warm_call_speedup_b_over_a": 1.197443683177344,
+    "track_a_mean_gpu_sec_per_common_candidate": 849.8396196071428,
+    "track_b_mean_gpu_sec_per_common_candidate": 1266.9898200357143,
+    "per_candidate_speedup_b_over_a": 0.6707548917663658,
+    "track_a_mean_gpu_sec_per_shared_pass": 670.704893,
+    "track_b_mean_gpu_sec_per_shared_pass": 784.941614,
+    "per_shared_pass_speedup_b_over_a": 0.8544646901597448
+  },
+  "verdict_comparison": {
+    "track_a_verdict": "INCONCLUSIVE",
+    "track_b_verdict": "PIVOT_INIT",
+    "track_a_formal_gate": "INCONCLUSIVE",
+    "track_b_formal_gate": "PIVOT",
+    "verdicts_agree": false,
+    "verdict_divergence_flagged": true,
+    "divergence_note": "FIRST-CLASS FINDING \u2014 Cross-engine verdict divergence: Track A (gpu4pyscf)=INCONCLUSIVE vs Track B (generativeqc)=PIVOT_INIT. Do NOT hide either track; investigate functional, grid, Hessian, and convergence differences before unlocking #13."
+  },
+  "per_candidate": [
+    {
+      "candidate_uuid": "098beb5c-96a7-452a-9ed3-568c9def766f",
+      "reactant_id": "rdb7_rad_000944",
+      "track_a_passed": false,
+      "track_b_passed": false,
+      "agree": true,
+      "track_a_failure_reason": "optts_non_converged",
+      "track_b_failure_reason": "optts_non_converged",
+      "track_a_gpu_sec": 612.053187,
+      "track_b_gpu_sec": 1211.262505
+    },
+    {
+      "candidate_uuid": "1892e43e-9c22-417d-aab3-24b3e2dfcfba",
+      "reactant_id": "rdb7_rad_000944",
+      "track_a_passed": false,
+      "track_b_passed": true,
+      "agree": false,
+      "track_a_failure_reason": "endpoint_r_not_minimum",
+      "track_b_failure_reason": null,
+      "track_a_gpu_sec": 1438.1557,
+      "track_b_gpu_sec": 2052.554027
+    },
+    {
+      "candidate_uuid": "1eb85922-dfc6-486b-b1b9-aa8326d327b7",
+      "reactant_id": "rdb7_rad_000761",
+      "track_a_passed": false,
+      "track_b_passed": false,
+      "agree": true,
+      "track_a_failure_reason": "optts_non_converged",
+      "track_b_failure_reason": "optts_non_converged",
+      "track_a_gpu_sec": 810.962825,
+      "track_b_gpu_sec": 1315.771436
+    },
+    {
+      "candidate_uuid": "268f3a3d-57c1-44ec-9a17-b8dc26b8457e",
+      "reactant_id": "rdb7_rad_000944",
+      "track_a_passed": false,
+      "track_b_passed": false,
+      "agree": true,
+      "track_a_failure_reason": "optts_non_converged",
+      "track_b_failure_reason": "optts_non_converged",
+      "track_a_gpu_sec": 820.01781,
+      "track_b_gpu_sec": 1163.079743
+    },
+    {
+      "candidate_uuid": "2f0630e5-4495-486a-a556-03c0f1b95341",
+      "reactant_id": "rdb7_rad_000458",
+      "track_a_passed": false,
+      "track_b_passed": false,
+      "agree": true,
+      "track_a_failure_reason": "endpoint_p_not_minimum",
+      "track_b_failure_reason": "optts_non_converged",
+      "track_a_gpu_sec": 1096.429011,
+      "track_b_gpu_sec": 1064.575035
+    },
+    {
+      "candidate_uuid": "333a2e78-7554-4a99-a88c-a4309e098be0",
+      "reactant_id": "rdb7_rad_001087",
+      "track_a_passed": false,
+      "track_b_passed": false,
+      "agree": true,
+      "track_a_failure_reason": "optts_non_converged",
+      "track_b_failure_reason": "optts_non_converged",
+      "track_a_gpu_sec": 612.208543,
+      "track_b_gpu_sec": 735.06966
+    },
+    {
+      "candidate_uuid": "341ad2e3-1f94-41ca-9771-9652318c9498",
+      "reactant_id": "rdb7_rad_000035",
+      "track_a_passed": false,
+      "track_b_passed": false,
+      "agree": true,
+      "track_a_failure_reason": "optts_non_converged",
+      "track_b_failure_reason": "optts_non_converged",
+      "track_a_gpu_sec": 825.774692,
+      "track_b_gpu_sec": 1218.655058
+    },
+    {
+      "candidate_uuid": "37726d56-f80b-4358-a0ab-eb10574e59b7",
+      "reactant_id": "rdb7_rad_000381",
+      "track_a_passed": false,
+      "track_b_passed": false,
+      "agree": true,
+      "track_a_failure_reason": "optts_non_converged",
+      "track_b_failure_reason": "optts_non_converged",
+      "track_a_gpu_sec": 588.207215,
+      "track_b_gpu_sec": 762.652092
+    },
+    {
+      "candidate_uuid": "3f3fa30c-3ef4-49f4-9d03-c64ba0523b74",
+      "reactant_id": "rdb7_rad_001038",
+      "track_a_passed": false,
+      "track_b_passed": false,
+      "agree": true,
+      "track_a_failure_reason": "optts_non_converged",
+      "track_b_failure_reason": "optts_non_converged",
+      "track_a_gpu_sec": 725.867979,
+      "track_b_gpu_sec": 1130.596264
+    },
+    {
+      "candidate_uuid": "3f509c5d-2a0d-485d-bfc4-1e0fab4292cb",
+      "reactant_id": "rdb7_rad_000180",
+      "track_a_passed": false,
+      "track_b_passed": true,
+      "agree": false,
+      "track_a_failure_reason": "optts_non_converged",
+      "track_b_failure_reason": null,
+      "track_a_gpu_sec": 1248.692424,
+      "track_b_gpu_sec": 2476.099429
+    },
+    {
+      "candidate_uuid": "546f37bc-5e3f-491f-9ef1-deec7c09ec80",
+      "reactant_id": "rdb7_rad_001294",
+      "track_a_passed": false,
+      "track_b_passed": false,
+      "agree": true,
+      "track_a_failure_reason": "optts_non_converged",
+      "track_b_failure_reason": "optts_non_converged",
+      "track_a_gpu_sec": 717.942649,
+      "track_b_gpu_sec": 1322.253575
+    },
+    {
+      "candidate_uuid": "5e96ce51-9adc-4f5c-a223-6862876e4056",
+      "reactant_id": "rdb7_rad_000381",
+      "track_a_passed": false,
+      "track_b_passed": false,
+      "agree": true,
+      "track_a_failure_reason": "optts_non_converged",
+      "track_b_failure_reason": "optts_non_converged",
+      "track_a_gpu_sec": 484.071689,
+      "track_b_gpu_sec": 702.497296
+    },
+    {
+      "candidate_uuid": "86b88b09-6a0d-4dbb-8539-ac34182c60e2",
+      "reactant_id": "rdb7_rad_000639",
+      "track_a_passed": false,
+      "track_b_passed": false,
+      "agree": true,
+      "track_a_failure_reason": "optts_non_converged",
+      "track_b_failure_reason": "optts_non_converged",
+      "track_a_gpu_sec": 609.383222,
+      "track_b_gpu_sec": 1045.277085
+    },
+    {
+      "candidate_uuid": "885b14a2-698a-485a-936a-a0950f44935a",
+      "reactant_id": "rdb7_rad_000180",
+      "track_a_passed": false,
+      "track_b_passed": false,
+      "agree": true,
+      "track_a_failure_reason": "optts_non_converged",
+      "track_b_failure_reason": "optts_non_converged",
+      "track_a_gpu_sec": 1530.500524,
+      "track_b_gpu_sec": 1226.161817
+    },
+    {
+      "candidate_uuid": "9d7222bf-2515-437f-b671-a7f6668eae2e",
+      "reactant_id": "rdb7_rad_000381",
+      "track_a_passed": false,
+      "track_b_passed": false,
+      "agree": true,
+      "track_a_failure_reason": "optts_non_converged",
+      "track_b_failure_reason": "optts_non_converged",
+      "track_a_gpu_sec": 609.204788,
+      "track_b_gpu_sec": 796.322264
+    },
+    {
+      "candidate_uuid": "a5179679-4da4-4174-8d8c-0184ce525d5c",
+      "reactant_id": "rdb7_rad_001004",
+      "track_a_passed": false,
+      "track_b_passed": true,
+      "agree": false,
+      "track_a_failure_reason": "endpoint_r_not_minimum",
+      "track_b_failure_reason": null,
+      "track_a_gpu_sec": 1606.718231,
+      "track_b_gpu_sec": 2295.465079
+    },
+    {
+      "candidate_uuid": "aae0923e-7de1-4da5-8a0f-118c42371a39",
+      "reactant_id": "rdb7_rad_000716",
+      "track_a_passed": true,
+      "track_b_passed": false,
+      "agree": false,
+      "track_a_failure_reason": null,
+      "track_b_failure_reason": "optts_non_converged",
+      "track_a_gpu_sec": 1208.712659,
+      "track_b_gpu_sec": 727.545133
+    },
+    {
+      "candidate_uuid": "ae0e17de-bc16-479d-be8a-6fd1cad0d5e4",
+      "reactant_id": "rdb7_rad_000381",
+      "track_a_passed": false,
+      "track_b_passed": false,
+      "agree": true,
+      "track_a_failure_reason": "optts_non_converged",
+      "track_b_failure_reason": "optts_non_converged",
+      "track_a_gpu_sec": 485.171148,
+      "track_b_gpu_sec": 712.225211
+    },
+    {
+      "candidate_uuid": "b2777f70-21a9-41d5-bb45-3b3d68b4e9ea",
+      "reactant_id": "rdb7_rad_001063",
+      "track_a_passed": false,
+      "track_b_passed": false,
+      "agree": true,
+      "track_a_failure_reason": "optts_non_converged",
+      "track_b_failure_reason": "optts_non_converged",
+      "track_a_gpu_sec": 516.289641,
+      "track_b_gpu_sec": 653.184942
+    },
+    {
+      "candidate_uuid": "bdff4b18-5421-4f05-b835-b16fedcaf072",
+      "reactant_id": "rdb7_rad_000031",
+      "track_a_passed": true,
+      "track_b_passed": true,
+      "agree": true,
+      "track_a_failure_reason": null,
+      "track_b_failure_reason": null,
+      "track_a_gpu_sec": 670.704893,
+      "track_b_gpu_sec": 784.941614,
+      "ts_kabsch_rmsd_ang": 0.010677947056566646,
+      "abs_d_nu1_cm1": 167.1017253351274,
+      "abs_d_barrier_fwd_kcal": 4.732474645161595,
+      "abs_d_barrier_rev_kcal": 3.3191983539142598,
+      "abs_d_reaction_energy_kcal": 1.4132762912473424
+    },
+    {
+      "candidate_uuid": "c0c5bc9c-5dd3-41ad-a3ed-0b68e9c7e7a1",
+      "reactant_id": "rdb7_rad_001004",
+      "track_a_passed": false,
+      "track_b_passed": true,
+      "agree": false,
+      "track_a_failure_reason": "optts_non_converged",
+      "track_b_failure_reason": null,
+      "track_a_gpu_sec": 863.324308,
+      "track_b_gpu_sec": 2268.758879
+    },
+    {
+      "candidate_uuid": "d040fbe0-a636-41b2-941f-72ed06113bbd",
+      "reactant_id": "rdb7_rad_001087",
+      "track_a_passed": false,
+      "track_b_passed": false,
+      "agree": true,
+      "track_a_failure_reason": "optts_non_converged",
+      "track_b_failure_reason": "optts_non_converged",
+      "track_a_gpu_sec": 607.247697,
+      "track_b_gpu_sec": 742.415444
+    },
+    {
+      "candidate_uuid": "d9d1fe50-52f2-4b8d-9606-6b33424da39a",
+      "reactant_id": "rdb7_rad_000944",
+      "track_a_passed": false,
+      "track_b_passed": false,
+      "agree": true,
+      "track_a_failure_reason": "optts_non_converged",
+      "track_b_failure_reason": "optts_non_converged",
+      "track_a_gpu_sec": 1013.314623,
+      "track_b_gpu_sec": 1398.365599
+    },
+    {
+      "candidate_uuid": "e723a839-8cdf-44ae-831d-29962f7bda38",
+      "reactant_id": "rdb7_rad_000180",
+      "track_a_passed": false,
+      "track_b_passed": false,
+      "agree": true,
+      "track_a_failure_reason": "optts_non_converged",
+      "track_b_failure_reason": "product_mismatch",
+      "track_a_gpu_sec": 820.511736,
+      "track_b_gpu_sec": 2158.336306
+    },
+    {
+      "candidate_uuid": "ed424246-4f70-4be1-b3b7-58679fc9cb75",
+      "reactant_id": "rdb7_rad_000180",
+      "track_a_passed": false,
+      "track_b_passed": true,
+      "agree": false,
+      "track_a_failure_reason": "optts_non_converged",
+      "track_b_failure_reason": null,
+      "track_a_gpu_sec": 1380.735598,
+      "track_b_gpu_sec": 2545.773087
+    },
+    {
+      "candidate_uuid": "f1d83c2e-9b14-41b0-81ce-bba7bd4f4691",
+      "reactant_id": "rdb7_rad_000381",
+      "track_a_passed": false,
+      "track_b_passed": false,
+      "agree": true,
+      "track_a_failure_reason": "optts_non_converged",
+      "track_b_failure_reason": "optts_non_converged",
+      "track_a_gpu_sec": 486.683534,
+      "track_b_gpu_sec": 667.432271
+    },
+    {
+      "candidate_uuid": "f362a0ce-3d0a-4b63-9948-7098570ba502",
+      "reactant_id": "rdb7_rad_000035",
+      "track_a_passed": false,
+      "track_b_passed": false,
+      "agree": true,
+      "track_a_failure_reason": "optts_non_converged",
+      "track_b_failure_reason": "optts_non_converged",
+      "track_a_gpu_sec": 552.525963,
+      "track_b_gpu_sec": 1092.503114
+    },
+    {
+      "candidate_uuid": "f768732c-ae95-41dd-b581-435dc81ce688",
+      "reactant_id": "rdb7_rad_000944",
+      "track_a_passed": false,
+      "track_b_passed": false,
+      "agree": true,
+      "track_a_failure_reason": "optts_non_converged",
+      "track_b_failure_reason": "optts_non_converged",
+      "track_a_gpu_sec": 854.09706,
+      "track_b_gpu_sec": 1205.940996
+    }
+  ],
+  "host": "node2",
+  "python": "3.11.17",
+  "repo_commit": "unknown",
+  "assembled_utc": "2026-12-19T00:18:03Z"
+}
