@@ -47,6 +47,7 @@ from typing import Any
 import numpy as np
 
 from rxnrlvr.crn.certify import (
+    _geometric_tric_optimize_saddle,
     _oracle_accounting_snapshot,
     _oracle_provenance,
     _prfo_optimize_saddle_pluggable,
@@ -598,8 +599,17 @@ def audit_single_candidate(
     ts_nu2_min_cm1: float = STRICT_TS_NU2_MIN_CM1,
     min_imag_tol_cm1: float = STRICT_MIN_IMAG_TOL_CM1,
     max_endpoint_grad_rms_meh: float = STRICT_ENDPOINT_GRAD_RMS_MEH,
+    optimizer: str = "prfo",
+    final_hessian_on_fail: bool = True,
+    certify_rerouted_endpoints: bool = False,
+    seed_target_mode: bool = False,
 ) -> dict[str, Any]:
     """Run strict Issue #12 three-stationary-point audit on one anonymized candidate."""
+    opt_mode = str(optimizer).lower().strip()
+    if opt_mode not in ("prfo", "prfo_v4", "geometric_tric"):
+        raise ValueError(
+            f"Unknown optimizer {optimizer!r}; expected 'prfo', 'prfo_v4', or 'geometric_tric'."
+        )
     track = assert_single_engine_no_cross_fallback(oracle, expected_track=expected_track)
     acc0 = _snapshot_with_gpu(oracle)
     t0 = time.monotonic()
@@ -651,6 +661,8 @@ def audit_single_candidate(
             "engine_track": track,
             "engine_name": str(oracle.name),
             "engine_method": m_cur,
+            "optimizer": opt_mode,
+            "rerouted_certified": False,
             "finished_utc": utc_now_iso(),
         }
 
@@ -661,25 +673,50 @@ def audit_single_candidate(
     prfo = None
     try:
         mol_ts_init = MoleculeInput(z, ts_ang_init, charge=q, uhf=uhf)
-        prfo, hess_method_ts = _prfo_optimize_saddle_pluggable(
-            oracle,
-            mol_ts_init,
-            hessian_method=hm,
-            hessian_fn=None,
-            seed_hessian_mw=None,
-            seed_vecs_mw=seed_vecs_mw,
-            n_lanczos=int(lanczos_m),
-            use_analytic_hvp=bool(use_analytic_hvp),
-            grid_response=grid_response,
-            max_steps=int(max_prfo_steps),
-            grad_rms_tol=STRICT_TS_GRAD_RMS_EH_BOHR,
-            grad_max_tol=STRICT_TS_GRAD_MAX_EH_BOHR,
-            trust_bohr_init=float(trust_bohr_init),
-            recompute_hessian_every=int(recompute_hessian_every),
-            eps_bohr=float(eps_bohr),
-            ts_nu2_min_cm1=float(ts_nu2_min_cm1),
-        )
+        if opt_mode == "geometric_tric":
+            prfo, hess_method_ts = _geometric_tric_optimize_saddle(
+                oracle,
+                mol_ts_init,
+                hessian_method=hm,
+                hessian_fn=None,
+                seed_hessian_mw=None,
+                seed_vecs_mw=seed_vecs_mw,
+                n_lanczos=int(lanczos_m),
+                use_analytic_hvp=bool(use_analytic_hvp),
+                grid_response=grid_response,
+                max_steps=int(max_prfo_steps),
+                grad_rms_tol=STRICT_TS_GRAD_RMS_EH_BOHR,
+                grad_max_tol=STRICT_TS_GRAD_MAX_EH_BOHR,
+                trust_bohr_init=float(trust_bohr_init),
+                eps_bohr=float(eps_bohr),
+                ts_nu2_min_cm1=float(ts_nu2_min_cm1),
+                final_hessian_on_fail=bool(final_hessian_on_fail),
+            )
+        else:
+            prfo, hess_method_ts = _prfo_optimize_saddle_pluggable(
+                oracle,
+                mol_ts_init,
+                hessian_method=hm,
+                hessian_fn=None,
+                seed_hessian_mw=None,
+                seed_vecs_mw=seed_vecs_mw,
+                n_lanczos=int(lanczos_m),
+                use_analytic_hvp=bool(use_analytic_hvp),
+                grid_response=grid_response,
+                max_steps=int(max_prfo_steps),
+                grad_rms_tol=STRICT_TS_GRAD_RMS_EH_BOHR,
+                grad_max_tol=STRICT_TS_GRAD_MAX_EH_BOHR,
+                trust_bohr_init=float(trust_bohr_init),
+                recompute_hessian_every=int(recompute_hessian_every),
+                eps_bohr=float(eps_bohr),
+                ts_nu2_min_cm1=float(ts_nu2_min_cm1),
+                optimizer=opt_mode,
+                final_hessian_on_fail=bool(final_hessian_on_fail),
+                seed_target_mode=bool(seed_target_mode),
+            )
         calls_optts = int(prfo.oracle_calls)
+        if bool(getattr(prfo, "budget_exhausted", False)):
+            raise OracleBudgetExceededError(f"{opt_mode} budget exhausted")
     except OracleBudgetExceededError:
         rec = make_skipped_budget_verdict(
             cand,
@@ -920,7 +957,7 @@ def audit_single_candidate(
     hess_method_r = ""
     hess_method_p = ""
 
-    if conn_label == "one_R" and connects_p and r_grad_conv and p_grad_conv:
+    if conn_label == "one_R" and r_grad_conv and p_grad_conv and (connects_p or bool(certify_rerouted_endpoints)):
         try:
             _, _, _, freqs_r, ok_hr, c_hr, hess_method_r, _ = compute_hessian_mw_for_oracle(
                 oracle,
@@ -1007,6 +1044,22 @@ def audit_single_candidate(
         and bar_fwd > 0.0
         and bar_rev > 0.0
     )
+    rerouted_certified = bool(
+        certify_rerouted_endpoints
+        and ts_ok
+        and conn_label == "one_R"
+        and connects_r
+        and (not connects_p)
+        and r_grad_conv
+        and p_grad_conv
+        and r_is_min
+        and p_is_min
+        and np.isfinite(bar_fwd)
+        and np.isfinite(bar_rev)
+        and bar_fwd > 0.0
+        and bar_rev > 0.0
+    )
+
     fail_reason: str | None = None
     if not passed:
         if conn_label == "both_R":
@@ -1061,6 +1114,7 @@ def audit_single_candidate(
             "dft_calls_total": calls_optts + calls_conn,
             "dft_calls_optts_hess": calls_optts,
             "dft_calls_connectivity_minima": calls_conn,
+            "rerouted_certified": rerouted_certified,
         }
     )
     return rec
@@ -1100,8 +1154,11 @@ def make_resume_fingerprint(
     precision: str | None = None,
     force_uks: bool | None = None,
     basis_representation: str | None = None,
+    optimizer: str = "prfo",
+    final_hessian_on_fail: bool = True,
+    certify_rerouted_endpoints: bool = False,
 ) -> dict[str, Any]:
-    return {
+    fp: dict[str, Any] = {
         "queue_sha256": str(queue_sha256),
         "track": str(track),
         "method": str(method).lower().strip(),
@@ -1130,6 +1187,13 @@ def make_resume_fingerprint(
         "force_uks": bool(force_uks) if force_uks is not None else None,
         "basis_representation": str(basis_representation) if basis_representation is not None else None,
     }
+    if str(optimizer).lower().strip() != "prfo":
+        fp["optimizer"] = str(optimizer).lower().strip()
+    if not bool(final_hessian_on_fail):
+        fp["final_hessian_on_fail"] = False
+    if bool(certify_rerouted_endpoints):
+        fp["certify_rerouted_endpoints"] = True
+    return fp
 
 
 def _empty_resumed_stats() -> dict[str, Any]:
@@ -1606,12 +1670,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-analytic-hvp", action="store_true")
     ap.add_argument("--max-prfo-steps", type=int, default=35)
     ap.add_argument("--connectivity-steps", type=int, default=48)
-    ap.add_argument("--trust-bohr-init", type=float, default=0.08)
-    ap.add_argument("--recompute-hessian-every", type=int, default=18)
+    ap.add_argument("--trust-bohr-init", type=float, default=None)
+    ap.add_argument("--recompute-hessian-every", type=int, default=None)
     ap.add_argument("--hess-delta-bohr", type=float, default=2.0e-3)
     ap.add_argument("--ts-nu2-min-cm1", type=float, default=STRICT_TS_NU2_MIN_CM1)
     ap.add_argument("--min-imag-tol-cm1", type=float, default=STRICT_MIN_IMAG_TOL_CM1)
     ap.add_argument("--max-endpoint-grad-rms-meh", type=float, default=STRICT_ENDPOINT_GRAD_RMS_MEH)
+    ap.add_argument("--optimizer", choices=("prfo", "prfo_v4", "geometric_tric"), default="prfo")
+    ap.add_argument("--no-final-hessian-on-fail", action="store_true", default=False)
+    ap.add_argument("--certify-rerouted-endpoints", action="store_true", default=False)
     return ap
 
 
@@ -1695,6 +1762,13 @@ def run_audit(
     shard_pairs = select_shard(ordered_cands, shard_idx=int(args.shard_idx), num_shards=int(args.num_shards))
     selected_uuids = [str(c["candidate_uuid"]) for _, c in shard_pairs]
 
+    opt_mode = str(args.optimizer).lower().strip()
+    if args.trust_bohr_init is None:
+        args.trust_bohr_init = 0.12 if opt_mode == "prfo_v4" else (0.10 if opt_mode == "geometric_tric" else 0.08)
+    if args.recompute_hessian_every is None:
+        args.recompute_hessian_every = 10 if opt_mode == "prfo_v4" else 18
+    final_hess_on_fail = (not bool(args.no_final_hessian_on_fail)) and (opt_mode == "prfo")
+
     method_label = (
         f"{args.xc}/{args.basis}"
         if args.track == "gpu4pyscf"
@@ -1729,6 +1803,9 @@ def run_audit(
         precision=str(args.precision) if args.track == "generativeqc" else None,
         force_uks=bool(args.force_uks) if args.track == "generativeqc" else None,
         basis_representation=str(args.basis_representation) if args.track == "generativeqc" else None,
+        optimizer=opt_mode,
+        final_hessian_on_fail=final_hess_on_fail,
+        certify_rerouted_endpoints=bool(args.certify_rerouted_endpoints),
     )
     thresholds = {
         "ts_grad_rms_meh_max": STRICT_TS_GRAD_RMS_EH_BOHR * 1000.0,
@@ -1872,6 +1949,9 @@ def run_audit(
                 ts_nu2_min_cm1=float(args.ts_nu2_min_cm1),
                 min_imag_tol_cm1=float(args.min_imag_tol_cm1),
                 max_endpoint_grad_rms_meh=float(args.max_endpoint_grad_rms_meh),
+                optimizer=opt_mode,
+                final_hessian_on_fail=final_hess_on_fail,
+                certify_rerouted_endpoints=bool(args.certify_rerouted_endpoints),
             )
             verdicts.append(v)
             if bool(v.get("budget_exhausted")):

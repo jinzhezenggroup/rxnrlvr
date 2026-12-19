@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+import rxnrlvr.geometry as _geometry_mod
 from rxnrlvr.geometry import (
     ANGSTROM_PER_BOHR,
     BOHR_PER_ANGSTROM,
@@ -80,6 +81,16 @@ class VerificationResult:
     reward_components: dict[str, float] = field(default_factory=dict)
     n_oracle_evals: int = 0
     v1_mw_unit: np.ndarray | None = None  # Canonical mass-weighted unit [v-] in RP^(3N-7)
+    # v4 stationary-point diagnostics (defaulted at end for backward compatibility)
+    ts_grad_rms_eh_bohr: float | None = None
+    ts_grad_max_eh_bohr: float | None = None
+    stationary_ok: bool = False
+
+    def __post_init__(self) -> None:
+        if self.ts_grad_rms_eh_bohr is None:
+            self.ts_grad_rms_eh_bohr = float(self.grad_rms_eh_bohr)
+        if self.ts_grad_max_eh_bohr is None:
+            self.ts_grad_max_eh_bohr = float(self.grad_max_eh_bohr)
 
 
 def cap_terminal_reward(
@@ -237,11 +248,13 @@ def matrix_free_lowest_modes(
     basis: list[np.ndarray] = [v0]
     h_vecs: list[np.ndarray] = []
     n_evals = 0
+    truncated = False
 
     for k in range(m_steps):
         w, ok, n_ev = _fd_hvp_mw(oracle, mol, q_int, basis[k], inv_sqrt_m_3, delta_bohr=delta_bohr)
         n_evals += n_ev
         if not ok:
+            truncated = True
             if not h_vecs:
                 return np.zeros(0, dtype=np.float64), None, False, n_evals
             break
@@ -288,7 +301,7 @@ def matrix_free_lowest_modes(
         v1_unit = v1_cart / v1_norm if v1_norm > 1.0e-14 else None
     else:
         v1_unit = None
-    return freqs_cm1, v1_unit, True, n_evals
+    return freqs_cm1, v1_unit, (not truncated), n_evals
 
 
 def exact_numerical_hessian_modes(
@@ -358,6 +371,7 @@ def gentlest_ascent_search(
     mode_step: float = 0.45,
     delta_bohr: float = 2.0e-3,
     grad_tol_eh_bohr: float = 1.0e-3,
+    prefer_negative_curvature: bool = True,
 ) -> tuple[MoleculeInput, np.ndarray | None, int]:
     """Short Cartesian Gentlest-Ascent Dynamics (GAD) local saddle search (3-mol batch/step).
 
@@ -393,7 +407,11 @@ def gentlest_ascent_search(
 
     n_evals = 0
     best_coords = coords_ang.copy()
+    best_v = v.copy()
     best_grad = float("inf")
+    best_neg_coords: np.ndarray | None = None
+    best_neg_v: np.ndarray | None = None
+    best_neg_grad = float("inf")
     prev_grad = float("inf")
     cur_step_scale = float(step_scale_bohr)
 
@@ -416,11 +434,26 @@ def gentlest_ascent_search(
 
         f0 = res.forces_eh_bohr[0]
         g_rms = float(np.sqrt(np.mean(f0 * f0)))
+
+        # Evaluate Rayleigh quotient at (coords_ang, v) before snapshotting or early exit
+        hv_raw = -(res.forces_eh_bohr[1].ravel() - res.forces_eh_bohr[2].ravel()) / (2.0 * delta_bohr)
+        hv = q_int @ (q_int.T @ hv_raw)
+        rayleigh = float(np.dot(v, hv))
+
         if g_rms < best_grad:
             best_grad = g_rms
             best_coords = coords_ang.copy()
+            best_v = v.copy()
+        if np.isfinite(rayleigh) and rayleigh < 0.0 and g_rms < best_neg_grad:
+            best_neg_grad = g_rms
+            best_neg_coords = coords_ang.copy()
+            best_neg_v = v.copy()
+
+        mode_grad = hv - rayleigh * v
+        mg_norm = float(np.linalg.norm(mode_grad))
         if g_rms < grad_tol_eh_bohr:
-            break
+            if (not prefer_negative_curvature) or (np.isfinite(rayleigh) and rayleigh < 0.0) or mg_norm <= 1.0e-10:
+                break
         if np.isfinite(prev_grad):
             if g_rms > prev_grad * 1.02:
                 cur_step_scale = max(cur_step_scale * 0.5, 0.04)
@@ -429,11 +462,6 @@ def gentlest_ascent_search(
         prev_grad = g_rms
 
         # Scale-invariant projected Rayleigh quotient gradient descent for lowest Cartesian mode
-        hv_raw = -(res.forces_eh_bohr[1].ravel() - res.forces_eh_bohr[2].ravel()) / (2.0 * delta_bohr)
-        hv = q_int @ (q_int.T @ hv_raw)
-        rayleigh = float(np.dot(v, hv))
-        mode_grad = hv - rayleigh * v
-        mg_norm = float(np.linalg.norm(mode_grad))
         if mg_norm > 1.0e-12:
             angle = min(float(mode_step), 0.5 * mg_norm / (abs(rayleigh) + mg_norm + 1.0e-12))
             v = v - angle * (mode_grad / mg_norm)
@@ -455,10 +483,34 @@ def gentlest_ascent_search(
             continue
         coords_ang = cand
 
-    v1_cart = v.reshape(n_at, 3)
+    if prefer_negative_curvature and best_neg_coords is not None and best_neg_v is not None:
+        ret_coords = best_neg_coords
+        ret_v = best_neg_v
+    else:
+        ret_coords = best_coords
+        ret_v = best_v
+    v1_cart = ret_v.reshape(n_at, 3)
     v1_norm = float(np.linalg.norm(v1_cart))
     v1_unit = v1_cart / v1_norm if v1_norm > 1.0e-14 else None
-    return MoleculeInput(mol_init.atomic_numbers, best_coords, mol_init.charge, mol_init.uhf), v1_unit, n_evals
+    return MoleculeInput(mol_init.atomic_numbers, ret_coords, mol_init.charge, mol_init.uhf), v1_unit, n_evals
+
+
+def _compute_product_be(
+    z: np.ndarray,
+    coords_ang: np.ndarray,
+    adj: np.ndarray,
+    *,
+    charge: float,
+    uhf: int,
+) -> np.ndarray:
+    """Compute product BE matrix via ``compute_kekule_be_matrix`` when available, else graph fallback."""
+    fn = getattr(_geometry_mod, "compute_kekule_be_matrix", None)
+    q_f = float(charge)
+    if callable(fn) and abs(q_f - round(q_f)) < 1.0e-6:
+        be_res = fn(z, coords_ang=coords_ang, adj=adj, charge=int(round(q_f)), uhf=int(uhf))
+        be_mat = be_res[0] if isinstance(be_res, tuple) else be_res
+        return np.asarray(be_mat, dtype=np.float32)
+    return approximate_be_from_graph(z, adj, charge=charge, uhf=uhf).astype(np.float32)
 
 
 def _run_bidirectional_descent(
@@ -470,6 +522,8 @@ def _run_bidirectional_descent(
     n_steps: int = 20,
     step_size_ang: float = 0.06,
     grad_tol_eh_bohr: float = 5.0e-3,
+    lbfgs_finish_steps: int = 0,
+    lbfgs_grad_tol_eh_bohr: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float, float, int]:
     d_unit = np.asarray(v1_cart_unit, dtype=np.float64).reshape(mol_ts.n_atoms, 3)
     d_norm = float(np.linalg.norm(d_unit))
@@ -477,33 +531,36 @@ def _run_bidirectional_descent(
         return mol_ts.coords_ang.copy(), mol_ts.coords_ang.copy(), float("nan"), float("nan"), 0
     d_unit = d_unit / d_norm
 
-    r_plus = mol_ts.coords_ang + init_disp_ang * d_unit
-    r_minus = mol_ts.coords_ang - init_disp_ang * d_unit
-    e_plus = float("nan")
-    e_minus = float("nan")
+    branch_coords = [
+        mol_ts.coords_ang + init_disp_ang * d_unit,
+        mol_ts.coords_ang - init_disp_ang * d_unit,
+    ]
+    branch_e = [float("nan"), float("nan")]
     active = [True, True]
+    branch_failed = [False, False]
     n_evals = 0
 
     for _ in range(int(n_steps)):
-        if not any(active):
+        active_idxs = [i for i in (0, 1) if active[i]]
+        if not active_idxs:
             break
-        m_plus = MoleculeInput(mol_ts.atomic_numbers, r_plus, mol_ts.charge, mol_ts.uhf)
-        m_minus = MoleculeInput(mol_ts.atomic_numbers, r_minus, mol_ts.charge, mol_ts.uhf)
-        res = oracle.evaluate_batch([m_plus, m_minus], want_forces=True)
-        n_evals += 2
+        batch_mols = [
+            MoleculeInput(mol_ts.atomic_numbers, branch_coords[i], mol_ts.charge, mol_ts.uhf)
+            for i in active_idxs
+        ]
+        res = oracle.evaluate_batch(batch_mols, want_forces=True)
+        n_evals += len(active_idxs)
         if res.forces_eh_bohr is None:
+            for b_idx in active_idxs:
+                branch_failed[b_idx] = True
             break
-        for b_idx, coords_ref in enumerate([r_plus, r_minus]):
-            if not active[b_idx]:
-                continue
-            if not bool(res.converged[b_idx]):
+        for slot, b_idx in enumerate(active_idxs):
+            if not bool(res.converged[slot]):
                 active[b_idx] = False
+                branch_failed[b_idx] = True
                 continue
-            if b_idx == 0:
-                e_plus = float(res.energies_eh[0])
-            else:
-                e_minus = float(res.energies_eh[1])
-            f = res.forces_eh_bohr[b_idx]
+            branch_e[b_idx] = float(res.energies_eh[slot])
+            f = res.forces_eh_bohr[slot]
             f_rms = float(np.sqrt(np.mean(f * f)))
             if f_rms < grad_tol_eh_bohr:
                 active[b_idx] = False
@@ -514,16 +571,40 @@ def _run_bidirectional_descent(
             max_a = float(np.max(np.linalg.norm(step, axis=-1)))
             if max_a > step_size_ang:
                 step *= step_size_ang / max_a
-            nxt = coords_ref + step
+            nxt = branch_coords[b_idx] + step
             if min_interatomic_distance(nxt) < 0.50:
                 active[b_idx] = False
+                branch_failed[b_idx] = True
                 continue
-            if b_idx == 0:
-                r_plus = nxt
-            else:
-                r_minus = nxt
+            branch_coords[b_idx] = nxt
 
-    return r_plus, r_minus, e_plus, e_minus, n_evals
+    if int(lbfgs_finish_steps) > 0:
+        from rxnrlvr.qct.dynamics import relax_minimum_lbfgs
+
+        tol_lb = float(grad_tol_eh_bohr if lbfgs_grad_tol_eh_bohr is None else lbfgs_grad_tol_eh_bohr)
+        for b_idx in (0, 1):
+            if branch_failed[b_idx]:
+                continue
+            if (not active[b_idx]) and np.isfinite(branch_e[b_idx]) and (
+                lbfgs_grad_tol_eh_bohr is None or tol_lb >= grad_tol_eh_bohr
+            ):
+                continue
+            mol_b_in = MoleculeInput(
+                mol_ts.atomic_numbers, branch_coords[b_idx], mol_ts.charge, mol_ts.uhf
+            )
+            mol_b_out, e_b_out, _g_b, c_b = relax_minimum_lbfgs(
+                oracle,
+                mol_b_in,
+                max_steps=int(lbfgs_finish_steps),
+                grad_rms_tol=tol_lb,
+                max_step_ang=step_size_ang,
+            )
+            n_evals += int(c_b)
+            if np.isfinite(e_b_out) and min_interatomic_distance(mol_b_out.coords_ang) >= 0.50:
+                branch_coords[b_idx] = mol_b_out.coords_ang
+                branch_e[b_idx] = float(e_b_out)
+
+    return branch_coords[0], branch_coords[1], branch_e[0], branch_e[1], n_evals
 
 
 def damped_irc_single_ended(
@@ -535,10 +616,19 @@ def damped_irc_single_ended(
     init_disp_ang: float = 0.14,
     n_steps: int = 20,
     step_size_ang: float = 0.06,
+    lbfgs_finish_steps: int = 0,
+    lbfgs_grad_tol_eh_bohr: float | None = None,
 ) -> dict[str, object]:
-    """Conformation-invariant single-ended bidirectional damped IRC (``one_R`` / ``both_R`` / ``no_R``)."""
+    """Conformation-invariant single-ended ``bidirectional_endpoint_connectivity`` (``one_R`` / ``both_R`` / ``no_R``)."""
     r_plus, r_minus, e_plus, e_minus, n_evals = _run_bidirectional_descent(
-        oracle, mol_ts, v1_cart_unit, init_disp_ang=init_disp_ang, n_steps=n_steps, step_size_ang=step_size_ang
+        oracle,
+        mol_ts,
+        v1_cart_unit,
+        init_disp_ang=init_disp_ang,
+        n_steps=n_steps,
+        step_size_ang=step_size_ang,
+        lbfgs_finish_steps=lbfgs_finish_steps,
+        lbfgs_grad_tol_eh_bohr=lbfgs_grad_tol_eh_bohr,
     )
     z = mol_r.atomic_numbers
     adj_r = covalent_adjacency(z, mol_r.coords_ang)
@@ -584,9 +674,9 @@ def damped_irc_single_ended(
         chan_key, chan_disp = canonical_channel_key(
             z, adj_r, adj_p, charge=mol_r.charge, uhf=mol_r.uhf
         )
-        b_p_irc = approximate_be_from_graph(
-            z, adj_p, charge=mol_r.charge, uhf=mol_r.uhf
-        ).astype(np.float32)
+        b_p_irc = _compute_product_be(
+            z, x_p, adj_p, charge=mol_r.charge, uhf=mol_r.uhf
+        )
         return {
             "irc_label": "one_R",
             "irc_connected": True,
@@ -623,10 +713,19 @@ def damped_irc_double_ended(
     init_disp_ang: float = 0.14,
     n_steps: int = 20,
     step_size_ang: float = 0.06,
+    lbfgs_finish_steps: int = 0,
+    lbfgs_grad_tol_eh_bohr: float | None = None,
 ) -> tuple[bool, float, int]:
-    """Conformation-invariant double-ended damped IRC."""
+    """Conformation-invariant double-ended ``bidirectional_endpoint_connectivity``."""
     r_plus, r_minus, _ep, _em, n_evals = _run_bidirectional_descent(
-        oracle, mol_ts, v1_cart_unit, init_disp_ang=init_disp_ang, n_steps=n_steps, step_size_ang=step_size_ang
+        oracle,
+        mol_ts,
+        v1_cart_unit,
+        init_disp_ang=init_disp_ang,
+        n_steps=n_steps,
+        step_size_ang=step_size_ang,
+        lbfgs_finish_steps=lbfgs_finish_steps,
+        lbfgs_grad_tol_eh_bohr=lbfgs_grad_tol_eh_bohr,
     )
     z = mol_r.atomic_numbers
     adj_r = covalent_adjacency(z, mol_r.coords_ang)
@@ -727,7 +826,18 @@ class MatrixFreeSaddleVerifier:
         check_irc: bool = True,
         irc_steps: int = 20,
         delta_bohr: float = 2.0e-3,
+        full_fd_hessian_max_atoms: int = 0,
+        hessian_mode: str = "lanczos",
+        irc_lbfgs_finish_steps: int = 0,
+        gad_finish_prfo_steps: int = 0,
+        prefer_negative_curvature: bool = True,
+        require_stationary_grad: bool = False,
+        stationary_grad_rms_tol: float = 2.5e-3,
+        stationary_grad_max_tol: float = 5.0e-3,
     ) -> None:
+        hm = str(hessian_mode).lower().strip()
+        if hm not in ("lanczos", "full_fd"):
+            raise ValueError(f"Unknown hessian_mode {hessian_mode!r}; expected 'lanczos' or 'full_fd'.")
         self.oracle = oracle
         self.cfg = reward_cfg or RewardConfig()
         self.n_lanczos = int(n_lanczos)
@@ -735,6 +845,21 @@ class MatrixFreeSaddleVerifier:
         self.check_irc = bool(check_irc)
         self.irc_steps = int(irc_steps)
         self.delta_bohr = float(delta_bohr)
+        self.full_fd_hessian_max_atoms = int(full_fd_hessian_max_atoms)
+        self.hessian_mode = hm
+        self.irc_lbfgs_finish_steps = int(irc_lbfgs_finish_steps)
+        self.gad_finish_prfo_steps = int(gad_finish_prfo_steps)
+        self.prefer_negative_curvature = bool(prefer_negative_curvature)
+        self.require_stationary_grad = bool(require_stationary_grad)
+        self.stationary_grad_rms_tol = float(stationary_grad_rms_tol)
+        self.stationary_grad_max_tol = float(stationary_grad_max_tol)
+
+    def _use_full_fd_for(self, n_atoms: int) -> bool:
+        return bool(
+            self.use_exact_hessian
+            or self.hessian_mode == "full_fd"
+            or (self.full_fd_hessian_max_atoms > 0 and int(n_atoms) <= self.full_fd_hessian_max_atoms)
+        )
 
     def _clash_result(self, min_d: float) -> VerificationResult:
         cfg = self.cfg
@@ -913,7 +1038,7 @@ class MatrixFreeSaddleVerifier:
                 if float(np.linalg.norm(disp)) > 1.0e-8:
                     seed_dir = disp / float(np.linalg.norm(disp))
 
-        if self.use_exact_hessian:
+        if self._use_full_fd_for(mol_ts.n_atoms):
             freqs, v1_unit, spec_ok, n_h = exact_numerical_hessian_modes(
                 self.oracle, mol_ts, delta_bohr=self.delta_bohr
             )
@@ -951,7 +1076,12 @@ class MatrixFreeSaddleVerifier:
         bar_rev = float("nan")
         if self.check_irc and v1_unit is not None and nu1 < -20.0:
             irc_out = damped_irc_single_ended(
-                self.oracle, mol_ts, v1_unit, mol_r, n_steps=self.irc_steps
+                self.oracle,
+                mol_ts,
+                v1_unit,
+                mol_r,
+                n_steps=self.irc_steps,
+                lbfgs_finish_steps=self.irc_lbfgs_finish_steps,
             )
             n_evals += int(irc_out["n_evals"])  # type: ignore[arg-type]
             irc_label = str(irc_out["irc_label"])
@@ -965,10 +1095,16 @@ class MatrixFreeSaddleVerifier:
             if np.isfinite(e_p_eh):
                 bar_rev = (e_ts - e_p_eh) * HARTREE_TO_KCAL_MOL
 
+        stationary_ok = bool(
+            np.isfinite(g_rms)
+            and np.isfinite(g_max)
+            and g_rms <= self.stationary_grad_rms_tol
+            and g_max <= self.stationary_grad_max_tol
+        )
         if not is_index1:
             status = "non_index1"
         elif irc_label == "one_R" and irc_connected and chan_key is not None and x_p_irc is not None:
-            status = "verified_one_R"
+            status = "verified_one_R" if ((not self.require_stationary_grad) or stationary_ok) else "non_stationary"
         elif irc_label == "both_R":
             status = "index1_both_R"
         else:
@@ -1028,6 +1164,7 @@ class MatrixFreeSaddleVerifier:
             "p_both_r": -p_both_r,
             "raw_reward": raw_reward,
             "reward_capped": 1.0 if ((not is_verified) and np.isfinite(raw_reward) and raw_reward > 0.0) else 0.0,
+            "stationary_ok": 1.0 if stationary_ok else 0.0,
         }
         if not s2_valid:
             reward_components["s2_invalid"] = 1.0
@@ -1058,6 +1195,9 @@ class MatrixFreeSaddleVerifier:
             reward_components=reward_components,
             n_oracle_evals=n_evals,
             v1_mw_unit=v1_mw_unit,
+            ts_grad_rms_eh_bohr=g_rms,
+            ts_grad_max_eh_bohr=g_max,
+            stationary_ok=stationary_ok,
         )
 
     def search_and_verify_single_ended(
@@ -1070,6 +1210,7 @@ class MatrixFreeSaddleVerifier:
         gad_steps: int = 16,
         e_r_eh: float | None = None,
         seed_mode_mw: np.ndarray | None = None,
+        gad_finish_prfo_steps: int | None = None,
     ) -> tuple[MoleculeInput, VerificationResult]:
         """Run BE-seeded or mode-seeded GAD search then single-ended Morse index-1 + IRC verification."""
         seed_mw_in: np.ndarray | None = None
@@ -1098,6 +1239,7 @@ class MatrixFreeSaddleVerifier:
                 seed_mode_mw=seed_mw_in,
                 n_steps=gad_steps,
                 delta_bohr=self.delta_bohr,
+                prefer_negative_curvature=self.prefer_negative_curvature,
             )
             if seed_mw_in is not None and v1_gad is not None:
                 cand_mw = cart_mode_to_mw(
@@ -1106,7 +1248,29 @@ class MatrixFreeSaddleVerifier:
                 if float(np.linalg.norm(cand_mw)) > 1.0e-12:
                     verify_seed_mw = cand_mw
         else:
-            refined, n_gad = mol_ts, 0
+            refined, v1_gad, n_gad = mol_ts, None, 0
+
+        finish_steps = self.gad_finish_prfo_steps if gad_finish_prfo_steps is None else int(gad_finish_prfo_steps)
+        if finish_steps > 0 and min_interatomic_distance(refined.coords_ang) >= self.cfg.min_dist_cutoff_ang:
+            from rxnrlvr.qct.dynamics import prfo_optimize_saddle
+
+            pr_res = prfo_optimize_saddle(
+                self.oracle,
+                refined,
+                target_mode_cart=v1_gad,
+                max_steps=finish_steps,
+                grad_rms_tol=self.stationary_grad_rms_tol,
+                grad_max_tol=self.stationary_grad_max_tol,
+                eps_bohr=self.delta_bohr,
+                final_hessian_on_fail=False,
+            )
+            n_gad += int(pr_res.oracle_calls)
+            if np.isfinite(pr_res.energy_eh) and min_interatomic_distance(pr_res.coords_ang) >= 0.55:
+                refined = MoleculeInput(
+                    mol_ts.atomic_numbers, pr_res.coords_ang, mol_ts.charge, mol_ts.uhf
+                )
+                if pr_res.evecs_mw.ndim == 2 and pr_res.evecs_mw.shape[1] > 0:
+                    verify_seed_mw = pr_res.evecs_mw[:, 0].reshape(mol_ts.n_atoms, 3)
         ver = self.verify_single_ended(
             refined,
             mol_r,
@@ -1194,7 +1358,7 @@ class MatrixFreeSaddleVerifier:
         bar_rev = (e_ts - float(e_p_eh)) * HARTREE_TO_KCAL_MOL
 
         seed_dir = mol_p.coords_ang - mol_r.coords_ang
-        if self.use_exact_hessian:
+        if self._use_full_fd_for(mol_ts.n_atoms):
             freqs, v1_unit, spec_ok, n_h = exact_numerical_hessian_modes(
                 self.oracle, mol_ts, delta_bohr=self.delta_bohr
             )
@@ -1221,12 +1385,28 @@ class MatrixFreeSaddleVerifier:
         irc_label = "not_run"
         if self.check_irc and v1_unit is not None and nu1 < -20.0:
             irc_connected, irc_score, n_irc = damped_irc_double_ended(
-                self.oracle, mol_ts, v1_unit, mol_r, mol_p, n_steps=self.irc_steps
+                self.oracle,
+                mol_ts,
+                v1_unit,
+                mol_r,
+                mol_p,
+                n_steps=self.irc_steps,
+                lbfgs_finish_steps=self.irc_lbfgs_finish_steps,
             )
             n_evals += n_irc
             irc_label = "double_ok" if irc_connected else "double_fail"
 
-        status = "verified_double" if (is_index1 and irc_connected) else ("non_index1" if not is_index1 else "index1_no_R")
+        stationary_ok = bool(
+            np.isfinite(g_rms)
+            and np.isfinite(g_max)
+            and g_rms <= self.stationary_grad_rms_tol
+            and g_max <= self.stationary_grad_max_tol
+        )
+        status = (
+            ("verified_double" if ((not self.require_stationary_grad) or stationary_ok) else "non_stationary")
+            if (is_index1 and irc_connected)
+            else ("non_index1" if not is_index1 else "index1_no_R")
+        )
         is_verified = status == "verified_double"
         grad_scale = max(float(cfg.grad_scale_eh_bohr), 1.0e-12)
         imag_scale = max(float(cfg.imag_scale_cm1), 1.0e-12)
@@ -1272,6 +1452,7 @@ class MatrixFreeSaddleVerifier:
             "irc_bonus": b_irc,
             "raw_reward": raw_reward,
             "reward_capped": 1.0 if ((not is_verified) and np.isfinite(raw_reward) and raw_reward > 0.0) else 0.0,
+            "stationary_ok": 1.0 if stationary_ok else 0.0,
         }
         if not s2_valid:
             reward_components["s2_invalid"] = 1.0
@@ -1286,4 +1467,7 @@ class MatrixFreeSaddleVerifier:
             reward_components=reward_components,
             n_oracle_evals=n_evals,
             v1_mw_unit=v1_mw_unit,
+            ts_grad_rms_eh_bohr=g_rms,
+            ts_grad_max_eh_bohr=g_max,
+            stationary_ok=stationary_ok,
         )
