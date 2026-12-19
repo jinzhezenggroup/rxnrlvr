@@ -470,6 +470,83 @@ def test_prfo_v4_trust_region_rejection_and_convergence() -> None:
     assert res.final_grad_rms_eh_bohr == pytest.approx(res.grad_rms_eh_bohr)
     assert res.min_grad_rms_eh_bohr <= res.init_grad_rms_eh_bohr
 
+    # Subtest B: when ALL 4 trials (bt=0..3) spike (> 2*rms_f), prfo_v4 MUST reject and keep pos_b unchanged
+    an_all = _AnalyticWrapperOracle(base_ora)
+    orig_eval_all = an_all.evaluate_one
+    trial_count = {"n": 0}
+
+    def _always_spike_eval(mol: MoleculeInput, *, want_forces: bool = True):
+        e, f, ok, s2 = orig_eval_all(mol, want_forces=want_forces)
+        disp_b = float(np.max(np.linalg.norm((mol.coords_ang - x_start) * BOHR_PER_ANGSTROM, axis=1)))
+        if disp_b > 1.0e-12 and f is not None:
+            trial_count["n"] += 1
+            return e + 5.0, f * 10.0, True, s2
+        return e, f, ok, s2
+
+    an_all.evaluate_one = _always_spike_eval  # type: ignore[method-assign]
+    res_rej, _ = _prfo_optimize_saddle_pluggable(
+        an_all,  # type: ignore[arg-type]
+        mol_init,
+        hessian_method="analytic",
+        hessian_fn=None,
+        seed_hessian_mw=None,
+        seed_vecs_mw=None,
+        n_lanczos=6,
+        use_analytic_hvp=False,
+        grid_response=True,
+        max_steps=10,
+        grad_rms_tol=1.0e-3,
+        grad_max_tol=2.5e-3,
+        trust_bohr_init=0.12,
+        recompute_hessian_every=10,
+        eps_bohr=2.0e-3,
+        ts_nu2_min_cm1=-20.0,
+        optimizer="prfo_v4",
+        final_hessian_on_fail=False,
+    )
+    assert trial_count["n"] == 4
+    assert res_rej.converged is False
+    np.testing.assert_allclose(res_rej.coords_ang, x_start, atol=1.0e-12)
+
+    # Subtest C: near-zero dE_pred with negative rho (-1.0) on a clean gradient-reducing step is accepted on bt=0
+    an_cancel = _AnalyticWrapperOracle(base_ora)
+    orig_eval_c = an_cancel.evaluate_one
+    e0_c, f0_c, _, _ = base_ora.evaluate_one(mol_init)
+    assert f0_c is not None
+    c_calls = {"n": 0}
+
+    def _cancel_eval(mol: MoleculeInput, *, want_forces: bool = True):
+        disp_b = float(np.max(np.linalg.norm((mol.coords_ang - x_start) * BOHR_PER_ANGSTROM, axis=1)))
+        if disp_b > 1.0e-12:
+            c_calls["n"] += 1
+            # Huge energy mismatch (|rho| >> 5.0) while cutting gradient RMS by 10x -> exercises rho_wild override
+            return float(e0_c) + 1.0e3, f0_c * 0.1, True, 0.0
+        return orig_eval_c(mol, want_forces=want_forces)
+
+    an_cancel.evaluate_one = _cancel_eval  # type: ignore[method-assign]
+    res_c, _ = _prfo_optimize_saddle_pluggable(
+        an_cancel,  # type: ignore[arg-type]
+        mol_init,
+        hessian_method="analytic",
+        hessian_fn=None,
+        seed_hessian_mw=None,
+        seed_vecs_mw=None,
+        n_lanczos=6,
+        use_analytic_hvp=False,
+        grid_response=True,
+        max_steps=1,
+        grad_rms_tol=1.0e-6,
+        grad_max_tol=1.0e-6,
+        trust_bohr_init=0.12,
+        recompute_hessian_every=10,
+        eps_bohr=2.0e-3,
+        ts_nu2_min_cm1=-20.0,
+        optimizer="prfo_v4",
+        final_hessian_on_fail=False,
+    )
+    assert c_calls["n"] == 1
+    assert float(np.max(np.abs(res_c.coords_ang - x_start))) > 1.0e-6
+
 
 def test_final_hessian_on_fail_skips_wasted_hessian() -> None:
     rec, base_ora, _ = _make_step(seed=0, pert=0.0)
@@ -575,10 +652,13 @@ def _install_fake_geometric(monkeypatch: pytest.MonkeyPatch, run_fn: Any) -> Non
         def __init__(self, molecule: Any) -> None:
             self.M = molecule
 
-    class _FakeEngineError(Exception):
+    class _FakeGeometricError(Exception):
         pass
 
-    class _FakeNotConvError(Exception):
+    class _FakeEngineError(_FakeGeometricError):
+        pass
+
+    class _FakeNotConvError(_FakeGeometricError):
         pass
 
     class _FakeMolecule:
@@ -590,8 +670,10 @@ def _install_fake_geometric(monkeypatch: pytest.MonkeyPatch, run_fn: Any) -> Non
             pass
 
     eng_mod.Engine = _FakeEngine  # type: ignore[attr-defined]
+    err_mod.Error = _FakeGeometricError  # type: ignore[attr-defined]
     err_mod.EngineError = _FakeEngineError  # type: ignore[attr-defined]
     err_mod.GeomOptNotConvergedError = _FakeNotConvError  # type: ignore[attr-defined]
+    pkg.errors = err_mod  # type: ignore[attr-defined]
     mol_mod.Molecule = _FakeMolecule  # type: ignore[attr-defined]
     opt_mod.run_optimizer = run_fn  # type: ignore[attr-defined]
 

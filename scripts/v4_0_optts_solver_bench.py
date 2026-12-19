@@ -914,7 +914,9 @@ def run_dft_replay(args: argparse.Namespace) -> int:
 
     queue_by_uuid, q_sha = load_anon_queue(args.queue_json)
     v_meta, verdicts_by_uuid, v_sha = load_anon_verdicts(args.verdicts_json)
-    archived_df = bool(v_meta.get("resume_fingerprint", {}).get("density_fit", False))
+    archived_fp = v_meta.get("resume_fingerprint", {})
+    archived_df = bool(archived_fp.get("density_fit", False))
+    archived_max_prfo_steps = archived_fp.get("max_prfo_steps")
     if bool(args.density_fit) != archived_df and bool(args.reuse_cached_prfo) and ("prfo" in solvers):
         raise ValueError(
             f"Refusing to mix --density-fit={bool(args.density_fit)} with archived v3 verdicts "
@@ -950,6 +952,7 @@ def run_dft_replay(args: argparse.Namespace) -> int:
         "selected_uuids": [x["candidate_uuid"] for x in selected],
         "solvers": solvers,
         "reuse_cached_prfo": bool(args.reuse_cached_prfo),
+        "archived_max_prfo_steps": archived_max_prfo_steps if bool(args.reuse_cached_prfo) else None,
         "max_prfo_steps": int(args.max_prfo_steps),
         "connectivity_steps": int(args.connectivity_steps),
         "xc": str(args.xc),

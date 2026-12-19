@@ -759,7 +759,7 @@ def _prfo_optimize_saddle_pluggable(
                 dx_mw *= scale
 
             accepted = False
-            best_trial: tuple[float, np.ndarray, float, np.ndarray, np.ndarray, float, np.ndarray, bool] | None = None
+            best_trial: tuple[float, np.ndarray, float, np.ndarray, np.ndarray, float, np.ndarray] | None = None
             for bt in range(4):  # initial attempt + up to 3 shrinks (0.5x each)
                 pos_try = pos_b + dx_cart
                 mol_try = MoleculeInput(
@@ -773,7 +773,10 @@ def _prfo_optimize_saddle_pluggable(
                     if new_rms < min_grad_rms_seen:
                         min_grad_rms_seen = new_rms
                     de_actual = float(e_new - e_cur)
-                    de_pred = float(np.dot(g_cur_mw, dx_mw) + 0.5 * np.dot(dx_mw, h_mw @ dx_mw))
+                    g_dot_s = float(np.dot(g_cur_mw, dx_mw))
+                    s_h_s = float(np.dot(dx_mw, h_mw @ dx_mw))
+                    de_pred = g_dot_s + 0.5 * s_h_s
+                    de_scale = max(1.0e-12, 1.0e-4 * abs(g_dot_s), 1.0e-4 * abs(s_h_s))
                     if abs(de_pred) > 1.0e-12:
                         rho = de_actual / de_pred
                     else:
@@ -782,7 +785,9 @@ def _prfo_optimize_saddle_pluggable(
                         )
                     rho_good = bool(np.isfinite(rho) and 0.1 <= rho <= 2.5)
                     rho_wild = bool((not np.isfinite(rho)) or rho < -0.5 or rho > 5.0)
-                    if abs(de_pred) <= 1.0e-12 and new_rms <= rms_f:
+                    # Near-zero dE_pred from uphill/downhill mode cancellation at a saddle can flip rho;
+                    # do not treat a clean gradient-reducing step as wildly bad.
+                    if new_rms <= rms_f * 0.9 or (abs(de_pred) <= de_scale and new_rms <= rms_f):
                         rho_wild = False
                     grad_ok = bool(new_rms <= rms_f * 1.15)
                     not_spiked = bool(new_rms <= rms_f * 2.0)
@@ -796,7 +801,6 @@ def _prfo_optimize_saddle_pluggable(
                             g_new_mw,
                             float(s2_new),
                             dx_mw.copy(),
-                            good_step,
                         )
                     if good_step:
                         h_mw = bofill_hessian_update(h_mw, dx_mw, g_new_mw - g_cur_mw)
@@ -819,11 +823,12 @@ def _prfo_optimize_saddle_pluggable(
                 dx_mw *= 0.5
 
             if (not accepted) and best_trial is not None:
-                b_rms, pos_try, e_new, f_new, g_new_mw, s2_new, dx_mw_best, good_for_bofill = best_trial
-                if good_for_bofill or b_rms <= rms_f * 1.25:
-                    h_mw = bofill_hessian_update(h_mw, dx_mw_best, g_new_mw - g_cur_mw)
-                pos_b, e_cur, f_cur, g_cur_mw, s2_cur = pos_try, e_new, f_new, g_new_mw, s2_new
-                accepted = True
+                b_rms, pos_try, e_new, f_new, g_new_mw, s2_new, dx_mw_best = best_trial
+                if b_rms <= rms_f * 1.25:
+                    if b_rms <= rms_f * 1.15:
+                        h_mw = bofill_hessian_update(h_mw, dx_mw_best, g_new_mw - g_cur_mw)
+                    pos_b, e_cur, f_cur, g_cur_mw, s2_cur = pos_try, e_new, f_new, g_new_mw, s2_new
+                    accepted = True
             if not accepted:
                 break
 
@@ -924,6 +929,7 @@ def _geometric_tric_optimize_saddle(
     single-engine ``compute_hessian_mw_for_oracle`` helper as P-RFO.
     """
     try:
+        from geometric import errors as _geom_errors
         from geometric.engine import Engine as _GeometricEngine
         from geometric.errors import EngineError as _GeometricEngineError
         from geometric.errors import GeomOptNotConvergedError as _GeometricNotConvError
@@ -934,6 +940,18 @@ def _geometric_tric_optimize_saddle(
             "optimizer='geometric_tric' requires the 'geometric' package "
             "(not installed in this environment; zero silent fallback)."
         ) from exc
+    _geom_base_err = getattr(_geom_errors, "Error", None)
+    _geom_exc_types: tuple[type[BaseException], ...] = (
+        _GeometricNotConvError,
+        _GeometricEngineError,
+        RuntimeError,
+        ValueError,
+        OSError,
+    ) + (
+        (_geom_base_err,)
+        if isinstance(_geom_base_err, type) and issubclass(_geom_base_err, BaseException)
+        else ()
+    )
 
     n = mol_init.n_atoms
     masses_au = atomic_masses_au(mol_init.atomic_numbers)
@@ -1162,6 +1180,11 @@ def _geometric_tric_optimize_saddle(
         root_logger = logging.getLogger()
         prev_handlers = list(root_logger.handlers)
         prev_level = root_logger.level
+        prev_disabled = {
+            name: lg.disabled
+            for name, lg in list(logging.Logger.manager.loggerDict.items())
+            if isinstance(lg, logging.Logger)
+        }
         with tempfile.TemporaryDirectory(prefix="rxnrlvr_geom_") as tmpdir:
             hess_path = os.path.join(tmpdir, "init_hess.txt")
             np.savetxt(hess_path, h_cart0, fmt="%.16e")
@@ -1198,7 +1221,7 @@ def _geometric_tric_optimize_saddle(
                 geom_converged = True
             except OracleBudgetExceededError:
                 eng.budget_exhausted = True
-            except (_GeometricNotConvError, _GeometricEngineError, RuntimeError, ValueError, OSError):
+            except _geom_exc_types:
                 geom_converged = False
             finally:
                 cur_handlers = list(root_logger.handlers)
@@ -1211,6 +1234,10 @@ def _geometric_tric_optimize_saddle(
                             pass
                 root_logger.handlers[:] = prev_handlers
                 root_logger.setLevel(prev_level)
+                for name, was_disabled in prev_disabled.items():
+                    lg = logging.Logger.manager.loggerDict.get(name)
+                    if isinstance(lg, logging.Logger):
+                        lg.disabled = was_disabled
 
         calls += int(eng.extra_calls)
         steps_done = max(0, int(eng.n_evals) - 1) if eng.n_evals > 0 else 0
