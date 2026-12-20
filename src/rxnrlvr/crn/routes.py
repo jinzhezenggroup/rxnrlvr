@@ -38,6 +38,42 @@ _LN_10: float = math.log(10.0)
 _EXP_UNDERFLOW_LN: float = -745.0
 
 EYRING_RATE_MODEL: str = "eyring_electronic_barrier_no_zpe_no_entropy"
+VALID_EYRING_REFERENCE_MODES: tuple[str, ...] = ("common_reactant", "local_barrier")
+
+
+def build_eyring_reference_state_policy(
+    selected_mode: str,
+    *,
+    local_ref_divergence_warn_kcal: float = 0.5,
+) -> dict[str, Any]:
+    """Return structured metadata documenting the Eyring energy-reference policy (Issue #18)."""
+    if not isinstance(selected_mode, str) or not selected_mode.strip():
+        raise ValueError(
+            f"reference_mode must be a non-empty string in {VALID_EYRING_REFERENCE_MODES!r}, "
+            f"got {selected_mode!r}."
+        )
+    norm = selected_mode.lower().strip()
+    if norm not in VALID_EYRING_REFERENCE_MODES:
+        raise ValueError(
+            f"Unknown reference_mode {selected_mode!r}; expected one of {VALID_EYRING_REFERENCE_MODES!r}."
+        )
+    return {
+        "selected_mode": norm,
+        "default_mode": "common_reactant",
+        "fast_interconversion_regime": "curtin_hammett_common_reactant",
+        "slow_interconversion_regime": "conformer_resolved_local_barrier",
+        "requires_common_reference_for_physical_branching": True,
+        "local_ref_divergence_warn_kcal": float(local_ref_divergence_warn_kcal),
+        "curtin_hammett_applicability_note": (
+            "Comparing competing channels via a common reactant energy reference (equivalent "
+            "to comparing transition-state energies/free energies directly) assumes rapid "
+            "reactant conformer equilibration (Curtin-Hammett regime, k_conf >> k_rxn). "
+            "When conformer interconversion is slow (k_conf <= k_rxn), conformers must be "
+            "retained as distinct kinetic states with explicit initial populations and "
+            "interconversion barriers. Unaligned per-edge local electronic barriers must "
+            "never be reported directly as physical product branching ratios."
+        ),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -590,11 +626,19 @@ def compute_eyring_branching(
       than ``local_ref_divergence_warn_kcal`` (default 0.5 kcal/mol), emits an explicit
       ``local_ref_divergence_kcal`` warning and reports the branching shift vs local barriers.
     """
-    ref_mode = str(reference_mode).lower().strip()
-    if ref_mode not in ("common_reactant", "local_barrier"):
+    if not isinstance(reference_mode, str) or not reference_mode.strip():
         raise ValueError(
             f"Unknown reference_mode {reference_mode!r}; expected 'common_reactant' or 'local_barrier'."
         )
+    ref_mode = reference_mode.lower().strip()
+    if ref_mode not in VALID_EYRING_REFERENCE_MODES:
+        raise ValueError(
+            f"Unknown reference_mode {reference_mode!r}; expected 'common_reactant' or 'local_barrier'."
+        )
+    ref_policy = build_eyring_reference_state_policy(
+        ref_mode,
+        local_ref_divergence_warn_kcal=float(local_ref_divergence_warn_kcal),
+    )
     temps = [float(t) for t in temperatures_k]
     for t in temps:
         if (not math.isfinite(t)) or t <= 0.0:
@@ -893,6 +937,7 @@ def compute_eyring_branching(
         "rate_model": EYRING_RATE_MODEL,
         "is_rrkm": False,
         "reference_mode": ref_mode,
+        "reference_state_policy": ref_policy,
         "note": (
             "Harmonic Eyring estimate from electronic barriers only: "
             "k(T) = (k_B * T / h) * exp(-max(E_a, 0) / (R * T)). "
@@ -918,7 +963,9 @@ __all__ = [
     "EYRING_RATE_MODEL",
     "KB_OVER_H_S_PER_K",
     "R_KCAL_MOL_K",
+    "VALID_EYRING_REFERENCE_MODES",
     "_extract_multistep_routes",
+    "build_eyring_reference_state_policy",
     "compute_eyring_branching",
     "compute_root_reachable_strict_subgraph",
     "extract_multistep_routes",

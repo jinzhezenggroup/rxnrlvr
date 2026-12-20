@@ -362,6 +362,7 @@ def _recompute_dft_eyring(
     root_species_key: str | None,
     temperatures_k: tuple[float, ...],
     include_rerouted: bool = False,
+    reference_mode: str = "common_reactant",
 ) -> dict[str, Any]:
     step_dicts: list[dict[str, Any]] = []
     for row in rows:
@@ -400,7 +401,7 @@ def _recompute_dft_eyring(
     return compute_eyring_branching(
         {"root_species_key": root_species_key, "steps": step_dicts},
         temperatures_k=temperatures_k,
-        reference_mode="common_reactant",
+        reference_mode=str(reference_mode),
     )
 
 
@@ -582,11 +583,30 @@ def _certify_queue(
         if root_key is not None and str(root_key).strip()
         else None
     )
+    eyring_ref_mode = str(getattr(args, "eyring_reference_mode", "common_reactant"))
+    companion_ref_mode = "local_barrier" if eyring_ref_mode == "common_reactant" else "common_reactant"
     eyring_strict = _recompute_dft_eyring(
-        rows_out, root_species_key=root_key, temperatures_k=temps, include_rerouted=False
+        rows_out,
+        root_species_key=root_key,
+        temperatures_k=temps,
+        include_rerouted=False,
+        reference_mode=eyring_ref_mode,
+    )
+    eyring_strict_companion = _recompute_dft_eyring(
+        rows_out,
+        root_species_key=root_key,
+        temperatures_k=temps,
+        include_rerouted=False,
+        reference_mode=companion_ref_mode,
     )
     eyring_with_rerouted = (
-        _recompute_dft_eyring(rows_out, root_species_key=root_key, temperatures_k=temps, include_rerouted=True)
+        _recompute_dft_eyring(
+            rows_out,
+            root_species_key=root_key,
+            temperatures_k=temps,
+            include_rerouted=True,
+            reference_mode=eyring_ref_mode,
+        )
         if args.certify_rerouted_endpoints
         else None
     )
@@ -625,6 +645,8 @@ def _certify_queue(
             "max_cycle": int(args.max_cycle),
             "cache_dir": str(oracle.cache_dir) if oracle.cache_dir is not None else None,
             "connectivity_method": "bidirectional_endpoint_connectivity",
+            "eyring_reference_mode": eyring_ref_mode,
+            "eyring_reference_state_policy": eyring_strict.get("reference_state_policy"),
         },
         "summary": {
             "n_candidates": len(rows_out),
@@ -643,6 +665,7 @@ def _certify_queue(
             ),
             "root_reachability_warning": root_subgraph["warning"] if root_subgraph is not None else None,
             "eyring_reference_mode": eyring_strict.get("reference_mode"),
+            "eyring_reference_state_policy": eyring_strict.get("reference_state_policy"),
             "eyring_warnings": eyring_strict.get("warnings", []),
         },
         "accounting": {
@@ -656,6 +679,7 @@ def _certify_queue(
         },
         "root_reachable_strict_subgraph": root_subgraph,
         "eyring_branching_dft": eyring_strict,
+        "eyring_branching_dft_sensitivity": eyring_strict_companion,
         "eyring_branching_dft_including_rerouted": eyring_with_rerouted,
         "certifications": rows_out,
     }
@@ -708,6 +732,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-cycle", type=int, default=120)
     ap.add_argument("--cpu-only", action="store_true")
     ap.add_argument("--temperatures-k", type=str, default="298.15,600.0,1000.0")
+    ap.add_argument(
+        "--eyring-reference-mode",
+        choices=("common_reactant", "local_barrier"),
+        default="common_reactant",
+        help=(
+            "Primary Eyring reactant energy reference mode (default: common_reactant / "
+            "Curtin-Hammett regime; complementary sensitivity table is always emitted)."
+        ),
+    )
     ap.add_argument("--resume", dest="resume", action="store_true")
     ap.add_argument("--no-resume", dest="resume", action="store_false")
     ap.set_defaults(resume=True)
@@ -762,6 +795,9 @@ def main(argv: list[str] | None = None) -> int:
                     "summary": payload["summary"],
                     "root_reachable_strict_subgraph": payload.get("root_reachable_strict_subgraph"),
                     "eyring_reference_mode": payload.get("eyring_branching_dft", {}).get("reference_mode"),
+                    "eyring_reference_state_policy": payload.get("eyring_branching_dft", {}).get(
+                        "reference_state_policy"
+                    ),
                 }
             )
 
