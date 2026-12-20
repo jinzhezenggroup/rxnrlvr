@@ -1,4 +1,4 @@
-"""Unit tests for scripts/v3_0_convert_rdb7_rad.py (streaming R-only RDB7-Rad converter)."""
+"""Unit tests for scripts/archive/v3/v3_0_convert_rdb7_rad.py (streaming R-only RDB7-Rad converter)."""
 from __future__ import annotations
 
 import csv
@@ -17,6 +17,8 @@ from typing import Any
 import numpy as np
 import pytest
 
+pytestmark = pytest.mark.archive
+
 from rxnrlvr.data import (
     FORBIDDEN_SINGLE_ENDED_NPZ_KEYS,
     audit_single_ended_npz,
@@ -28,7 +30,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_converter_module() -> Any:
-    script_path = REPO_ROOT / "scripts" / "v3_0_convert_rdb7_rad.py"
+    script_path = REPO_ROOT / "scripts" / "archive" / "v3" / "v3_0_convert_rdb7_rad.py"
     spec = importlib.util.spec_from_file_location("v3_0_convert_rdb7_rad", script_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -416,12 +418,13 @@ def test_convert_rdb7_rad_rejects_bad_inputs_and_is_torch_free(tmp_path: Path) -
 
     # Torch-free subprocess import guard
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    src_path = str(REPO_ROOT / "src")
+    env["PYTHONPATH"] = f"{src_path}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_path
     code = (
         "import importlib.util, sys\n"
         "sys.modules['torch'] = None\n"
         "spec = importlib.util.spec_from_file_location('c', "
-        f"{str(REPO_ROOT / 'scripts' / 'v3_0_convert_rdb7_rad.py')!r})\n"
+        f"{str(REPO_ROOT / 'scripts' / 'archive' / 'v3' / 'v3_0_convert_rdb7_rad.py')!r})\n"
         "m = importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(m)\n"
         "print('TORCH_FREE_CONV_OK')\n"

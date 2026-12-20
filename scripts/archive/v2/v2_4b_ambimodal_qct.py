@@ -595,7 +595,7 @@ def _phase_discover_and_qct(args: argparse.Namespace) -> None:
                 "ts_coords_ang": best_prfo.coords_ang.tolist(),
             }
 
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[3]
     out = {
         "schema": "rxnrlvr-evidence/v1",
         "issue": "#218 (V2-4 Flagship B: Zero-Product Ambimodal/VRI Discovery + Conservative NVE QCT)",
@@ -691,7 +691,7 @@ def main() -> None:
     ap.add_argument(
         "--out-evidence",
         type=Path,
-        default=Path(__file__).resolve().parents[1] / "docs" / "evidence" / "v2_4_flagship_b_ambimodal_qct_20261215.json",
+        default=Path(__file__).resolve().parents[3] / "docs" / "evidence" / "v2_4_flagship_b_ambimodal_qct_20261215.json",
     )
     ap.add_argument("--xc", type=str, default="wb97x")
     ap.add_argument("--basis", type=str, default="def2-svp")

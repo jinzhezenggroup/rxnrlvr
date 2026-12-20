@@ -178,7 +178,7 @@ def main() -> None:
     ap.add_argument(
         "--out-evidence",
         type=Path,
-        default=Path(__file__).resolve().parents[1] / "docs" / "evidence" / "v2_3a_gate_g3_20261214.json",
+        default=Path(__file__).resolve().parents[3] / "docs" / "evidence" / "v2_3a_gate_g3_20261214.json",
     )
     args = ap.parse_args()
 
@@ -437,7 +437,7 @@ def main() -> None:
     cand_export_path = args.v2_3a_dir / "v2_3a_blind_candidates_for_dft.json"
     cand_export_path.write_text(json.dumps(dft_export, indent=2) + "\n", encoding="utf-8")
 
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[3]
     evidence = {
         "schema": "rxnrlvr-evidence/v1",
         "issue": "#216 (V2-3A 5-arm ablation, TTS & classical SE-GAD)",

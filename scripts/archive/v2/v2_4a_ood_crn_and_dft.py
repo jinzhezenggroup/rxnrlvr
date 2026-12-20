@@ -101,7 +101,7 @@ def _phase_discover(args: argparse.Namespace) -> None:
         if sid not in chosen_step_ids and len(chosen_step_ids) < args.max_dft_steps:
             chosen_step_ids.append(sid)
 
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[3]
     out = {
         "schema": "rxnrlvr-crn/v1",
         "issue": "#218 (Flagship A: OOD Open-Shell Multi-Step CRN Discovery)",
@@ -211,7 +211,7 @@ def _phase_certify_dft(args: argparse.Namespace) -> None:
                 break
 
     n_passed = sum(1 for c in certs if c["passed_full_certification"])
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[3]
     evidence = {
         "schema": "rxnrlvr-evidence/v1",
         "issue": "#218 (V2-4 Flagship A: OOD Open-Shell Multi-Step CRN + Full Hybrid DFT Certification)",
@@ -280,7 +280,7 @@ def main() -> None:
     ap.add_argument(
         "--out-evidence",
         type=Path,
-        default=Path(__file__).resolve().parents[1] / "docs" / "evidence" / "v2_4_flagship_a_crn_dft_20261215.json",
+        default=Path(__file__).resolve().parents[3] / "docs" / "evidence" / "v2_4_flagship_a_crn_dft_20261215.json",
     )
     ap.add_argument("--max-generations", type=int, default=2)
     ap.add_argument("--max-species-expand", type=int, default=4)

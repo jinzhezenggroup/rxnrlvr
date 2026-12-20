@@ -41,7 +41,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_freeze_script_module() -> Any:
-    script_path = REPO_ROOT / "scripts" / "v3_0_freeze_splits.py"
+    script_path = REPO_ROOT / "scripts" / "archive" / "v3" / "v3_0_freeze_splits.py"
     spec = importlib.util.spec_from_file_location("v3_0_freeze_splits", script_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -578,6 +578,7 @@ def test_split_radical_worlds_and_v2_dev_ids_constant() -> None:
         )
 
 
+@pytest.mark.archive
 def test_freeze_script_end_to_end_and_fail_closed(tmp_path: Path) -> None:
     mod = _load_freeze_script_module()
     assert mod._safe_git_sha(tmp_path) == "unknown"
@@ -784,15 +785,31 @@ def test_every_target_field_and_homodimer_and_evidence_contract(tmp_path: Path) 
         assert set(V2_DEV_HYPOTHESIS_RADICAL_IDS) <= set(dm2["split_reaction_ids"]["bh9_blind_test"])
         assert set(V2_DEV_HYPOTHESIS_RADICAL_IDS).isdisjoint(set(dm2["split_reaction_ids"]["bh9_rl_pool"]))
 
-    # 5. Torch-free import guard for rxnrlvr.data and scripts/v3_0_freeze_splits.py
+    # 5. Torch-free import guard for rxnrlvr.data
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    src_path = str(REPO_ROOT / "src")
+    env["PYTHONPATH"] = f"{src_path}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_path
+    code = (
+        "import sys\n"
+        "sys.modules['torch'] = None\n"
+        "import rxnrlvr.data\n"
+        "print('TORCH_FREE_OK')\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert "TORCH_FREE_OK" in proc.stdout
+
+
+@pytest.mark.archive
+def test_archived_freeze_script_is_torch_free() -> None:
+    env = dict(os.environ)
+    src_path = str(REPO_ROOT / "src")
+    env["PYTHONPATH"] = f"{src_path}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_path
     code = (
         "import importlib.util, sys\n"
         "sys.modules['torch'] = None\n"
-        "import rxnrlvr.data\n"
         "spec = importlib.util.spec_from_file_location('s', "
-        f"{str(REPO_ROOT / 'scripts' / 'v3_0_freeze_splits.py')!r})\n"
+        f"{str(REPO_ROOT / 'scripts' / 'archive' / 'v3' / 'v3_0_freeze_splits.py')!r})\n"
         "m = importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(m)\n"
         "print('TORCH_FREE_OK')\n"
@@ -911,7 +928,32 @@ def test_review_regressions_cascade_drop_workers1_and_covalent_scale(
     p_bord = tmp_path / "bord.npz"
     save_records_npz([stripped_b], p_bord, single_ended_only=True, require_unimolecular=True, covalent_scale=1.35)
 
-    # End-to-end CLI with --covalent-scale 1.35 and --precompute-elec --workers 1
+
+@pytest.mark.archive
+def test_archived_freeze_script_covalent_scale_and_workers1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rxnrlvr.data as data_mod
+    from rxnrlvr.oracles import OracleBatchResult
+
+    class _StubOracle:
+        def evaluate_batch(self, mols: list[Any], *, want_forces: bool = False) -> OracleBatchResult:
+            n_m = len(mols)
+            conv = np.array([i % 2 == 0 for i in range(n_m)], dtype=bool)
+            e = np.array([-1.0 if ok else np.nan for ok in conv], dtype=np.float64)
+            return OracleBatchResult(
+                energies_eh=e,
+                forces_eh_bohr=None,
+                converged=conv,
+                s2_expectation=np.zeros(n_m, dtype=np.float64),
+                q_atomic=[np.zeros(m.n_atoms) for m in mols],
+                s_atomic=[np.zeros(m.n_atoms) for m in mols],
+                wiberg_val=[np.ones(m.n_atoms) for m in mols],
+            )
+
+    monkeypatch.setattr(data_mod, "build_oracle", lambda _name, **_kw: _StubOracle())
+    c_border = np.array([[0.0, 0.0, 0.0], [1.95, 0.0, 0.0], [3.41, 0.0, 0.0]])
+    rec_border = _make_record("BORD_1", [6, 6, 7], coords=c_border, family="fam_b", with_targets=True)
     mod = _load_freeze_script_module()
     ext_recs = [
         _make_record("BH9_01_1TS", [6, 6, 9], family="bh9_01", with_targets=True),
@@ -949,6 +991,7 @@ def test_review_regressions_cascade_drop_workers1_and_covalent_scale(
     assert m_b["electronic_feature_precompute"]["r_failed"] == 1
 
 
+@pytest.mark.archive
 def test_freeze_exclude_family_and_extra_provenance_fail_closed(tmp_path: Path) -> None:
     mod = _load_freeze_script_module()
     ext_recs = [

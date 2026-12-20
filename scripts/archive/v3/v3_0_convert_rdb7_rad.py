@@ -4,7 +4,7 @@
 Streams directly from ``wb97xd3_rad.tar.gz`` paired with ``wb97xd3_rad.csv`` (no full
 extraction needed) and writes a single-ended, firewall-verified ``ReactionRecord`` NPZ
 bundle (all 12 forbidden product/TS/b_p/barrier keys omitted) suitable for passing to
-``scripts/v3_0_freeze_splits.py --extra-radical-npz rdb7_rad=<OUT_NPZ>``.
+``scripts/archive/v3/v3_0_freeze_splits.py --extra-radical-npz rdb7_rad=<OUT_NPZ>``.
 
 Scientific & firewall guarantees:
 - **Zero target leakage**: ONLY opens reactant logs ``wb97xd3_rad/rxn{idx:06d}/r{idx:06d}.log``
@@ -67,7 +67,7 @@ from rxnrlvr.geometry import (
     valence_electrons,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 FAMILY_SCHEME = "per_formula_lowest_dE0_named_rmg_family"
 EXCLUDED_RMG_FAMILIES: frozenset[str] = frozenset({"", "non_rmg_family", "none", "nan"})
 RDB7_DEV15_OVERLAP_FORMULAS: frozenset[str] = frozenset({"C5H9O"})
@@ -351,7 +351,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Optional output JSON wrapped as {'rdb7_rad': {...}} ready for "
-            "scripts/v3_0_freeze_splits.py --extra-provenance-json."
+            "scripts/archive/v3/v3_0_freeze_splits.py --extra-provenance-json."
         ),
     )
     ap.add_argument(

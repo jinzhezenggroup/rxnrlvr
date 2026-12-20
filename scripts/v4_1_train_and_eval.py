@@ -19,20 +19,17 @@ for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUME
     os.environ[_var] = "1"
 
 import argparse
-import hashlib
 import json
 import math
 import multiprocessing as mp
 import re
 import shutil
 import socket
-import subprocess
 import sys
 import time
 import uuid
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -40,8 +37,17 @@ from typing import Any
 import numpy as np
 import torch
 
-from rxnrlvr.data import load_records_npz
+from rxnrlvr.data import load_records_npz, validate_manifest_split_role
 from rxnrlvr.geometry import covalent_adjacency, min_interatomic_distance
+from rxnrlvr.io_utils import (
+    assert_no_blind_key_fields,
+    atomic_write_json as _io_atomic_write_json,
+    default_data_dir,
+    safe_git_sha,
+    sanitize_json_obj,
+    sha256_bytes,
+    sha256_file,
+)
 from rxnrlvr.models.flow import (
     ConservedSaddleConfig,
     collate_records,
@@ -70,7 +76,6 @@ from rxnrlvr.rlvr.trainer import (
     _strip_record_for_single_ended,
     _worker_gad_single,
     _worker_verify_single,
-    file_sha256,
     is_valid_event_result,
     is_verified_one_r_result,
     load_checkpoint,
@@ -83,10 +88,12 @@ from rxnrlvr.rlvr.trainer import (
 from rxnrlvr.verifier.saddle import MatrixFreeSaddleVerifier, RewardConfig, VerificationResult
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_INIT_CKPT = Path("/data/lhshen/rxnrlvr/runs/v2_1b/se3d_seed0.pt")
-DEFAULT_RL_POOL = Path("/data/lhshen/rxnrlvr/frozen_v3/v3_radical_rl_pool.npz")
-DEFAULT_OUT_BASE = Path("/data/lhshen/rxnrlvr/v4")
+DEFAULT_INIT_CKPT = default_data_dir() / "runs" / "v2_1b" / "se3d_seed0.pt"
+DEFAULT_RL_POOL = default_data_dir() / "frozen_v4" / "v4_radical_rl_pool.npz"
+DEFAULT_OUT_BASE = default_data_dir() / "v4"
 SEGAD_ARM_NAME = "Classical_SE_GAD"
+
+file_sha256 = sha256_file
 
 ALLOWED_ARMS: tuple[str, ...] = (
     "A",
@@ -279,43 +286,16 @@ def build_online_oracle(
 
 
 def _sanitize_json(obj: Any) -> Any:
-    if obj is None or isinstance(obj, (bool, int, str)):
-        return obj
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
-    if isinstance(obj, Path):
-        return str(obj)
-    if isinstance(obj, np.integer):
-        return int(obj)
-    if isinstance(obj, np.floating):
-        f = float(obj)
-        return f if math.isfinite(f) else None
-    if isinstance(obj, np.bool_):
-        return bool(obj)
-    if isinstance(obj, np.ndarray):
-        return _sanitize_json(obj.tolist())
-    if isinstance(obj, dict):
-        return {str(k): _sanitize_json(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple, set)):
-        return [_sanitize_json(v) for v in obj]
-    return str(obj)
+    return sanitize_json_obj(obj)
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(_sanitize_json(payload), indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    _io_atomic_write_json(path, payload, write_sha256=False)
     return path
 
 
 def _safe_git_sha(root: Path) -> str:
-    try:
-        return subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=root, text=True, stderr=subprocess.DEVNULL
-        ).strip()
-    except Exception:
-        return "unknown"
+    return safe_git_sha(root)
 
 
 def _resolve_device(dev_arg: str) -> torch.device:
@@ -449,6 +429,12 @@ def _reserve_for_item(
     need_r_sp: bool,
     observed_max: int,
 ) -> int:
+    if gad_steps > 0 and hasattr(verifier, "worst_case_gad_calls"):
+        base = int(verifier.worst_case_gad_calls(int(n_atoms), int(gad_steps), need_r_sp=bool(need_r_sp)))
+        return max(1, base, int(observed_max))
+    if gad_steps <= 0 and hasattr(verifier, "worst_case_verify_calls"):
+        base = int(verifier.worst_case_verify_calls(int(n_atoms), need_r_sp=bool(need_r_sp)))
+        return max(1, base, int(observed_max))
     sp_calls = 2 if need_r_sp else 1
     hess_calls = (6 * int(n_atoms)) if verifier.use_exact_hessian else (2 * max(int(verifier.n_lanczos), 0))
     irc_lbfgs = max(int(getattr(verifier, "irc_lbfgs_finish_steps", 0)), 0)
@@ -592,6 +578,10 @@ def _precompute_reactant_energies(
 
 def assert_anon_export_clean(anon_payload: dict[str, Any], *, observed_arm: str) -> None:
     """Fail-closed check ensuring zero arm/method/seed identifiers leak into anonymous candidate JSON."""
+    try:
+        assert_no_blind_key_fields(anon_payload, context="v4_1_anon_export")
+    except ValueError as exc:
+        raise AssertionError(str(exc)) from exc
     violations: list[str] = []
     extra_tokens = set(_FORBIDDEN_ANON_VALUE_TOKENS)
     for disp in ARM_DISPLAY_NAMES.values():
@@ -972,7 +962,11 @@ def _export_anonymous_candidates(
     export_anon_dir: Path,
     mapping_key_dir: Path,
     seed: int,
+    arm_tag: str | None = None,
 ) -> dict[str, Any]:
+    resolved_arm_tag = (
+        str(arm_tag).strip() if (isinstance(arm_tag, str) and arm_tag.strip()) else str(arm_label)
+    )
     anon_cands: list[dict[str, Any]] = []
     uuid_to_member: dict[str, dict[str, Any]] = {}
     reactants_seen: set[str] = set()
@@ -1012,6 +1006,9 @@ def _export_anonymous_candidates(
                 "gfn2_grad_rms_eh_bohr": c["gfn2_grad_rms_eh_bohr"],
                 "gfn2_grad_max_eh_bohr": c["gfn2_grad_max_eh_bohr"],
                 "gfn2_spin_contamination": c["gfn2_spin_contamination"],
+                # Blinded 0-based sample index for sequential prefix-K freeze in
+                # v4_2_blind_v4blind_pipeline.py (stripped before writing DFT audit queue).
+                "k_idx": int(c["k_index"]),
             }
         )
         uuid_to_member[cuuid] = {
@@ -1041,7 +1038,7 @@ def _export_anonymous_candidates(
     assert_anon_export_clean(anon_payload, observed_arm=arm_label)
 
     # Filename uses an opaque random token (no arm/method/seed identifiers).
-    token = hashlib.sha256(os.urandom(32)).hexdigest()[:12]
+    token = sha256_bytes(os.urandom(32))[:12]
     anon_path = export_anon_dir / f"anon_candidates_{split_name}_{token}.json"
     _atomic_write_json(anon_path, anon_payload)
     anon_sha = file_sha256(anon_path)
@@ -1052,6 +1049,7 @@ def _export_anonymous_candidates(
         "anon_file": anon_path.name,
         "anon_sha256": anon_sha,
         "arm": arm_label,
+        "arm_tag": resolved_arm_tag,
         "seed": int(seed),
         "uuid_to_member": uuid_to_member,
     }
@@ -1061,6 +1059,7 @@ def _export_anonymous_candidates(
         "anon_path": str(anon_path),
         "anon_sha256": anon_sha,
         "mapping_key_path": str(key_path),
+        "arm_tag": resolved_arm_tag,
         "n_candidates": len(anon_cands),
     }
 
@@ -1119,7 +1118,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--nft-time-weighting", action="store_true")
     ap.add_argument("--nft-no-smoothing", action="store_true")
     ap.add_argument("--nft-update-old-every", type=int, default=1)
-    ap.add_argument("--t1x-anchor-weight", type=float, default=0.05)
+    ap.add_argument(
+        "--t1x-anchor-weight",
+        type=float,
+        default=None,
+        help="Override anchor replay weight (default: arm preset, 0.05 for V4 arms / 0.15 for V3 arms).",
+    )
     ap.add_argument("--mode-time-weight-power", type=float, default=None)
     ap.add_argument("--stationary-grad-rms-tol", type=float, default=2.5e-3)
     ap.add_argument("--stationary-grad-max-tol", type=float, default=5.0e-3)
@@ -1130,9 +1134,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Zero charge/uhf/s_r/q_glob on model inputs only (oracle & exports keep exact charge/uhf).",
     )
     ap.add_argument("--no-strict-hard-budget", action="store_true")
+    ap.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Optional frozen split manifest JSON validated fail-closed via validate_manifest_split_role.",
+    )
+    ap.add_argument(
+        "--rl-pool-role",
+        type=str,
+        default="rl_pool",
+        help="Expected manifest split role for --rl-pool when --manifest is supplied (default: rl_pool).",
+    )
     ap.add_argument("--tag", type=str, default=None)
     ap.add_argument("--dry-run", action="store_true")
     return ap
+
+
+def _infer_eval_manifest_role(split_name: str) -> str | None:
+    low = split_name.strip().lower()
+    if low in ("v4_blind", "world_c", "blind_test") or "blind" in low:
+        return "blind_test"
+    if low.startswith("dev"):
+        return "dev"
+    if "ood" in low or "bh9_04" in low:
+        return "external_ood"
+    return None
 
 
 def run(argv: list[str] | None = None) -> int:
@@ -1156,6 +1183,27 @@ def run(argv: list[str] | None = None) -> int:
     strict_hard_budget = not bool(args.no_strict_hard_budget)
     eff_workers = 1 if oracle_name == "mock" else max(1, int(args.n_workers))
     dev = _resolve_device(args.device)
+
+    manifest_validation: dict[str, Any] | None = None
+    if args.manifest is not None:
+        manifest_validation = {"manifest_path": str(args.manifest), "checks": {}}
+        if do_train:
+            if not args.rl_pool.is_file():
+                raise FileNotFoundError(f"RL pool NPZ not found: {args.rl_pool}")
+            manifest_validation["checks"]["rl_pool"] = validate_manifest_split_role(
+                args.manifest,
+                expected_role=str(args.rl_pool_role),
+                file_sha256_map={args.rl_pool.name: args.rl_pool},
+            )
+        for sname, spath in eval_splits:
+            exp_role = _infer_eval_manifest_role(sname)
+            manifest_validation["checks"][f"eval:{sname}"] = validate_manifest_split_role(
+                args.manifest,
+                expected_role=exp_role,
+                file_sha256_map={spath.name: spath},
+            )
+        if not manifest_validation["checks"]:
+            manifest_validation["checks"]["manifest_only"] = validate_manifest_split_role(args.manifest)
 
     train_records: list[Any] = []
     rl_pool_sha: str | None = None
@@ -1206,7 +1254,6 @@ def run(argv: list[str] | None = None) -> int:
                 "nft_time_weighting": bool(args.nft_time_weighting),
                 "nft_use_smoothing": not bool(args.nft_no_smoothing),
                 "nft_update_old_every": int(args.nft_update_old_every),
-                "t1x_anchor_weight": float(args.t1x_anchor_weight),
                 "elite_max_grad_rms_eh_bohr": float(args.stationary_grad_rms_tol),
                 "elite_max_grad_max_eh_bohr": float(args.stationary_grad_max_tol),
                 "zero_spin_cond": bool(args.zero_spin_cond),
@@ -1214,15 +1261,14 @@ def run(argv: list[str] | None = None) -> int:
                 "oracle_worker_name": oracle_name if (eff_workers > 1 and oracle_name != "mock") else None,
                 "oracle_worker_kwargs": {},
             }
-            if canon_arm in V4_ARMS:
+            if args.t1x_anchor_weight is not None:
+                cfg_overrides["t1x_anchor_weight"] = float(args.t1x_anchor_weight)
                 cfg_overrides["anchor_loss_weight"] = float(args.t1x_anchor_weight)
             if args.gad_top_k_per_group is not None:
                 cfg_overrides["gad_top_k_per_group"] = int(args.gad_top_k_per_group)
             if args.mode_time_weight_power is not None:
                 cfg_overrides["mode_time_weight_power"] = float(args.mode_time_weight_power)
             tcfg = make_arm_train_config(canon_arm, offline=False, **cfg_overrides)
-        elif canon_arm == "A":
-            tcfg = make_arm_train_config("A", seed=int(args.seed), zero_spin_cond=bool(args.zero_spin_cond))
         else:
             tcfg = make_arm_train_config(canon_arm, seed=int(args.seed), zero_spin_cond=bool(args.zero_spin_cond))
 
@@ -1261,6 +1307,7 @@ def run(argv: list[str] | None = None) -> int:
             "save_milestones": list(milestones) if do_train else [],
             "out_dir": str(out_dir),
             "export_anon_dir": str(args.export_anon_dir) if args.export_anon_dir else None,
+            "manifest_validation": manifest_validation,
             "repo_commit": _safe_git_sha(REPO_ROOT),
         }
         print(json.dumps(_sanitize_json(plan), indent=2, allow_nan=False))
@@ -1288,6 +1335,8 @@ def run(argv: list[str] | None = None) -> int:
         irc_steps=int(args.irc_steps),
         irc_lbfgs_finish_steps=irc_lbfgs_finish_steps,
         gad_finish_prfo_steps=gad_finish_prfo_steps,
+        stationary_grad_rms_tol=float(args.stationary_grad_rms_tol),
+        stationary_grad_max_tol=float(args.stationary_grad_max_tol),
     )
 
     train_result: dict[str, Any] | None = None
@@ -1354,16 +1403,7 @@ def run(argv: list[str] | None = None) -> int:
     if loaded_eval_splits:
         executor: ProcessPoolExecutor | None = None
         if eff_workers > 1 and oracle_name != "mock":
-            v_kwargs = {
-                "reward_cfg": asdict(reward_cfg),
-                "n_lanczos": verifier.n_lanczos,
-                "use_exact_hessian": verifier.use_exact_hessian,
-                "check_irc": verifier.check_irc,
-                "irc_steps": verifier.irc_steps,
-                "delta_bohr": verifier.delta_bohr,
-                "irc_lbfgs_finish_steps": verifier.irc_lbfgs_finish_steps,
-                "gad_finish_prfo_steps": verifier.gad_finish_prfo_steps,
-            }
+            v_kwargs = verifier.to_worker_kwargs()
             ctx = mp.get_context("spawn")
             executor = ProcessPoolExecutor(
                 max_workers=eff_workers,
@@ -1428,6 +1468,7 @@ def run(argv: list[str] | None = None) -> int:
                         export_anon_dir=args.export_anon_dir,
                         mapping_key_dir=out_dir,
                         seed=int(args.seed),
+                        arm_tag=args.tag,
                     )
         finally:
             if executor is not None:
@@ -1481,6 +1522,7 @@ def run(argv: list[str] | None = None) -> int:
         "elite_buffer_summary": buf_summary_out,
         "eval_splits": eval_results,
         "anon_exports": anon_exports,
+        "manifest_validation": manifest_validation,
         "model_config": model.config.to_dict() if model is not None else None,
         "train_config": tcfg.to_dict() if tcfg is not None else None,
         "train_result": train_result,

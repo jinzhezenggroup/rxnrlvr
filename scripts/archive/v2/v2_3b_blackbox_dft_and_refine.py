@@ -712,7 +712,7 @@ def _merge_shards(args: argparse.Namespace) -> None:
     best_rlvr_idx1 = overall_by_arm[best_rlvr_arm]["top1_index1_rate"]
     reward_hacking_signal = bool(best_rlvr_idx1 < sft_idx1)
 
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[3]
     evidence = {
         "schema": "rxnrlvr-evidence/v1",
         "issue": "#217 (V2-3B Non-Circular Black-Box Hybrid DFT Audit & 10-Step Refinement)",
@@ -784,13 +784,13 @@ def main() -> None:
     ap.add_argument(
         "--g3-evidence",
         type=Path,
-        default=Path(__file__).resolve().parents[1] / "docs" / "evidence" / "v2_3a_gate_g3_20261214.json",
+        default=Path(__file__).resolve().parents[3] / "docs" / "evidence" / "v2_3a_gate_g3_20261214.json",
     )
     ap.add_argument("--out-dir", type=Path, default=Path("/data/lhshen/rxnrlvr/runs/v2_3b"))
     ap.add_argument(
         "--out-evidence",
         type=Path,
-        default=Path(__file__).resolve().parents[1] / "docs" / "evidence" / "v2_3b_blackbox_dft_audit_20261215.json",
+        default=Path(__file__).resolve().parents[3] / "docs" / "evidence" / "v2_3b_blackbox_dft_audit_20261215.json",
     )
     ap.add_argument("--xc", type=str, default="wb97x")
     ap.add_argument("--basis", type=str, default="def2-svp")

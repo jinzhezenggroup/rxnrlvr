@@ -76,7 +76,7 @@ from rxnrlvr.rlvr.trainer import (
 )
 from rxnrlvr.verifier.saddle import MatrixFreeSaddleVerifier, RewardConfig, VerificationResult
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_SFT_CKPT = Path("/data/lhshen/rxnrlvr/runs/v2_1b/se3d_seed0.pt")
 DEFAULT_RUNS_DIR = Path("/data/lhshen/rxnrlvr/runs/v3_1")
 DEFAULT_DEV_NPZ = Path("/data/lhshen/rxnrlvr/frozen_v3/dev_hypothesis_radicals.npz")

@@ -9,9 +9,11 @@ Supported public sources:
 from __future__ import annotations
 
 import hashlib
+import json
 import multiprocessing as mp
 import os
 import re
+import uuid
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -29,13 +31,22 @@ from rxnrlvr.geometry import (
     center_coords,
     compute_kekule_be_matrix,
     covalent_adjacency,
+    distance_matrix_mae,
     idpp_midpoint,
     is_valid_integer_be_matrix,
     kabsch_align,
     map_endpoints_wl,
     min_interatomic_distance,
 )
-from rxnrlvr.oracles import MoleculeInput, QuantumOracle, build_oracle
+from rxnrlvr.io_utils import sha256_bytes, sha256_file
+from rxnrlvr.oracles import (
+    CapabilityRoutedOracle,
+    MoleculeInput,
+    OracleBatchResult,
+    QuantumOracle,
+    build_oracle,
+)
+from rxnrlvr.thread_env import pin_single_thread_blas, spawn_worker_init
 
 
 QUARANTINE_BIMOL_CYCLO70: str = "bimolecular_cyclo70_quarantined"
@@ -80,6 +91,13 @@ V2_DEV_HYPOTHESIS_RADICAL_IDS: tuple[str, ...] = (
     "BH9_01_27TS",
     "BH9_01_28TS",
     "BH9_01_35TS",
+)
+
+_TS_ONLY_METADATA_PREFIXES: tuple[str, ...] = (
+    "ts_",
+    "ref_",
+    "barrier",
+    "_adj_ts",
 )
 
 _TARGET_METADATA_PREFIXES: tuple[str, ...] = (
@@ -134,30 +152,56 @@ def _validate_explicit_electronic_state(
     return chg_f, uhf_i
 
 
-def count_connected_components(adj: np.ndarray) -> int:
-    """Count connected components in a symmetric boolean/numeric adjacency matrix."""
+def _connected_components_from_adj(adj: np.ndarray) -> list[list[int]]:
+    """Return sorted atom-index lists per connected component of a square adjacency matrix."""
     a = np.asarray(adj)
     if a.ndim != 2 or a.shape[0] != a.shape[1]:
         raise ValueError(f"Adjacency matrix must be square 2D, got shape {a.shape}")
     n = int(a.shape[0])
     if n == 0:
-        return 0
+        return []
     mask = (a > 0) | (a.T > 0)
     visited = np.zeros(n, dtype=bool)
-    n_comp = 0
+    comps: list[list[int]] = []
     for start in range(n):
         if visited[start]:
             continue
-        n_comp += 1
         stack = [start]
         visited[start] = True
+        comp: list[int] = []
         while stack:
             u = stack.pop()
+            comp.append(u)
             nbrs = np.flatnonzero(mask[u] & ~visited)
             if nbrs.size:
                 visited[nbrs] = True
                 stack.extend(int(v) for v in nbrs)
-    return n_comp
+        comp.sort()
+        comps.append(comp)
+    comps.sort(key=lambda c: (-len(c), c[0]))
+    return comps
+
+
+def count_connected_components(adj: np.ndarray) -> int:
+    """Count connected components in a symmetric boolean/numeric adjacency matrix."""
+    return len(_connected_components_from_adj(adj))
+
+
+def connected_components_from_be(
+    b: np.ndarray,
+    *,
+    bond_thresh: float = 0.5,
+) -> list[list[int]]:
+    """Return connected atom-index components from a Dugundji-Ugi BE matrix (ignoring diagonal)."""
+    b_arr = np.asarray(b, dtype=np.float64)
+    if b_arr.ndim != 2 or b_arr.shape[0] != b_arr.shape[1]:
+        raise ValueError(f"BE matrix must be square 2D, got shape {b_arr.shape}")
+    n = int(b_arr.shape[0])
+    if n == 0:
+        return []
+    off = 0.5 * (b_arr + b_arr.T)
+    np.fill_diagonal(off, 0.0)
+    return _connected_components_from_adj(off >= float(bond_thresh))
 
 
 def reactant_molecularity(
@@ -435,11 +479,17 @@ class ReactionRecord:
     def strip_ts_for_double_ended_rlvr(self) -> ReactionRecord:
         """Firewall copy for double-ended RLVR ablation removing TS and reference barriers."""
         self.ensure_reactant_metadata()
+        safe_meta = {
+            k: v
+            for k, v in self.metadata.items()
+            if not str(k).lower().startswith(_TS_ONLY_METADATA_PREFIXES)
+        }
         return replace(
             self,
             ts_coords_ang=None,
             ref_barrier_fwd_kcal=None,
             ref_barrier_rev_kcal=None,
+            metadata=safe_meta,
         )
 
 
@@ -541,6 +591,172 @@ def read_refdata_xyz(path: Path) -> tuple[np.ndarray, np.ndarray, float, int]:
     if len(z_list) != n_at:
         raise ValueError(f"Expected {n_at} atoms in {path}, parsed {len(z_list)}")
     return np.asarray(z_list, dtype=np.int32), np.asarray(coords, dtype=np.float64), charge, uhf
+
+
+_QCHEM_STATE_LINE_RE = re.compile(r"^([+-]?\d+)\s+(\d+)$")
+_QCHEM_COORD_LINE_RE = re.compile(
+    r"^\s*\d+\s+([A-Za-z]{1,2})\s+"
+    r"([+-]?(?:\d+\.?\d*|\.\d+)(?:[eEdD][+-]?\d+)?)\s+"
+    r"([+-]?(?:\d+\.?\d*|\.\d+)(?:[eEdD][+-]?\d+)?)\s+"
+    r"([+-]?(?:\d+\.?\d*|\.\d+)(?:[eEdD][+-]?\d+)?)\s*$"
+)
+
+
+def _normalize_qchem_symbol(sym: str) -> int:
+    clean = sym.strip().capitalize()
+    if clean not in SYMBOL_TO_Z:
+        raise ValueError(f"Unsupported element symbol {sym!r} in Q-Chem log")
+    return int(SYMBOL_TO_Z[clean])
+
+
+def _parse_qchem_coord_table(lines: list[str], start_idx: int) -> tuple[np.ndarray, np.ndarray]:
+    """Parse ``<index> <sym> <x> <y> <z>`` rows starting at ``start_idx``."""
+    z_list: list[int] = []
+    coords: list[list[float]] = []
+    i = start_idx
+    n = len(lines)
+    skipped = 0
+    while i < n and skipped < 6:
+        s = lines[i].strip()
+        if _QCHEM_COORD_LINE_RE.match(lines[i]):
+            break
+        if not s or set(s) <= {"-", "=", "*"} or "ATOM" in s.upper():
+            i += 1
+            skipped += 1
+            continue
+        break
+    while i < n:
+        m = _QCHEM_COORD_LINE_RE.match(lines[i])
+        if m is None:
+            break
+        z_list.append(_normalize_qchem_symbol(m.group(1)))
+        coords.append(
+            [
+                float(m.group(2).replace("D", "e").replace("d", "e")),
+                float(m.group(3).replace("D", "e").replace("d", "e")),
+                float(m.group(4).replace("D", "e").replace("d", "e")),
+            ]
+        )
+        i += 1
+    if not z_list:
+        raise ValueError("Empty coordinate block in Q-Chem log")
+    return np.asarray(z_list, dtype=np.int32), np.asarray(coords, dtype=np.float64)
+
+
+def parse_qchem_reactant_log(
+    text: str,
+    *,
+    label: str = "<log>",
+    allow_other_states: bool = False,
+    sno_mae_tol_ang: float = 1.0e-3,
+) -> tuple[np.ndarray, np.ndarray, float, int]:
+    """Parse explicit ``(charge, uhf)`` and converged geometry (Å) from a Q-Chem reactant log.
+
+    Returns ``(atomic_numbers, coords_ang, charge, uhf)``.
+    Raises ``ValueError`` (fail-closed) if:
+    - no explicit ``$molecule`` ``<charge> <mult>`` line is found, or multiple explicit blocks
+      disagree, or ``(charge, mult) != (0, 2)`` (unless ``allow_other_states=True``),
+    - ``OPTIMIZATION CONVERGED`` is missing,
+    - no converged ``Coordinates (Angstroms)`` (or verified ``Standard Nuclear Orientation``)
+      geometry block can be parsed, or the two blocks disagree by more than ``sno_mae_tol_ang``.
+    """
+    lines = text.splitlines()
+    n = len(lines)
+
+    # 1. Explicit (charge, multiplicity) from all $molecule blocks
+    explicit_states: list[tuple[int, int]] = []
+    i = 0
+    while i < n:
+        if lines[i].strip().lower() == "$molecule":
+            j = i + 1
+            while j < n and not lines[j].strip():
+                j += 1
+            if j >= n:
+                raise ValueError(f"{label}: truncated $molecule block at EOF")
+            first = lines[j].strip()
+            low = first.lower()
+            if low == "read":
+                if not explicit_states:
+                    raise ValueError(f"{label}: '$molecule read' appeared before any explicit state")
+            elif low == "$end":
+                raise ValueError(f"{label}: empty $molecule block without charge/multiplicity")
+            else:
+                m = _QCHEM_STATE_LINE_RE.fullmatch(first)
+                if m is None:
+                    raise ValueError(
+                        f"{label}: missing/malformed explicit charge/multiplicity in $molecule: {first!r}"
+                    )
+                chg_i = int(m.group(1))
+                mult_i = int(m.group(2))
+                if mult_i < 1:
+                    raise ValueError(f"{label}: invalid multiplicity {mult_i}")
+                explicit_states.append((chg_i, mult_i))
+            i = j + 1
+            continue
+        i += 1
+
+    if not explicit_states:
+        raise ValueError(f"{label}: no explicit $molecule block found")
+    unique_states = sorted(set(explicit_states))
+    if len(unique_states) != 1:
+        raise ValueError(f"{label}: inconsistent $molecule states in log: {unique_states}")
+    chg_i, mult_i = unique_states[0]
+    if not allow_other_states and (chg_i, mult_i) != (0, 2):
+        raise ValueError(
+            f"{label}: unexpected electronic state (charge={chg_i}, mult={mult_i}); "
+            "expected (0, 2) (pass allow_other_states=True to override)"
+        )
+    uhf_i = mult_i - 1
+
+    # 2. Require OPTIMIZATION CONVERGED (take last occurrence)
+    conv_idxs = [idx for idx, ln in enumerate(lines) if "OPTIMIZATION CONVERGED" in ln]
+    if not conv_idxs:
+        raise ValueError(f"{label}: missing 'OPTIMIZATION CONVERGED'")
+    last_conv = conv_idxs[-1]
+
+    # 3. Parse Coordinates (Angstroms) immediately after last OPTIMIZATION CONVERGED
+    coord_header_idx: int | None = None
+    for idx in range(last_conv + 1, min(n, last_conv + 15)):
+        s = lines[idx].strip()
+        if "Coordinates (Angstroms)" in s and "Standard Nuclear Orientation" not in s:
+            coord_header_idx = idx
+            break
+
+    z_conv: np.ndarray | None = None
+    x_conv: np.ndarray | None = None
+    if coord_header_idx is not None:
+        z_conv, x_conv = _parse_qchem_coord_table(lines, coord_header_idx + 1)
+
+    # 4. Find last Standard Nuclear Orientation (Angstroms) block AFTER last OPTIMIZATION CONVERGED
+    sno_idxs = [idx for idx, ln in enumerate(lines) if "Standard Nuclear Orientation (Angstroms)" in ln]
+    z_sno: np.ndarray | None = None
+    x_sno: np.ndarray | None = None
+    if sno_idxs and sno_idxs[-1] > last_conv:
+        z_sno, x_sno = _parse_qchem_coord_table(lines, sno_idxs[-1] + 1)
+
+    z_out: np.ndarray | None = None
+    x_out: np.ndarray | None = None
+    if z_conv is not None and x_conv is not None:
+        if z_sno is not None and x_sno is not None:
+            if not np.array_equal(z_conv, z_sno):
+                raise ValueError(f"{label}: post-convergence SNO atom ordering/elements differ from Coordinates block")
+            mae = distance_matrix_mae(x_conv, x_sno)
+            if mae > sno_mae_tol_ang:
+                raise ValueError(
+                    f"{label}: post-convergence SNO geometry differs from Coordinates block (dist MAE={mae:.6f} Å)"
+                )
+        z_out, x_out = z_conv, x_conv
+    elif z_sno is not None and x_sno is not None:
+        z_out, x_out = z_sno, x_sno
+    else:
+        raise ValueError(f"{label}: no converged Coordinates (Angstroms) or post-convergence SNO block found")
+
+    if (int(np.sum(z_out)) - int(chg_i)) % 2 != int(uhf_i) % 2:
+        raise ValueError(
+            f"{label}: electron-spin parity mismatch: sum(Z)={int(np.sum(z_out))}, "
+            f"charge={chg_i}, uhf={uhf_i}"
+        )
+    return z_out, x_out, float(chg_i), uhf_i
 
 
 def _expand_stoich_species(stoich: list[tuple[str, float]], *, sign: int) -> list[str] | None:
@@ -1830,41 +2046,300 @@ def audit_single_ended_npz(
     }
 
 
+_SPLIT_ROLE_ALIASES: dict[str, str] = {
+    "rl_pool": "rl_pool",
+    "train": "rl_pool",
+    "world_b": "rl_pool",
+    "blind_test": "blind_test",
+    "blind": "blind_test",
+    "test": "blind_test",
+    "world_c": "blind_test",
+    "dev": "dev",
+    "dev_hypothesis": "dev",
+    "dev_hypothesis_radicals": "dev",
+    "external_ood": "external_ood",
+    "ood": "external_ood",
+}
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _canonical_split_role(role: str) -> str:
+    low = str(role).strip().lower()
+    return _SPLIT_ROLE_ALIASES.get(low, low)
+
+
+def _infer_manifest_split_role(split_name: str, entry: dict[str, Any]) -> str:
+    explicit = entry.get("role")
+    if isinstance(explicit, str) and explicit.strip():
+        return _canonical_split_role(explicit)
+    low = split_name.strip().lower()
+    if "dev" in low:
+        return "dev"
+    if "external_ood" in low or "_ood" in low:
+        return "external_ood"
+    if "blind" in low or "test" in low:
+        return "blind_test"
+    if "rl_pool" in low or "train" in low:
+        return "rl_pool"
+    return low
+
+
+def validate_manifest_split_role(
+    manifest_path: str | Path,
+    *,
+    expected_role: str | None = None,
+    file_sha256_map: dict[str, str | Path] | None = None,
+) -> dict[str, Any]:
+    """Fail-closed runtime validation of a frozen split manifest's gate status, split role, and SHA-256 digests.
+
+    Parameters
+    ----------
+    manifest_path:
+        Path to a frozen JSON manifest (e.g. ``manifests/v3_radical_splits_v1.json`` or
+        ``manifests/v4_radical_splits_v1.json``).
+    expected_role:
+        Optional split role or exact split name required by the caller (e.g. ``"rl_pool"``,
+        ``"blind_test"``, ``"dev"``, ``"external_ood"``, or an exact split key such as
+        ``"v4_radical_rl_pool"``). When combined with ``file_sha256_map``, EVERY validated
+        split entry MUST match ``expected_role`` (blocking cross-role leakage such as loading a
+        blind test split into training).
+    file_sha256_map:
+        Optional mapping ``{split_key_or_filename: file_path_or_64hex_sha256}``. Each entry is
+        resolved against ``manifest["splits"]`` and verified byte-for-byte against the manifest's
+        recorded SHA-256 digest.
+    """
+    path = Path(manifest_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Split manifest not found: {path}")
+    raw_bytes = path.read_bytes()
+    manifest_sha256 = sha256_bytes(raw_bytes)
+    try:
+        manifest = json.loads(raw_bytes.decode("utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Malformed JSON in manifest {path}: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Manifest {path} must be a JSON object")
+
+    if manifest.get("dry_run") is True:
+        raise ValueError(f"Refusing dry_run=True manifest {path}")
+    for gate_key in ("gate_v3_g0_data_pass", "v4_gate_pass"):
+        if manifest.get(gate_key) is False:
+            raise ValueError(f"Manifest {path} failed gate ({gate_key}=False)")
+    gate_failures = manifest.get("gate_failures")
+    if isinstance(gate_failures, list) and len(gate_failures) > 0:
+        raise ValueError(f"Manifest {path} has non-empty gate_failures: {gate_failures}")
+
+    def _check_nested_audit_flags(obj: Any, loc: str) -> None:
+        if isinstance(obj, dict):
+            for pass_key in ("zero_leakage_pass", "zero_overlap_pass"):
+                if obj.get(pass_key) is False:
+                    dotted = f"{loc}.{pass_key}" if loc else pass_key
+                    raise ValueError(f"Manifest {path} failed audit {dotted}=False")
+            for k, v in obj.items():
+                if isinstance(v, (dict, list)):
+                    child_loc = f"{loc}.{k}" if loc else str(k)
+                    _check_nested_audit_flags(v, child_loc)
+        elif isinstance(obj, list):
+            for idx, item in enumerate(obj):
+                if isinstance(item, (dict, list)):
+                    _check_nested_audit_flags(item, f"{loc}[{idx}]")
+
+    _check_nested_audit_flags(manifest, "")
+
+    splits = manifest.get("splits")
+    if not isinstance(splits, dict) or not splits:
+        raise ValueError(f"Manifest {path} is missing a non-empty 'splits' mapping")
+
+    split_roles: dict[str, str] = {}
+    sha_to_split: dict[str, list[str]] = defaultdict(list)
+    for sk, sv in splits.items():
+        if not isinstance(sv, dict):
+            continue
+        split_roles[sk] = _infer_manifest_split_role(sk, sv)
+        rec_sha = str(sv.get("sha256", "")).strip().lower()
+        if _SHA256_HEX_RE.fullmatch(rec_sha):
+            sha_to_split[rec_sha].append(sk)
+
+    def _matches_expected(sk: str, role_req: str) -> bool:
+        req_clean = str(role_req).strip()
+        if sk == req_clean or sk.lower() == req_clean.lower():
+            return True
+        return _canonical_split_role(split_roles[sk]) == _canonical_split_role(req_clean)
+
+    matched_splits: list[str]
+    if expected_role is not None:
+        exp_clean = str(expected_role).strip()
+        if not exp_clean:
+            raise ValueError("expected_role must be non-empty when provided")
+        matched_splits = [sk for sk in split_roles if _matches_expected(sk, exp_clean)]
+        if not matched_splits:
+            raise ValueError(
+                f"Manifest {path} contains no split matching expected_role={expected_role!r}; "
+                f"available splits/roles: {split_roles}"
+            )
+    else:
+        matched_splits = list(split_roles.keys())
+
+    verified_files: dict[str, dict[str, Any]] = {}
+    if file_sha256_map is not None:
+        for req_key, target_val in file_sha256_map.items():
+            req_str = str(req_key).strip()
+            split_key: str | None = None
+            if req_str in splits and isinstance(splits[req_str], dict):
+                split_key = req_str
+            else:
+                req_name = Path(req_str).name
+                req_stem = Path(req_str).stem
+                for sk, sv in splits.items():
+                    if not isinstance(sv, dict):
+                        continue
+                    sv_path = sv.get("path")
+                    if sv_path and (str(sv_path) == req_str or Path(str(sv_path)).name == req_name):
+                        split_key = sk
+                        break
+                    if req_stem == sk:
+                        split_key = sk
+                        break
+            if split_key is None:
+                raise ValueError(
+                    f"Split {req_key!r} not found in manifest {path}; available splits: {sorted(split_roles)}"
+                )
+
+            entry = splits[split_key]
+            expected_sha = str(entry.get("sha256", "")).strip().lower()
+            if not _SHA256_HEX_RE.fullmatch(expected_sha):
+                raise ValueError(
+                    f"Manifest {path} split {split_key!r} is missing a valid 64-hex sha256"
+                )
+
+            if expected_role is not None and not _matches_expected(split_key, expected_role):
+                raise ValueError(
+                    f"Manifest split role mismatch for {split_key!r}: "
+                    f"role={split_roles[split_key]!r}, expected_role={expected_role!r}"
+                )
+
+            if isinstance(target_val, str) and _SHA256_HEX_RE.fullmatch(target_val.strip()):
+                actual_sha = target_val.strip().lower()
+                source_desc = "digest"
+            else:
+                fp = Path(target_val)
+                if not fp.is_file():
+                    raise FileNotFoundError(f"Split file for {split_key!r} not found: {fp}")
+                actual_sha = sha256_file(fp)
+                source_desc = str(fp)
+
+            if actual_sha != expected_sha:
+                other_splits = [s for s in sha_to_split.get(actual_sha, []) if s != split_key]
+                other_hint = (
+                    f" (digest matches different split(s) {other_splits} — possible split-role confusion!)"
+                    if other_splits
+                    else ""
+                )
+                raise ValueError(
+                    f"SHA-256 mismatch for manifest split {split_key!r} ({source_desc}): "
+                    f"expected {expected_sha}, got {actual_sha}{other_hint}"
+                )
+
+            verified_files[split_key] = {
+                "role": split_roles[split_key],
+                "sha256": actual_sha,
+                "source": source_desc,
+            }
+
+    return {
+        "manifest_path": str(path),
+        "manifest_sha256": manifest_sha256,
+        "schema": manifest.get("schema"),
+        "expected_role": expected_role,
+        "split_roles": split_roles,
+        "matched_splits": matched_splits,
+        "verified_files": verified_files,
+        "valid": True,
+    }
+
+
 _ELEC_WORKER_ORACLE: QuantumOracle | None = None
 
 
 def _init_elec_worker(oracle_name: str, oracle_kwargs: dict[str, Any]) -> None:
     global _ELEC_WORKER_ORACLE
-    os.environ["OMP_NUM_THREADS"] = "1"
-    os.environ["OPENBLAS_NUM_THREADS"] = "1"
-    os.environ["MKL_NUM_THREADS"] = "1"
-    os.environ["NUMEXPR_NUM_THREADS"] = "1"
+    pin_single_thread_blas("1", force=True)
     _ELEC_WORKER_ORACLE = build_oracle(oracle_name, **oracle_kwargs)
+
+
+def _extract_elec_features_from_batch(
+    res: OracleBatchResult,
+    items: list[tuple[np.ndarray, np.ndarray, float, int]],
+) -> list[tuple[bool, float | None, np.ndarray]]:
+    """Convert an ``OracleBatchResult`` into 4D per-atom electronic features ``[tanh(q/2), tanh(s/2), tanh(W/4), q_glob]``.
+
+    Extracts ``q_atomic``, ``s_atomic``, and ``wiberg_val`` independently per molecule so
+    partial descriptors (e.g. charges-only primary oracle) never wipe out available channels.
+    """
+    out: list[tuple[bool, float | None, np.ndarray]] = []
+    for j, (z, _x, q, u) in enumerate(items):
+        ok = bool(res.converged[j])
+        n_at = len(z)
+        e_val = float(res.energies_eh[j]) if (ok and np.isfinite(res.energies_eh[j])) else None
+        q_raw = res.q_atomic[j] if (ok and res.q_atomic is not None and j < len(res.q_atomic)) else None
+        s_raw = res.s_atomic[j] if (ok and res.s_atomic is not None and j < len(res.s_atomic)) else None
+        w_raw = res.wiberg_val[j] if (ok and res.wiberg_val is not None and j < len(res.wiberg_val)) else None
+
+        if q_raw is not None and np.all(np.isfinite(q_raw)):
+            q_t = np.tanh(np.asarray(q_raw, dtype=np.float64) / 2.0)
+        else:
+            q_t = np.full(n_at, np.tanh(float(q) / max(2.0 * n_at, 1.0)), dtype=np.float64)
+        if s_raw is not None and np.all(np.isfinite(s_raw)):
+            s_t = np.tanh(np.asarray(s_raw, dtype=np.float64) / 2.0)
+        else:
+            s_t = np.full(n_at, np.tanh(float(u) / max(2.0 * n_at, 1.0)), dtype=np.float64)
+        if w_raw is not None and np.all(np.isfinite(w_raw)):
+            w_t = np.tanh(np.asarray(w_raw, dtype=np.float64) / 4.0)
+        else:
+            w_t = np.zeros(n_at, dtype=np.float64)
+
+        q_glob = np.full(n_at, np.tanh(float(q) / 2.0), dtype=np.float64)
+        feat = np.column_stack([q_t, s_t, w_t, q_glob]).astype(np.float32)
+        out.append((ok, e_val, feat))
+    return out
+
+
+def _eval_elec_subbatch(
+    oracle: QuantumOracle,
+    sub: list[tuple[np.ndarray, np.ndarray, float, int]],
+) -> list[tuple[bool, float | None, np.ndarray]]:
+    """Evaluate one sub-batch, isolating partial-descriptor primary vs full-descriptor fallback."""
+    mols = [MoleculeInput(z, x, q, u) for z, x, q, u in sub]
+    if (
+        isinstance(oracle, CapabilityRoutedOracle)
+        and (not oracle.capabilities.supports_electronic_features)
+        and (
+            oracle.primary.capabilities.supports_electronic_features
+            or oracle.fallback.capabilities.supports_electronic_features
+        )
+    ):
+        p_idxs = [i for i, m in enumerate(mols) if oracle._can_use_primary(m)]
+        p_set = set(p_idxs)
+        f_idxs = [i for i in range(len(mols)) if i not in p_set]
+        if p_idxs and f_idxs:
+            merged: list[tuple[bool, float | None, np.ndarray] | None] = [None] * len(sub)
+            for idxs in (p_idxs, f_idxs):
+                sub_items = [sub[i] for i in idxs]
+                sub_mols = [mols[i] for i in idxs]
+                sub_res = oracle.evaluate_batch(sub_mols, want_forces=False)
+                sub_feats = _extract_elec_features_from_batch(sub_res, sub_items)
+                for orig_i, row in zip(idxs, sub_feats, strict=True):
+                    merged[orig_i] = row
+            return merged  # type: ignore[return-value]
+    res = oracle.evaluate_batch(mols, want_forces=False)
+    return _extract_elec_features_from_batch(res, sub)
 
 
 def _eval_elec_chunk(
     chunk: list[tuple[np.ndarray, np.ndarray, float, int]]
 ) -> list[tuple[bool, float | None, np.ndarray]]:
     assert _ELEC_WORKER_ORACLE is not None
-    mols = [MoleculeInput(z, x, q, u) for z, x, q, u in chunk]
-    res = _ELEC_WORKER_ORACLE.evaluate_batch(mols, want_forces=False)
-    out: list[tuple[bool, float | None, np.ndarray]] = []
-    for j, (z, _x, q, u) in enumerate(chunk):
-        ok = bool(res.converged[j])
-        n_at = len(z)
-        e_val = float(res.energies_eh[j]) if (ok and np.isfinite(res.energies_eh[j])) else None
-        if ok and res.q_atomic is not None and res.s_atomic is not None and res.wiberg_val is not None:
-            q_t = np.tanh(res.q_atomic[j] / 2.0)
-            s_t = np.tanh(res.s_atomic[j] / 2.0)
-            w_t = np.tanh(res.wiberg_val[j] / 4.0)
-        else:
-            q_t = np.full(n_at, np.tanh(float(q) / max(2.0 * n_at, 1.0)))
-            s_t = np.full(n_at, np.tanh(float(u) / max(2.0 * n_at, 1.0)))
-            w_t = np.zeros(n_at, dtype=np.float64)
-        q_glob = np.full(n_at, np.tanh(float(q) / 2.0), dtype=np.float64)
-        feat = np.column_stack([q_t, s_t, w_t, q_glob]).astype(np.float32)
-        out.append((ok, e_val, feat))
-    return out
+    return _eval_elec_subbatch(_ELEC_WORKER_ORACLE, chunk)
 
 
 def precompute_reactant_electronic_features(
@@ -1888,8 +2363,12 @@ def precompute_reactant_electronic_features(
             with ProcessPoolExecutor(
                 max_workers=n_workers,
                 mp_context=ctx,
-                initializer=_init_elec_worker,
-                initargs=(oracle_worker_name, dict(oracle_worker_kwargs or {})),
+                initializer=spawn_worker_init,
+                initargs=(
+                    "rxnrlvr.data:_init_elec_worker",
+                    (oracle_worker_name, dict(oracle_worker_kwargs or {})),
+                    "1",
+                ),
             ) as ex:
                 nested = list(ex.map(_eval_elec_chunk, chunks))
             return [row for sub in nested for row in sub]
@@ -1900,21 +2379,7 @@ def precompute_reactant_electronic_features(
         out: list[tuple[bool, float | None, np.ndarray]] = []
         for start in range(0, len(items), batch_size):
             sub = items[start : start + batch_size]
-            res = resolved_oracle.evaluate_batch([MoleculeInput(z, x, q, u) for z, x, q, u in sub], want_forces=False)
-            for j, (z, _x, q, u) in enumerate(sub):
-                ok = bool(res.converged[j])
-                n_at = len(z)
-                e_val = float(res.energies_eh[j]) if (ok and np.isfinite(res.energies_eh[j])) else None
-                if ok and res.q_atomic is not None and res.s_atomic is not None and res.wiberg_val is not None:
-                    q_t = np.tanh(res.q_atomic[j] / 2.0)
-                    s_t = np.tanh(res.s_atomic[j] / 2.0)
-                    w_t = np.tanh(res.wiberg_val[j] / 4.0)
-                else:
-                    q_t = np.full(n_at, np.tanh(float(q) / max(2.0 * n_at, 1.0)))
-                    s_t = np.full(n_at, np.tanh(float(u) / max(2.0 * n_at, 1.0)))
-                    w_t = np.zeros(n_at, dtype=np.float64)
-                q_glob = np.full(n_at, np.tanh(float(q) / 2.0), dtype=np.float64)
-                out.append((ok, e_val, np.column_stack([q_t, s_t, w_t, q_glob]).astype(np.float32)))
+            out.extend(_eval_elec_subbatch(resolved_oracle, sub))
         return out
 
     r_items = [(r.atomic_numbers, r.r_coords_ang, r.charge, r.uhf) for r in records]
@@ -2007,7 +2472,7 @@ def save_records_npz(
         pair_off[i + 1] = pair_off[i] + r.n_atoms * r.n_atoms
 
     z_all = np.concatenate([r.atomic_numbers.astype(np.int32) for r in records]) if n else np.zeros(0, np.int32)
-    r_all = np.concatenate([r.r_coords_ang.astype(np.float32) for r in records], axis=0) if n else np.zeros((0, 3), np.float32)
+    r_all = np.concatenate([r.r_coords_ang.astype(np.float64) for r in records], axis=0) if n else np.zeros((0, 3), np.float64)
     has_re = np.array([r.r_elec_cond is not None for r in records], dtype=bool)
     br_all = (
         np.concatenate([r.b_r.reshape(-1).astype(np.float32) for r in records])  # type: ignore[union-attr]
@@ -2061,24 +2526,24 @@ def save_records_npz(
         payload["p_coords_ang"] = (
             np.concatenate(
                 [
-                    r.p_coords_ang.astype(np.float32) if r.p_coords_ang is not None else np.full((r.n_atoms, 3), np.nan, np.float32)
+                    r.p_coords_ang.astype(np.float64) if r.p_coords_ang is not None else np.full((r.n_atoms, 3), np.nan, np.float64)
                     for r in records
                 ],
                 axis=0,
             )
             if n
-            else np.zeros((0, 3), np.float32)
+            else np.zeros((0, 3), np.float64)
         )
         payload["ts_coords_ang"] = (
             np.concatenate(
                 [
-                    r.ts_coords_ang.astype(np.float32) if r.ts_coords_ang is not None else np.full((r.n_atoms, 3), np.nan, np.float32)
+                    r.ts_coords_ang.astype(np.float64) if r.ts_coords_ang is not None else np.full((r.n_atoms, 3), np.nan, np.float64)
                     for r in records
                 ],
                 axis=0,
             )
             if n
-            else np.zeros((0, 3), np.float32)
+            else np.zeros((0, 3), np.float64)
         )
         payload["b_p"] = (
             np.concatenate(
@@ -2115,8 +2580,20 @@ def save_records_npz(
             [np.nan if r.p_energy_eh is None else r.p_energy_eh for r in records], dtype=np.float64
         )
 
-    np.savez_compressed(path, **payload)
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:12]}")
+    try:
+        with tmp.open("wb") as fh:
+            np.savez_compressed(fh, **payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return sha256_file(path)
 
 
 def load_records_npz(

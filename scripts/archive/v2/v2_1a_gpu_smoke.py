@@ -75,7 +75,7 @@ def main() -> None:
     trainer = SingleEndedRLVRTrainer(model, tcfg, device=dev)
     rl = trainer.train_single_ended_rlvr(recs, ver)
 
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[3]
     report = {
         "schema": "rxnrlvr-evidence/v1",
         "issue": "#213 (V2-1A core engine & 5 invariants)",

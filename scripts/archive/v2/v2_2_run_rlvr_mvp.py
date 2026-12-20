@@ -410,7 +410,7 @@ def main() -> None:
     cand_path = args.out_dir / "bh9_blind_candidates_for_dft.json"
     cand_path.write_text(json.dumps(exported_for_dft, indent=2) + "\n", encoding="utf-8")
 
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[3]
     report = {
         "schema": "rxnrlvr-evidence/v1",
         "issue": "#215 (V2-2 MVP RLVR stage)",

@@ -868,7 +868,8 @@ def test_v4_build_radical_pool_upgrade_and_expanded_zero_overlap(
 
     # Torch-free import guard for v4_0_build_radical_pool.py.
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    src_path = str(REPO_ROOT / "src")
+    env["PYTHONPATH"] = f"{src_path}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_path
     code = (
         "import importlib.util, sys\n"
         "sys.modules['torch'] = None\n"

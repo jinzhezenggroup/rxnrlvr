@@ -18,6 +18,7 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 import warnings
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -35,13 +36,21 @@ from rxnrlvr.geometry import (
     pairwise_distances,
 )
 
-# GFN2-xTB valence atomic-orbital counts per element in tblite (verified on n2).
+# GFN2-xTB valence atomic-orbital counts per element in tblite for Z=1..86
+# (1: H/He 1s; 4: s+p for Li..Mg and heavier Group-1 alkalis K/Rb/Cs;
+#  9: s+p+d for Al..Ar, Ca/Sr/Ba, all 3d/4d/5d transition metals, f-in-core lanthanides, and p-block).
 _GFN2_NORB_BY_Z: dict[int, int] = {
     1: 1, 2: 1,
     3: 4, 4: 4, 5: 4, 6: 4, 7: 4, 8: 4, 9: 4, 10: 4,
     11: 4, 12: 4, 13: 9, 14: 9, 15: 9, 16: 9, 17: 9, 18: 9,
-    19: 4, 20: 9, 31: 9, 32: 9, 33: 9, 34: 9, 35: 9, 36: 9,
-    53: 9,
+    19: 4, 20: 9, 21: 9, 22: 9, 23: 9, 24: 9, 25: 9, 26: 9, 27: 9, 28: 9,
+    29: 9, 30: 9, 31: 9, 32: 9, 33: 9, 34: 9, 35: 9, 36: 9,
+    37: 4, 38: 9, 39: 9, 40: 9, 41: 9, 42: 9, 43: 9, 44: 9, 45: 9, 46: 9,
+    47: 9, 48: 9, 49: 9, 50: 9, 51: 9, 52: 9, 53: 9, 54: 9,
+    55: 4, 56: 9, 57: 9, 58: 9, 59: 9, 60: 9, 61: 9, 62: 9, 63: 9, 64: 9,
+    65: 9, 66: 9, 67: 9, 68: 9, 69: 9, 70: 9, 71: 9, 72: 9, 73: 9, 74: 9,
+    75: 9, 76: 9, 77: 9, 78: 9, 79: 9, 80: 9, 81: 9, 82: 9, 83: 9, 84: 9,
+    85: 9, 86: 9,
 }
 
 AIMNET2_WB97M_ELEMENTS: frozenset[int] = frozenset(
@@ -82,8 +91,37 @@ class MoleculeInput:
     uhf: int                    # multiplicity - 1
 
     def __post_init__(self) -> None:
-        if int(self.uhf) < 0:
+        if isinstance(self.charge, (bool, np.bool_)):
+            raise ValueError(f"charge must be a finite number, not bool (got {self.charge!r})")
+        try:
+            chg_f = float(self.charge)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"charge must be a finite number, got {self.charge!r}") from exc
+        if not np.isfinite(chg_f):
+            raise ValueError(f"charge must be finite, got {self.charge!r}")
+
+        if isinstance(self.uhf, (bool, np.bool_)):
+            raise ValueError(f"uhf must be a non-negative integer, not bool (got {self.uhf!r})")
+        if isinstance(self.uhf, (float, np.floating)):
+            if not np.isfinite(self.uhf) or not float(self.uhf).is_integer():
+                raise ValueError(f"uhf must be a non-negative integer, got {self.uhf!r}")
+            uhf_i = int(self.uhf)
+        else:
+            try:
+                uhf_i = int(self.uhf)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"uhf must be a non-negative integer, got {self.uhf!r}") from exc
+        if uhf_i < 0:
             raise ValueError(f"uhf must be >= 0, got {self.uhf}")
+
+        z_arr = np.asarray(self.atomic_numbers)
+        if z_arr.ndim != 1:
+            raise ValueError(f"atomic_numbers must be 1D (N,), got shape {z_arr.shape}")
+        coords_arr = np.asarray(self.coords_ang)
+        if coords_arr.ndim != 2 or coords_arr.shape != (int(z_arr.shape[0]), 3):
+            raise ValueError(
+                f"coords_ang must have shape ({int(z_arr.shape[0])}, 3), got {coords_arr.shape}"
+            )
 
     @property
     def n_atoms(self) -> int:
@@ -187,9 +225,20 @@ class OracleDiskCache:
                 )
         else:
             payload = {"track": self.track, "namespace": self.namespace, "schema": "rxnrlvr-cache/v1"}
-            tmp = self.root / f".track_lock.{os.getpid()}.tmp"
-            tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-            os.replace(tmp, lock_path)
+            raw = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+            tmp = self.root / f".track_lock.{os.getpid()}.{uuid.uuid4().hex[:12]}.tmp"
+            try:
+                with tmp.open("wb") as fh:
+                    fh.write(raw)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, lock_path)
+            except Exception:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
 
     def make_key(
         self,
@@ -255,9 +304,19 @@ class OracleDiskCache:
         payload: dict[str, Any] = {"_meta_json": np.array(json.dumps(full_meta, sort_keys=True))}
         if arrays:
             payload.update(arrays)
-        tmp = path.with_name(f"{key}.{os.getpid()}.tmp.npz")
-        np.savez_compressed(tmp, **payload)
-        os.replace(tmp, path)
+        tmp = path.with_name(f".{key}.{os.getpid()}.{uuid.uuid4().hex[:12]}.tmp.npz")
+        try:
+            with tmp.open("wb") as fh:
+                np.savez_compressed(fh, **payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
 
 class QuantumOracle(ABC):
@@ -713,7 +772,7 @@ class AIMNet2Oracle(QuantumOracle):
                 supported_elements=AIMNET2_RXN_ELEMENTS,
                 supports_open_shell=False,
                 supports_charged=False,
-                supports_electronic_features=True,
+                supports_electronic_features=False,
                 variational_forces=True,
                 is_non_circular_auditor=False,
                 engine_track="mlip",
@@ -724,7 +783,7 @@ class AIMNet2Oracle(QuantumOracle):
                 supported_elements=AIMNET2_WB97M_ELEMENTS,
                 supports_open_shell=False,
                 supports_charged=True,
-                supports_electronic_features=True,
+                supports_electronic_features=False,
                 variational_forces=True,
                 is_non_circular_auditor=False,
                 engine_track="mlip",
@@ -796,6 +855,7 @@ class AIMNet2Oracle(QuantumOracle):
         s2 = np.array([m.exact_s2 for m in molecules], dtype=np.float64)
         forces_out: list[np.ndarray] | None = [] if want_forces else None
         q_list: list[np.ndarray] = []
+        errors: list[str | None] = [None] * len(molecules)
 
         for i, mol in enumerate(molecules):
             try:
@@ -808,20 +868,32 @@ class AIMNet2Oracle(QuantumOracle):
                     },
                     forces=want_forces,
                 )
-                e_ha = float(res["energy"]) * EV_TO_HARTREE
+                e_raw = res["energy"]
+                e_ev = float(e_raw.detach().item()) if hasattr(e_raw, "detach") else float(e_raw)
+                e_ha = e_ev * EV_TO_HARTREE
                 energies[i] = e_ha
-                q_list.append(np.asarray(res["charges"], dtype=np.float64).reshape(mol.n_atoms))
+                q_raw = res["charges"]
+                q_np = q_raw.detach().cpu().numpy() if hasattr(q_raw, "detach") else np.asarray(q_raw)
+                q_list.append(np.asarray(q_np, dtype=np.float64).reshape(mol.n_atoms))
                 ok = bool(np.isfinite(e_ha))
+                if not ok:
+                    errors[i] = "nonfinite_energy"
                 if want_forces and forces_out is not None:
+                    f_raw = res["forces"]
+                    f_np = f_raw.detach().cpu().numpy() if hasattr(f_raw, "detach") else np.asarray(f_raw)
                     f_ha_b = (
-                        np.asarray(res["forces"], dtype=np.float64).reshape(mol.n_atoms, 3)
+                        np.asarray(f_np, dtype=np.float64).reshape(mol.n_atoms, 3)
                         * EV_ANG_TO_EH_BOHR
                     )
-                    ok = ok and bool(np.all(np.isfinite(f_ha_b)))
+                    f_ok = bool(np.all(np.isfinite(f_ha_b)))
+                    if not f_ok and errors[i] is None:
+                        errors[i] = "nonfinite_forces"
+                    ok = ok and f_ok
                     forces_out.append(f_ha_b)
                 conv[i] = ok
-            except Exception:
+            except Exception as exc:
                 conv[i] = False
+                errors[i] = f"{type(exc).__name__}: {exc}"
                 q_list.append(np.zeros(mol.n_atoms, dtype=np.float64))
                 if want_forces and forces_out is not None:
                     forces_out.append(np.full((mol.n_atoms, 3), np.nan, dtype=np.float64))
@@ -833,6 +905,7 @@ class AIMNet2Oracle(QuantumOracle):
             s2_expectation=s2,
             q_atomic=q_list,
             calls_consumed=len(molecules),
+            errors=errors,
         )
 
     def _ensure_worker_proc(self) -> subprocess.Popen[str]:
@@ -899,7 +972,10 @@ class AIMNet2Oracle(QuantumOracle):
         return self._proc
 
     def _eval_subprocess(
-        self, molecules: list[MoleculeInput], *, want_forces: bool
+        self,
+        molecules: list[MoleculeInput],
+        *,
+        want_forces: bool,
     ) -> OracleBatchResult:
         payload = {
             "want_forces": want_forces,
@@ -1147,6 +1223,13 @@ class PySCFDftOracle(QuantumOracle):
             "cross_fallback_allowed": False,
         }
 
+    def validate_molecule(self, mol: MoleculeInput) -> None:
+        super().validate_molecule(mol)
+        q_f = float(mol.charge)
+        q_i = int(round(q_f))
+        if abs(q_f - float(q_i)) > 1.0e-6:
+            raise ValueError(f"PySCFDftOracle requires integer charge, got {mol.charge!r}.")
+
     def _can_run_in_process(self) -> bool:
         try:
             importlib.import_module("pyscf")
@@ -1239,7 +1322,7 @@ class PySCFDftOracle(QuantumOracle):
                 sub = self._eval_in_process(miss_mols, want_forces=want_forces)
                 self._sync_cuda_if_needed()
             else:
-                sub = self._eval_subprocess(miss_mols, want_forces=want_forces)
+                sub = self._eval_subprocess(miss_mols, want_forces=want_forces, _count_failures=False)
             elapsed = time.perf_counter() - t0
             self._record_sp_timing(elapsed, n_miss)
 
@@ -1364,7 +1447,11 @@ class PySCFDftOracle(QuantumOracle):
         )
 
     def _eval_subprocess(
-        self, molecules: list[MoleculeInput], *, want_forces: bool
+        self,
+        molecules: list[MoleculeInput],
+        *,
+        want_forces: bool,
+        _count_failures: bool = True,
     ) -> OracleBatchResult:
         assert self.qc_python is not None
         payload = {
@@ -1430,14 +1517,40 @@ class PySCFDftOracle(QuantumOracle):
                 "json.dump(out, sys.stdout)",
             ]
         )
-        proc = subprocess.run(
-            [str(self.qc_python), "-c", worker],
-            input=json.dumps(payload),
-            text=True,
-            capture_output=True,
-            check=True,
-        )
-        rows = json.loads(proc.stdout)
+        try:
+            proc = subprocess.run(
+                [str(self.qc_python), "-c", worker],
+                input=json.dumps(payload),
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            rows = json.loads(proc.stdout)
+        except (subprocess.CalledProcessError, json.JSONDecodeError) as exc:
+            if isinstance(exc, subprocess.CalledProcessError):
+                stderr_txt = (exc.stderr or "").strip()
+                err_msg = (
+                    f"CalledProcessError(returncode={exc.returncode}): {stderr_txt[-1000:]}"
+                    if stderr_txt
+                    else f"CalledProcessError(returncode={exc.returncode})"
+                )
+            else:
+                err_msg = f"SubprocessInvalidJSON: {exc}"
+            self.last_error = err_msg
+            if _count_failures:
+                self.n_failures += len(molecules)
+            return OracleBatchResult(
+                energies_eh=np.full(len(molecules), np.nan, dtype=np.float64),
+                forces_eh_bohr=(
+                    [np.full((m.n_atoms, 3), np.nan, dtype=np.float64) for m in molecules]
+                    if want_forces
+                    else None
+                ),
+                converged=np.zeros(len(molecules), dtype=bool),
+                s2_expectation=np.full(len(molecules), np.nan, dtype=np.float64),
+                calls_consumed=len(molecules),
+                errors=[err_msg] * len(molecules),
+            )
         energies = np.full(len(molecules), np.nan, dtype=np.float64)
         conv = np.zeros(len(molecules), dtype=bool)
         s2 = np.full(len(molecules), np.nan, dtype=np.float64)
@@ -1524,7 +1637,9 @@ class PySCFDftOracle(QuantumOracle):
             res = self._hessian_in_process(molecule, grid_response=use_gr, method_label=method_label)
             self._sync_cuda_if_needed()
         else:
-            res = self._hessian_subprocess(molecule, grid_response=use_gr, method_label=method_label)
+            res = self._hessian_subprocess(
+                molecule, grid_response=use_gr, method_label=method_label, _count_failures=False
+            )
         elapsed = time.perf_counter() - t0
         self.hessian_gpu_sec += float(elapsed)
         res.gpu_sec = float(elapsed)
@@ -1649,7 +1764,12 @@ class PySCFDftOracle(QuantumOracle):
             )
 
     def _hessian_subprocess(
-        self, mol_in: MoleculeInput, *, grid_response: bool, method_label: str
+        self,
+        mol_in: MoleculeInput,
+        *,
+        grid_response: bool,
+        method_label: str,
+        _count_failures: bool = True,
     ) -> HessianResult:
         assert self.qc_python is not None
         payload = {
@@ -1716,14 +1836,35 @@ class PySCFDftOracle(QuantumOracle):
                 "json.dump(out, sys.stdout)",
             ]
         )
-        proc = subprocess.run(
-            [str(self.qc_python), "-c", worker],
-            input=json.dumps(payload),
-            text=True,
-            capture_output=True,
-            check=True,
-        )
-        r = json.loads(proc.stdout)
+        try:
+            proc = subprocess.run(
+                [str(self.qc_python), "-c", worker],
+                input=json.dumps(payload),
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            r = json.loads(proc.stdout)
+        except (subprocess.CalledProcessError, json.JSONDecodeError) as exc:
+            if isinstance(exc, subprocess.CalledProcessError):
+                stderr_txt = (exc.stderr or "").strip()
+                err_msg = (
+                    f"CalledProcessError(returncode={exc.returncode}): {stderr_txt[-1000:]}"
+                    if stderr_txt
+                    else f"CalledProcessError(returncode={exc.returncode})"
+                )
+            else:
+                err_msg = f"SubprocessInvalidJSON: {exc}"
+            self.last_error = err_msg
+            if _count_failures:
+                self.n_failures += 1
+            return HessianResult(
+                hessian_cart_eh_bohr2=None,
+                converged=False,
+                method=method_label,
+                error=err_msg,
+                metadata={"grid_response": grid_response},
+            )
         if not r.get("ok"):
             return HessianResult(
                 hessian_cart_eh_bohr2=None,
@@ -1863,7 +2004,10 @@ class CapabilityRoutedOracle(QuantumOracle):
             supported_elements=primary.capabilities.supported_elements | fallback.capabilities.supported_elements,
             supports_open_shell=primary.capabilities.supports_open_shell or fallback.capabilities.supports_open_shell,
             supports_charged=primary.capabilities.supports_charged or fallback.capabilities.supports_charged,
-            supports_electronic_features=fallback.capabilities.supports_electronic_features,
+            supports_electronic_features=(
+                primary.capabilities.supports_electronic_features
+                and fallback.capabilities.supports_electronic_features
+            ),
             variational_forces=primary.capabilities.variational_forces and fallback.capabilities.variational_forces,
             is_non_circular_auditor=False,
         )
@@ -1886,40 +2030,85 @@ class CapabilityRoutedOracle(QuantumOracle):
     ) -> OracleBatchResult:
         n = len(molecules)
         if n == 0:
+            has_elec = self.capabilities.supports_electronic_features
             return OracleBatchResult(
                 energies_eh=np.zeros(0, dtype=np.float64),
                 forces_eh_bohr=[] if want_forces else None,
                 converged=np.zeros(0, dtype=bool),
                 s2_expectation=np.zeros(0, dtype=np.float64),
+                q_atomic=[] if has_elec else None,
+                s_atomic=[] if has_elec else None,
+                wiberg_val=[] if has_elec else None,
+                wiberg_mat=[] if has_elec else None,
                 calls_consumed=0,
+                exact_s2=np.zeros(0, dtype=np.float64),
+                spin_contamination=np.zeros(0, dtype=np.float64),
+                errors=[],
             )
         p_idxs = [i for i, m in enumerate(molecules) if self._can_use_primary(m)]
-        f_idxs = [i for i in range(n) if i not in set(p_idxs)]
+        p_set = set(p_idxs)
+        f_idxs = [i for i in range(n) if i not in p_set]
 
         energies = np.full(n, np.nan, dtype=np.float64)
         conv = np.zeros(n, dtype=bool)
-        s2 = np.array([m.exact_s2 for m in molecules], dtype=np.float64)
-        forces_out: list[np.ndarray] | None = [np.zeros((m.n_atoms, 3), dtype=np.float64) for m in molecules] if want_forces else None
+        s2 = np.full(n, np.nan, dtype=np.float64)
+        exact_s2 = np.array([m.exact_s2 for m in molecules], dtype=np.float64)
+        spin_contam = np.full(n, np.nan, dtype=np.float64)
+        forces_out: list[np.ndarray] | None = (
+            [np.full((m.n_atoms, 3), np.nan, dtype=np.float64) for m in molecules]
+            if want_forces
+            else None
+        )
+        errors: list[str | None] = [None] * n
+        s2_warnings: list[str | None] = [None] * n
+        any_s2_warnings = False
+        total_cache_hits = 0
+        total_gpu_sec = 0.0
+        total_calls_consumed = 0
 
+        routed_subs: list[tuple[list[int], OracleBatchResult]] = []
         if p_idxs:
             res_p = self.primary.evaluate_batch([molecules[i] for i in p_idxs], want_forces=want_forces)
             self.primary_calls += len(p_idxs)
-            for k, orig_i in enumerate(p_idxs):
-                energies[orig_i] = res_p.energies_eh[k]
-                conv[orig_i] = res_p.converged[k]
-                s2[orig_i] = res_p.s2_expectation[k]
-                if want_forces and forces_out is not None and res_p.forces_eh_bohr is not None:
-                    forces_out[orig_i] = res_p.forces_eh_bohr[k]
-
+            routed_subs.append((p_idxs, res_p))
         if f_idxs:
             res_f = self.fallback.evaluate_batch([molecules[i] for i in f_idxs], want_forces=want_forces)
             self.fallback_calls += len(f_idxs)
-            for k, orig_i in enumerate(f_idxs):
-                energies[orig_i] = res_f.energies_eh[k]
-                conv[orig_i] = res_f.converged[k]
-                s2[orig_i] = res_f.s2_expectation[k]
-                if want_forces and forces_out is not None and res_f.forces_eh_bohr is not None:
-                    forces_out[orig_i] = res_f.forces_eh_bohr[k]
+            routed_subs.append((f_idxs, res_f))
+
+        for idxs, res_sub in routed_subs:
+            total_cache_hits += int(res_sub.cache_hits)
+            total_gpu_sec += float(res_sub.gpu_sec)
+            total_calls_consumed += int(res_sub.calls_consumed)
+            if res_sub.s2_warnings is not None:
+                any_s2_warnings = True
+            for k, orig_i in enumerate(idxs):
+                energies[orig_i] = float(res_sub.energies_eh[k])
+                conv[orig_i] = bool(res_sub.converged[k])
+                s2[orig_i] = float(res_sub.s2_expectation[k])
+                if res_sub.exact_s2 is not None:
+                    exact_s2[orig_i] = float(res_sub.exact_s2[k])
+                if res_sub.spin_contamination is not None:
+                    spin_contam[orig_i] = float(res_sub.spin_contamination[k])
+                else:
+                    spin_contam[orig_i] = s2[orig_i] - exact_s2[orig_i]
+                if want_forces and forces_out is not None and res_sub.forces_eh_bohr is not None:
+                    forces_out[orig_i] = res_sub.forces_eh_bohr[k]
+                if res_sub.errors is not None:
+                    errors[orig_i] = res_sub.errors[k]
+                if res_sub.s2_warnings is not None:
+                    s2_warnings[orig_i] = res_sub.s2_warnings[k]
+
+        def _merge_opt_array_list(attr: str) -> list[np.ndarray] | None:
+            if not routed_subs or not all(getattr(res_sub, attr) is not None for _, res_sub in routed_subs):
+                return None
+            merged: list[np.ndarray | None] = [None] * n
+            for idxs, res_sub in routed_subs:
+                src = getattr(res_sub, attr)
+                assert src is not None
+                for k, orig_i in enumerate(idxs):
+                    merged[orig_i] = src[k]
+            return merged  # type: ignore[return-value]
 
         self.total_calls += n
         return OracleBatchResult(
@@ -1927,7 +2116,17 @@ class CapabilityRoutedOracle(QuantumOracle):
             forces_eh_bohr=forces_out,
             converged=conv,
             s2_expectation=s2,
-            calls_consumed=n,
+            q_atomic=_merge_opt_array_list("q_atomic"),
+            s_atomic=_merge_opt_array_list("s_atomic"),
+            wiberg_val=_merge_opt_array_list("wiberg_val"),
+            wiberg_mat=_merge_opt_array_list("wiberg_mat"),
+            calls_consumed=total_calls_consumed,
+            exact_s2=exact_s2,
+            spin_contamination=spin_contam,
+            s2_warnings=s2_warnings if any_s2_warnings else None,
+            errors=errors,
+            cache_hits=total_cache_hits,
+            gpu_sec=total_gpu_sec,
         )
 
 
@@ -1951,6 +2150,8 @@ def build_oracle(name: str, **kwargs: Any) -> QuantumOracle:
     if key in ("pyscf", "gpu4pyscf", "pyscf_dft", "hybrid_dft", "track_a"):
         return PySCFDftOracle(**kwargs)
     if key in ("generativeqc", "gqc", "track_b"):
+        from rxnrlvr.generativeqc_oracle import GenerativeQCOracle
+
         return GenerativeQCOracle(**kwargs)
     if key in ("sc_rxn_xtb", "sc_rxn_xtb_cc", "gqc_rxn_3c"):
         env_hint = (
@@ -1965,5 +2166,10 @@ def build_oracle(name: str, **kwargs: Any) -> QuantumOracle:
     raise ValueError(f"Unknown oracle name: {name!r}")
 
 
-# Torch-free re-export of Track B (GenerativeQCOracle); imported lazily after base classes are bound.
-from rxnrlvr.generativeqc_oracle import GenerativeQCOracle  # noqa: E402, F401
+def __getattr__(name: str) -> Any:
+    """Lazy re-export of ``GenerativeQCOracle`` without creating a module-load circular import."""
+    if name == "GenerativeQCOracle":
+        from rxnrlvr.generativeqc_oracle import GenerativeQCOracle
+
+        return GenerativeQCOracle
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

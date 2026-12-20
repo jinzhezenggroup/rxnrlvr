@@ -92,13 +92,14 @@ def _make_v41_anon_candidate(
     grad_max: float = 0.0024,
     nu1: float = -620.0,
     nu2: float = 110.0,
+    k_idx: int | None = 0,
     cand_uuid: str | None = None,
 ) -> dict[str, Any]:
     """Return a candidate dict matching exact ``scripts/v4_1_train_and_eval.py`` anon export schema."""
     n = len(z)
     v1_mw = np.zeros((n, 3), dtype=np.float64)
     v1_mw[0, 0] = 1.0
-    return {
+    obj: dict[str, Any] = {
         "candidate_uuid": cand_uuid or str(uuid.uuid4()),
         "reactant_id": reactant_id,
         "atomic_numbers": [int(v) for v in z.tolist()],
@@ -125,6 +126,9 @@ def _make_v41_anon_candidate(
         "gfn2_grad_max_eh_bohr": float(grad_max),
         "gfn2_spin_contamination": 0.008,
     }
+    if k_idx is not None:
+        obj["k_idx"] = int(k_idx)
+    return obj
 
 
 def _write_v41_anon_export(
@@ -358,7 +362,14 @@ def test_build_queue_heavy_atom_dedup_and_determinism(tmp_path: Path) -> None:
     _write_v41_anon_export(dir_a, "v4_blind", "22222222bbbb", [c_tok2_dup, c_tok2_far])
 
     out_a = tmp_path / "out_a"
-    res_a = pipe_mod.build_blind_queue(anon_dir=dir_a, split_name="v4_blind", out_dir=out_a, dedup_rmsd_tol=0.05)
+    res_a = pipe_mod.build_blind_queue(
+        anon_dir=dir_a,
+        split_name="v4_blind",
+        out_dir=out_a,
+        dedup_rmsd_tol=0.05,
+        prefix_freeze=False,
+        dedup_scope="cross_token",
+    )
     assert res_a["n_raw_candidates"] == 4
     assert res_a["n_dedup_candidates"] == 3
     assert res_a["n_queue_candidates"] == 3
@@ -382,7 +393,14 @@ def test_build_queue_heavy_atom_dedup_and_determinism(tmp_path: Path) -> None:
     _write_v41_anon_export(dir_b, "v4_blind", "99999999ffff", [c_tok2_far, c_tok2_dup])
     _write_v41_anon_export(dir_b, "v4_blind", "88888888eeee", [c_tok1_chb, c_tok1])
     out_b = tmp_path / "out_b"
-    res_b = pipe_mod.build_blind_queue(anon_dir=dir_b, split_name="v4_blind", out_dir=out_b, dedup_rmsd_tol=0.05)
+    res_b = pipe_mod.build_blind_queue(
+        anon_dir=dir_b,
+        split_name="v4_blind",
+        out_dir=out_b,
+        dedup_rmsd_tol=0.05,
+        prefix_freeze=False,
+        dedup_scope="cross_token",
+    )
     assert res_a["queue_sha256"] == res_b["queue_sha256"]
 
 
@@ -597,6 +615,7 @@ def test_end_to_end_build_queue_and_decode_exact_stats_and_fail_closed_lock(tmp_
             barrier_fwd=gfn2_bar,
             grad_rms=grms,
             grad_max=grms * 2.0,
+            k_idx=int(k_index),
         )
         arm_cands[arm_tag].append(c)
         arm_u2m[arm_tag][c["candidate_uuid"]] = {
@@ -648,7 +667,8 @@ def test_end_to_end_build_queue_and_decode_exact_stats_and_fail_closed_lock(tmp_
             runs_dir, arm_tag, raw_arm, "v4_blind", ap, asha, arm_u2m[arm_tag], zero_spin_cond=zsc
         )
 
-    # Total raw = 13, dedup = 12 (p0 ch0 merged). Set --max-queue 11 so the 72.0 kcal candidate is truncated (unaudited=1)!
+    # Total raw = 13; under default per_token prefix_freeze, A & H stay isolated on p0 ch0 -> dedup = 13.
+    # Set --max-queue 12 so the 72.0 kcal candidate is truncated (unaudited=1)!
     rc_build = pipe_mod.run_cli(
         [
             "build-queue",
@@ -663,7 +683,7 @@ def test_end_to_end_build_queue_and_decode_exact_stats_and_fail_closed_lock(tmp_
             "--low-barrier-max-kcal",
             "40.0",
             "--max-queue",
-            "11",
+            "12",
         ]
     )
     assert rc_build == 0
@@ -671,9 +691,10 @@ def test_end_to_end_build_queue_and_decode_exact_stats_and_fail_closed_lock(tmp_
     queue_path = queue_dir / "v4_1_v4blind_dft_queue_anon.json"
     membership_path = queue_dir / "v4_1_v4blind_queue_membership_opaque.json"
     q_data, q_cands, q_sha = audit_mod.load_and_validate_blind_queue(queue_path)
-    assert len(q_cands) == 11
+    assert len(q_cands) == 12
     assert q_data["n_raw_candidates_total"] == 13
-    assert q_data["n_dedup_candidates_total"] == 12
+    assert q_data["n_dedup_candidates_total"] == 13
+    assert q_data["dedup_scope_effective"] == "per_token"
 
     # Verify the truncated candidate was the 72.0 kcal/mol one
     assert all(c["gfn2_barrier_fwd_kcal"] < 70.0 for c in q_cands)
@@ -958,6 +979,7 @@ def test_real_channel_key_cross_split_isolation_empty_arm_and_intra_arm_dup(tmp_
         channel_display=real_disp,
         barrier_fwd=20.0,
         grad_rms=0.0010,
+        k_idx=0,
     )
     c_k2 = _make_v41_anon_candidate(
         reactant_id=rid0,
@@ -970,6 +992,7 @@ def test_real_channel_key_cross_split_isolation_empty_arm_and_intra_arm_dup(tmp_
         channel_display=real_disp,
         barrier_fwd=20.1,
         grad_rms=0.0015,
+        k_idx=2,
     )
 
     ap_h, sha_h = _write_v41_anon_export(anon_dir, "v4_blind", "abc012345678", [c_k0, c_k2])

@@ -1,7 +1,8 @@
-"""BE-seeded matrix-free Morse index-1 verifier, GAD search, and conformation-invariant single-ended IRC."""
+"""BE-seeded matrix-free Morse index-1 verifier, GAD search, and conformation-invariant bidirectional_endpoint_connectivity."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from typing import Any
 
 import numpy as np
 
@@ -56,7 +57,7 @@ class RewardConfig:
 class VerificationResult:
     """Complete physical audit, topology classification, and RLVR reward for one candidate TS."""
 
-    status: str                           # clash | scf_fail | non_index1 | index1_both_R | index1_no_R | verified_one_R | verified_double | budget_exhausted
+    status: str                           # clash | scf_fail | non_index1 | index1_both_R | index1_no_R | non_stationary | verified_one_R | verified_double | budget_exhausted
     converged: bool
     energy_eh: float
     barrier_fwd_kcal: float
@@ -81,10 +82,12 @@ class VerificationResult:
     reward_components: dict[str, float] = field(default_factory=dict)
     n_oracle_evals: int = 0
     v1_mw_unit: np.ndarray | None = None  # Canonical mass-weighted unit [v-] in RP^(3N-7)
-    # v4 stationary-point diagnostics (defaulted at end for backward compatibility)
+    # v4 stationary-point & curvature-provenance diagnostics (defaulted at end for backward compatibility)
     ts_grad_rms_eh_bohr: float | None = None
     ts_grad_max_eh_bohr: float | None = None
     stationary_ok: bool = False
+    hessian_method: str = ""
+    curvature_confirmed: bool = False
 
     def __post_init__(self) -> None:
         if self.ts_grad_rms_eh_bohr is None:
@@ -113,7 +116,11 @@ def cap_terminal_reward(
     ``allow_verified_double=True`` to permit positive rewards only for ``"verified_double"``.
     """
     val = float(reward)
-    if (not np.isfinite(val)) or (not s2_valid):
+    if not np.isfinite(val):
+        return float(min(0.0, invalid_reward))
+    if status == "budget_exhausted":
+        return float(min(0.0, val))
+    if not s2_valid:
         return float(min(0.0, invalid_reward))
     if (
         status == "verified_one_R"
@@ -157,7 +164,7 @@ def budget_exhausted_result(*, n_oracle_evals: int = 0) -> VerificationResult:
         channel_display=None,
         x_p_irc_ang=None,
         b_p_irc=None,
-        spin_contamination=0.0,
+        spin_contamination=float("nan"),
         reward=0.0,
         reward_components={"budget_exhausted": 0.0},
         n_oracle_evals=int(n_oracle_evals),
@@ -196,9 +203,18 @@ def _fd_hvp_mw(
     res = oracle.evaluate_batch([mol_p, mol_m], want_forces=True)
     if (not bool(res.converged[0])) or (not bool(res.converged[1])) or res.forces_eh_bohr is None:
         return np.zeros_like(vec_int), False, 2
-    h_step_cart = -(res.forces_eh_bohr[0].ravel() - res.forces_eh_bohr[1].ravel()) / (2.0 * scale)
+    fp = res.forces_eh_bohr[0]
+    fm = res.forces_eh_bohr[1]
+    if fp is None or fm is None or (not np.all(np.isfinite(fp))) or (not np.all(np.isfinite(fm))):
+        return np.zeros_like(vec_int), False, 2
+    h_step_cart = -(fp.ravel() - fm.ravel()) / (2.0 * scale)
     hv_mw = h_step_cart * inv_sqrt_m_3
-    return q_int.T @ hv_mw, True, 2
+    if not np.all(np.isfinite(hv_mw)):
+        return np.zeros_like(vec_int), False, 2
+    out_int = q_int.T @ hv_mw
+    if not np.all(np.isfinite(out_int)):
+        return np.zeros_like(vec_int), False, 2
+    return out_int, True, 2
 
 
 def matrix_free_lowest_modes(
@@ -229,17 +245,22 @@ def matrix_free_lowest_modes(
         return np.zeros(0, dtype=np.float64), None, True, 0
 
     m_steps = min(int(n_lanczos), d_int)
+    v0: np.ndarray | None = None
     if seed_mode_mw is not None:
         seed_mw = np.asarray(seed_mode_mw, dtype=np.float64).reshape(3 * mol.n_atoms)
-        v0 = q_int.T @ seed_mw
+        if np.all(np.isfinite(seed_mw)):
+            v0 = q_int.T @ seed_mw
     elif seed_cart_dir is not None:
-        seed_mw = np.asarray(seed_cart_dir, dtype=np.float64).ravel() * sqrt_m_3
-        v0 = q_int.T @ seed_mw
+        seed_cart = np.asarray(seed_cart_dir, dtype=np.float64).ravel()
+        if np.all(np.isfinite(seed_cart)):
+            seed_mw = seed_cart * sqrt_m_3
+            if np.all(np.isfinite(seed_mw)):
+                v0 = q_int.T @ seed_mw
     else:
         rng = np.random.default_rng(42 + mol.n_atoms)
         v0 = rng.standard_normal(d_int)
-    v0_norm = float(np.linalg.norm(v0))
-    if (not np.isfinite(v0_norm)) or v0_norm < 1.0e-12:
+    v0_norm = float(np.linalg.norm(v0)) if v0 is not None else float("nan")
+    if v0 is None or (not np.isfinite(v0_norm)) or v0_norm < 1.0e-12:
         v0 = np.zeros(d_int, dtype=np.float64)
         v0[0] = 1.0
     else:
@@ -337,13 +358,21 @@ def exact_numerical_hessian_modes(
 
     h_cart = np.zeros((n_dof, n_dof), dtype=np.float64)
     for col in range(n_dof):
-        fp = res.forces_eh_bohr[2 * col].ravel()
-        fm = res.forces_eh_bohr[2 * col + 1].ravel()
+        fp_raw = res.forces_eh_bohr[2 * col]
+        fm_raw = res.forces_eh_bohr[2 * col + 1]
+        if fp_raw is None or fm_raw is None or (not np.all(np.isfinite(fp_raw))) or (not np.all(np.isfinite(fm_raw))):
+            return np.zeros(0, dtype=np.float64), None, False, len(displaced)
+        fp = fp_raw.ravel()
+        fm = fm_raw.ravel()
         h_cart[:, col] = -(fp - fm) / (2.0 * delta_bohr)
     h_cart = 0.5 * (h_cart + h_cart.T)
+    if not np.all(np.isfinite(h_cart)):
+        return np.zeros(0, dtype=np.float64), None, False, len(displaced)
     h_mw = h_cart * np.outer(inv_sqrt_m_3, inv_sqrt_m_3)
     h_int = q_int.T @ h_mw @ q_int
     h_int = 0.5 * (h_int + h_int.T)
+    if not np.all(np.isfinite(h_int)):
+        return np.zeros(0, dtype=np.float64), None, False, len(displaced)
 
     evals, evecs = np.linalg.eigh(h_int)
     freqs_cm1 = signed_eigenvalues_to_cm1(evals)
@@ -394,16 +423,20 @@ def gentlest_ascent_search(
     q_int = internal_mw_basis(coords_ang * BOHR_PER_ANGSTROM, unit_masses)
     if q_int.shape[1] == 0:
         return mol_init, None, 0
+    v: np.ndarray | None = None
     if seed_mode_mw is not None:
-        masses = atomic_masses_au(mol_init.atomic_numbers)
-        seed_cart = mw_mode_to_cart(seed_mode_mw, coords_ang, masses, project_cart_tr=True)
-        v = q_int @ (q_int.T @ seed_cart.ravel())
+        smw = np.asarray(seed_mode_mw, dtype=np.float64)
+        if np.all(np.isfinite(smw)):
+            masses = atomic_masses_au(mol_init.atomic_numbers)
+            seed_cart = mw_mode_to_cart(smw, coords_ang, masses, project_cart_tr=True)
+            if np.all(np.isfinite(seed_cart)):
+                v = q_int @ (q_int.T @ seed_cart.ravel())
     elif seed_cart_dir is not None:
-        v = q_int @ (q_int.T @ np.asarray(seed_cart_dir, dtype=np.float64).ravel())
-    else:
-        v = q_int[:, 0].copy()
-    v_norm = float(np.linalg.norm(v))
-    v = v / v_norm if v_norm > 1.0e-12 else q_int[:, 0].copy()
+        sc = np.asarray(seed_cart_dir, dtype=np.float64).ravel()
+        if np.all(np.isfinite(sc)):
+            v = q_int @ (q_int.T @ sc)
+    v_norm = float(np.linalg.norm(v)) if v is not None else float("nan")
+    v = v / v_norm if (v is not None and np.isfinite(v_norm) and v_norm > 1.0e-12) else q_int[:, 0].copy()
 
     n_evals = 0
     best_coords = coords_ang.copy()
@@ -433,18 +466,26 @@ def gentlest_ascent_search(
             break
 
         f0 = res.forces_eh_bohr[0]
+        fp = res.forces_eh_bohr[1]
+        fm = res.forces_eh_bohr[2]
+        if (
+            (not np.all(np.isfinite(f0)))
+            or (not np.all(np.isfinite(fp)))
+            or (not np.all(np.isfinite(fm)))
+        ):
+            break
         g_rms = float(np.sqrt(np.mean(f0 * f0)))
 
         # Evaluate Rayleigh quotient at (coords_ang, v) before snapshotting or early exit
-        hv_raw = -(res.forces_eh_bohr[1].ravel() - res.forces_eh_bohr[2].ravel()) / (2.0 * delta_bohr)
+        hv_raw = -(fp.ravel() - fm.ravel()) / (2.0 * delta_bohr)
         hv = q_int @ (q_int.T @ hv_raw)
         rayleigh = float(np.dot(v, hv))
 
-        if g_rms < best_grad:
+        if np.isfinite(g_rms) and g_rms < best_grad:
             best_grad = g_rms
             best_coords = coords_ang.copy()
             best_v = v.copy()
-        if np.isfinite(rayleigh) and rayleigh < 0.0 and g_rms < best_neg_grad:
+        if np.isfinite(g_rms) and np.isfinite(rayleigh) and rayleigh < 0.0 and g_rms < best_neg_grad:
             best_neg_grad = g_rms
             best_neg_coords = coords_ang.copy()
             best_neg_v = v.copy()
@@ -524,10 +565,16 @@ def _run_bidirectional_descent(
     grad_tol_eh_bohr: float = 5.0e-3,
     lbfgs_finish_steps: int = 0,
     lbfgs_grad_tol_eh_bohr: float | None = None,
-) -> tuple[np.ndarray, np.ndarray, float, float, int]:
+    return_branch_failed: bool = False,
+) -> (
+    tuple[np.ndarray, np.ndarray, float, float, int]
+    | tuple[np.ndarray, np.ndarray, float, float, int, bool, bool]
+):
     d_unit = np.asarray(v1_cart_unit, dtype=np.float64).reshape(mol_ts.n_atoms, 3)
-    d_norm = float(np.linalg.norm(d_unit))
-    if d_norm < 1.0e-12:
+    d_norm = float(np.linalg.norm(d_unit)) if np.all(np.isfinite(d_unit)) else float("nan")
+    if (not np.isfinite(d_norm)) or d_norm < 1.0e-12:
+        if return_branch_failed:
+            return mol_ts.coords_ang.copy(), mol_ts.coords_ang.copy(), float("nan"), float("nan"), 0, True, True
         return mol_ts.coords_ang.copy(), mol_ts.coords_ang.copy(), float("nan"), float("nan"), 0
     d_unit = d_unit / d_norm
 
@@ -538,9 +585,14 @@ def _run_bidirectional_descent(
     branch_e = [float("nan"), float("nan")]
     active = [True, True]
     branch_failed = [False, False]
+    for b_idx in (0, 1):
+        if (not np.all(np.isfinite(branch_coords[b_idx]))) or min_interatomic_distance(branch_coords[b_idx]) < 0.50:
+            active[b_idx] = False
+            branch_failed[b_idx] = True
+            branch_e[b_idx] = float("nan")
     n_evals = 0
 
-    for _ in range(int(n_steps)):
+    for step_idx in range(int(n_steps)):
         active_idxs = [i for i in (0, 1) if active[i]]
         if not active_idxs:
             break
@@ -552,29 +604,39 @@ def _run_bidirectional_descent(
         n_evals += len(active_idxs)
         if res.forces_eh_bohr is None:
             for b_idx in active_idxs:
+                active[b_idx] = False
                 branch_failed[b_idx] = True
+                branch_e[b_idx] = float("nan")
             break
         for slot, b_idx in enumerate(active_idxs):
             if not bool(res.converged[slot]):
                 active[b_idx] = False
                 branch_failed[b_idx] = True
+                branch_e[b_idx] = float("nan")
                 continue
-            branch_e[b_idx] = float(res.energies_eh[slot])
+            e_slot = float(res.energies_eh[slot])
             f = res.forces_eh_bohr[slot]
+            if (not np.isfinite(e_slot)) or f is None or (not np.all(np.isfinite(f))):
+                active[b_idx] = False
+                branch_failed[b_idx] = True
+                branch_e[b_idx] = float("nan")
+                continue
+            branch_e[b_idx] = e_slot
             f_rms = float(np.sqrt(np.mean(f * f)))
             if f_rms < grad_tol_eh_bohr:
                 active[b_idx] = False
                 continue
+            if step_idx + 1 >= int(n_steps) and int(lbfgs_finish_steps) <= 0:
+                # Keep branch_coords synchronized with the last evaluated branch_e when no L-BFGS follows.
+                continue
             f_max = float(np.max(np.linalg.norm(f, axis=-1)))
             scale = min(step_size_ang / max(f_max, 1.0e-12), 1.2)
             step = f * scale
-            max_a = float(np.max(np.linalg.norm(step, axis=-1)))
-            if max_a > step_size_ang:
-                step *= step_size_ang / max_a
             nxt = branch_coords[b_idx] + step
-            if min_interatomic_distance(nxt) < 0.50:
+            if (not np.all(np.isfinite(nxt))) or min_interatomic_distance(nxt) < 0.50:
                 active[b_idx] = False
                 branch_failed[b_idx] = True
+                branch_e[b_idx] = float("nan")
                 continue
             branch_coords[b_idx] = nxt
 
@@ -600,10 +662,27 @@ def _run_bidirectional_descent(
                 max_step_ang=step_size_ang,
             )
             n_evals += int(c_b)
-            if np.isfinite(e_b_out) and min_interatomic_distance(mol_b_out.coords_ang) >= 0.50:
+            if (
+                np.isfinite(e_b_out)
+                and np.all(np.isfinite(mol_b_out.coords_ang))
+                and min_interatomic_distance(mol_b_out.coords_ang) >= 0.50
+            ):
                 branch_coords[b_idx] = mol_b_out.coords_ang
                 branch_e[b_idx] = float(e_b_out)
+            else:
+                branch_failed[b_idx] = True
+                branch_e[b_idx] = float("nan")
 
+    if return_branch_failed:
+        return (
+            branch_coords[0],
+            branch_coords[1],
+            branch_e[0],
+            branch_e[1],
+            n_evals,
+            bool(branch_failed[0]),
+            bool(branch_failed[1]),
+        )
     return branch_coords[0], branch_coords[1], branch_e[0], branch_e[1], n_evals
 
 
@@ -620,7 +699,15 @@ def damped_irc_single_ended(
     lbfgs_grad_tol_eh_bohr: float | None = None,
 ) -> dict[str, object]:
     """Conformation-invariant single-ended ``bidirectional_endpoint_connectivity`` (``one_R`` / ``both_R`` / ``no_R``)."""
-    r_plus, r_minus, e_plus, e_minus, n_evals = _run_bidirectional_descent(
+    (
+        r_plus,
+        r_minus,
+        e_plus,
+        e_minus,
+        n_evals,
+        branch_failed_plus,
+        branch_failed_minus,
+    ) = _run_bidirectional_descent(
         oracle,
         mol_ts,
         v1_cart_unit,
@@ -629,7 +716,25 @@ def damped_irc_single_ended(
         step_size_ang=step_size_ang,
         lbfgs_finish_steps=lbfgs_finish_steps,
         lbfgs_grad_tol_eh_bohr=lbfgs_grad_tol_eh_bohr,
+        return_branch_failed=True,
     )
+    if (
+        branch_failed_plus
+        or branch_failed_minus
+        or (not np.isfinite(e_plus))
+        or (not np.isfinite(e_minus))
+    ):
+        return {
+            "irc_label": "no_R",
+            "irc_connected": False,
+            "irc_score": 0.0,
+            "x_p_irc": None,
+            "b_p_irc": None,
+            "e_p_eh": float("nan"),
+            "channel_key": None,
+            "channel_display": None,
+            "n_evals": n_evals,
+        }
     z = mol_r.atomic_numbers
     adj_r = covalent_adjacency(z, mol_r.coords_ang)
     adj_plus = covalent_adjacency(z, r_plus)
@@ -717,7 +822,15 @@ def damped_irc_double_ended(
     lbfgs_grad_tol_eh_bohr: float | None = None,
 ) -> tuple[bool, float, int]:
     """Conformation-invariant double-ended ``bidirectional_endpoint_connectivity``."""
-    r_plus, r_minus, _ep, _em, n_evals = _run_bidirectional_descent(
+    (
+        r_plus,
+        r_minus,
+        e_plus,
+        e_minus,
+        n_evals,
+        branch_failed_plus,
+        branch_failed_minus,
+    ) = _run_bidirectional_descent(
         oracle,
         mol_ts,
         v1_cart_unit,
@@ -726,7 +839,15 @@ def damped_irc_double_ended(
         step_size_ang=step_size_ang,
         lbfgs_finish_steps=lbfgs_finish_steps,
         lbfgs_grad_tol_eh_bohr=lbfgs_grad_tol_eh_bohr,
+        return_branch_failed=True,
     )
+    if (
+        branch_failed_plus
+        or branch_failed_minus
+        or (not np.isfinite(e_plus))
+        or (not np.isfinite(e_minus))
+    ):
+        return False, 0.0, n_evals
     z = mol_r.atomic_numbers
     adj_r = covalent_adjacency(z, mol_r.coords_ang)
     adj_p = covalent_adjacency(z, mol_p.coords_ang)
@@ -745,14 +866,10 @@ def damped_irc_double_ended(
         graph_is_same_topology(z, adj_plus, adj_p, charge=mol_p.charge, uhf=mol_p.uhf)
         and graph_is_same_topology(z, adj_minus, adj_r, charge=mol_r.charge, uhf=mol_r.uhf)
     )
-    high_f1 = (
-        (bond_graph_f1(adj_plus, adj_r) >= 0.90 and bond_graph_f1(adj_minus, adj_p) >= 0.90)
-        or (bond_graph_f1(adj_plus, adj_p) >= 0.90 and bond_graph_f1(adj_minus, adj_r) >= 0.90)
-    )
     dist_rp = distance_matrix_mae(mol_r.coords_ang, mol_p.coords_ang)
     dist_br = distance_matrix_mae(r_plus, r_minus)
     distinct_ok = (dist_rp < 0.10) or (dist_br > 0.08)
-    connected = bool((exact_rp or exact_pr or high_f1) and distinct_ok)
+    connected = bool((exact_rp or exact_pr) and distinct_ok)
     return connected, irc_score, n_evals
 
 
@@ -820,7 +937,7 @@ class MatrixFreeSaddleVerifier:
         self,
         oracle: QuantumOracle,
         *,
-        reward_cfg: RewardConfig | None = None,
+        reward_cfg: RewardConfig | dict[str, Any] | None = None,
         n_lanczos: int = 6,
         use_exact_hessian: bool = False,
         check_irc: bool = True,
@@ -839,7 +956,12 @@ class MatrixFreeSaddleVerifier:
         if hm not in ("lanczos", "full_fd"):
             raise ValueError(f"Unknown hessian_mode {hessian_mode!r}; expected 'lanczos' or 'full_fd'.")
         self.oracle = oracle
-        self.cfg = reward_cfg or RewardConfig()
+        if isinstance(reward_cfg, dict):
+            self.cfg = RewardConfig(**reward_cfg)
+        elif reward_cfg is not None:
+            self.cfg = reward_cfg
+        else:
+            self.cfg = RewardConfig()
         self.n_lanczos = int(n_lanczos)
         self.use_exact_hessian = bool(use_exact_hessian)
         self.check_irc = bool(check_irc)
@@ -853,6 +975,64 @@ class MatrixFreeSaddleVerifier:
         self.require_stationary_grad = bool(require_stationary_grad)
         self.stationary_grad_rms_tol = float(stationary_grad_rms_tol)
         self.stationary_grad_max_tol = float(stationary_grad_max_tol)
+
+    def to_worker_kwargs(self) -> dict[str, Any]:
+        """Return picklable dict of all constructor kwargs for worker pool reconstruction."""
+        return {
+            "reward_cfg": asdict(self.cfg),
+            "n_lanczos": int(self.n_lanczos),
+            "use_exact_hessian": bool(self.use_exact_hessian),
+            "check_irc": bool(self.check_irc),
+            "irc_steps": int(self.irc_steps),
+            "delta_bohr": float(self.delta_bohr),
+            "full_fd_hessian_max_atoms": int(self.full_fd_hessian_max_atoms),
+            "hessian_mode": str(self.hessian_mode),
+            "irc_lbfgs_finish_steps": int(self.irc_lbfgs_finish_steps),
+            "gad_finish_prfo_steps": int(self.gad_finish_prfo_steps),
+            "prefer_negative_curvature": bool(self.prefer_negative_curvature),
+            "require_stationary_grad": bool(self.require_stationary_grad),
+            "stationary_grad_rms_tol": float(self.stationary_grad_rms_tol),
+            "stationary_grad_max_tol": float(self.stationary_grad_max_tol),
+        }
+
+    def worst_case_verify_calls(self, n_atoms: int, *, need_r_sp: bool = True) -> int:
+        """Conservative worst-case oracle call bound for one ``verify_single_ended`` call."""
+        n_at = max(int(n_atoms), 0)
+        sp_calls = 2 if need_r_sp else 1
+        if self._use_full_fd_for(n_at):
+            hess_calls = (6 * n_at) if n_at >= 2 else 0
+        else:
+            hess_calls = 2 * max(int(self.n_lanczos), 0)
+        if self.check_irc:
+            irc_lb = max(int(self.irc_lbfgs_finish_steps), 0)
+            irc_lb_max = (1 + 4 * irc_lb) if irc_lb > 0 else 0
+            irc_calls = 2 * (max(int(self.irc_steps), 0) + irc_lb_max)
+        else:
+            irc_calls = 0
+        return max(1, sp_calls + hess_calls + irc_calls)
+
+    def worst_case_gad_calls(
+        self,
+        n_atoms: int,
+        gad_steps: int,
+        *,
+        need_r_sp: bool = True,
+        gad_finish_prfo_steps: int | None = None,
+    ) -> int:
+        """Conservative worst-case oracle call bound for one ``search_and_verify_single_ended`` call."""
+        n_at = max(int(n_atoms), 0)
+        v_calls = self.worst_case_verify_calls(n_at, need_r_sp=need_r_sp)
+        gad_calls = 3 * max(int(gad_steps), 0)
+        prfo_steps = max(
+            int(self.gad_finish_prfo_steps if gad_finish_prfo_steps is None else gad_finish_prfo_steps),
+            0,
+        )
+        if prfo_steps > 0:
+            hess_per = (6 * n_at) if n_at >= 2 else 0
+            prfo_calls = 1 + hess_per * (2 + prfo_steps // 20) + 4 * prfo_steps
+        else:
+            prfo_calls = 0
+        return max(1, gad_calls + prfo_calls + v_calls)
 
     def _use_full_fd_for(self, n_atoms: int) -> bool:
         return bool(
@@ -889,7 +1069,7 @@ class MatrixFreeSaddleVerifier:
             channel_display=None,
             x_p_irc_ang=None,
             b_p_irc=None,
-            spin_contamination=0.0,
+            spin_contamination=float("nan"),
             reward=clash_rew,
             reward_components={"clash_penalty": clash_rew},
             n_oracle_evals=0,
@@ -904,8 +1084,13 @@ class MatrixFreeSaddleVerifier:
         energy_eh: float = float("nan"),
         grad_rms_eh_bohr: float = float("inf"),
         grad_max_eh_bohr: float = float("inf"),
-        spin_contamination: float = 0.0,
+        spin_contamination: float = float("nan"),
+        s2_invalid: bool = False,
+        hessian_method: str = "",
     ) -> VerificationResult:
+        comps = {"scf_fail": -0.8}
+        if s2_invalid:
+            comps["s2_invalid"] = 1.0
         return VerificationResult(
             status="scf_fail",
             converged=False,
@@ -929,9 +1114,11 @@ class MatrixFreeSaddleVerifier:
             b_p_irc=None,
             spin_contamination=float(spin_contamination),
             reward=-0.8,
-            reward_components={"scf_fail": -0.8},
+            reward_components=comps,
             n_oracle_evals=int(n_evals),
             v1_mw_unit=None,
+            hessian_method=hessian_method,
+            curvature_confirmed=False,
         )
 
     @staticmethod
@@ -963,6 +1150,19 @@ class MatrixFreeSaddleVerifier:
             return None, None
         return cand_mw, aligned_cart
 
+    @staticmethod
+    def _assert_matching_species(mol_ref: MoleculeInput, *others: MoleculeInput) -> None:
+        z_ref = np.asarray(mol_ref.atomic_numbers, dtype=np.int32)
+        for mol_o in others:
+            z_o = np.asarray(mol_o.atomic_numbers, dtype=np.int32)
+            if not np.array_equal(z_ref, z_o):
+                raise ValueError("Mismatched atomic_numbers across TS and endpoint MoleculeInputs.")
+            if abs(float(mol_ref.charge) - float(mol_o.charge)) > 1.0e-6 or int(mol_ref.uhf) != int(mol_o.uhf):
+                raise ValueError(
+                    f"Mismatched electronic state across TS and endpoint MoleculeInputs: "
+                    f"({mol_ref.charge}, {mol_ref.uhf}) vs ({mol_o.charge}, {mol_o.uhf})."
+                )
+
     def verify_single_ended(
         self,
         mol_ts: MoleculeInput,
@@ -974,6 +1174,7 @@ class MatrixFreeSaddleVerifier:
         seed_mode_mw: np.ndarray | None = None,
     ) -> VerificationResult:
         """Verify a single-ended candidate TS with zero product knowledge."""
+        self._assert_matching_species(mol_ts, mol_r)
         cfg = self.cfg
         min_d = min_interatomic_distance(mol_ts.coords_ang)
         if (not np.all(np.isfinite(mol_ts.coords_ang))) or min_d < cfg.min_dist_cutoff_ang:
@@ -996,6 +1197,16 @@ class MatrixFreeSaddleVerifier:
         g_rms = float(np.sqrt(np.mean(f_ts * f_ts)))
         g_max = float(np.max(np.abs(f_ts)))
         s2_contam, s2_valid = self._extract_spin_contamination(sp_res.s2_expectation, mol_ts.exact_s2)
+        if not s2_valid:
+            return self._scf_fail_result(
+                min_d,
+                n_evals,
+                energy_eh=e_ts,
+                grad_rms_eh_bohr=g_rms,
+                grad_max_eh_bohr=g_max,
+                spin_contamination=s2_contam,
+                s2_invalid=True,
+            )
         if need_r:
             if not bool(sp_res.converged[1]):
                 return self._scf_fail_result(
@@ -1038,11 +1249,15 @@ class MatrixFreeSaddleVerifier:
                 if float(np.linalg.norm(disp)) > 1.0e-8:
                     seed_dir = disp / float(np.linalg.norm(disp))
 
+        masses_ts = atomic_masses_au(mol_ts.atomic_numbers)
+        d_int = int(internal_mw_basis(mol_ts.coords_ang * BOHR_PER_ANGSTROM, masses_ts).shape[1])
         if self._use_full_fd_for(mol_ts.n_atoms):
+            hessian_method = "fd_central"
             freqs, v1_unit, spec_ok, n_h = exact_numerical_hessian_modes(
                 self.oracle, mol_ts, delta_bohr=self.delta_bohr
             )
         else:
+            hessian_method = "lanczos"
             freqs, v1_unit, spec_ok, n_h = matrix_free_lowest_modes(
                 self.oracle,
                 mol_ts,
@@ -1052,18 +1267,33 @@ class MatrixFreeSaddleVerifier:
                 delta_bohr=self.delta_bohr,
             )
         n_evals += n_h
+        if not spec_ok:
+            return self._scf_fail_result(
+                min_d,
+                n_evals,
+                energy_eh=e_ts,
+                grad_rms_eh_bohr=g_rms,
+                grad_max_eh_bohr=g_max,
+                spin_contamination=s2_contam,
+                s2_invalid=(not s2_valid),
+                hessian_method=hessian_method,
+            )
         v1_mw_unit, v1_unit = self._canonical_mw_and_cart(mol_ts, v1_unit, spec_ok)
 
+        curvature_confirmed = bool(
+            spec_ok and d_int > 0 and len(freqs) >= d_int and bool(np.all(np.isfinite(freqs)))
+        )
         nu1 = float(freqs[0]) if (spec_ok and len(freqs) >= 1) else 0.0
-        nu2 = float(freqs[1]) if (spec_ok and len(freqs) >= 2) else 100.0
+        nu2 = float(freqs[1]) if (spec_ok and len(freqs) >= 2) else (float("inf") if d_int == 1 else 100.0)
         n_imag = int(np.sum(freqs < -cfg.second_mode_tol_cm1)) if spec_ok else 0
         is_index1 = bool(
             spec_ok
             and len(freqs) >= 1
             and np.isfinite(nu1)
-            and np.isfinite(nu2)
+            and (np.isfinite(nu2) or d_int == 1)
             and (nu1 < -cfg.imag_min_cm1)
             and (nu2 > -cfg.second_mode_tol_cm1)
+            and (n_imag == 1)
         )
 
         irc_label = "not_run"
@@ -1074,7 +1304,7 @@ class MatrixFreeSaddleVerifier:
         x_p_irc = None
         b_p_irc = None
         bar_rev = float("nan")
-        if self.check_irc and v1_unit is not None and nu1 < -20.0:
+        if self.check_irc and is_index1 and v1_unit is not None and nu1 < -20.0:
             irc_out = damped_irc_single_ended(
                 self.oracle,
                 mol_ts,
@@ -1101,15 +1331,28 @@ class MatrixFreeSaddleVerifier:
             and g_rms <= self.stationary_grad_rms_tol
             and g_max <= self.stationary_grad_max_tol
         )
-        if not is_index1:
+        bar_fwd_finite = bool(np.isfinite(bar_fwd))
+        bar_rev_finite = bool(np.isfinite(bar_rev))
+        one_r_nonfinite_rev = bool(irc_label == "one_R" and irc_connected and (not bar_rev_finite))
+        barrier_ok = bool(bar_fwd_finite and bar_fwd >= 0.0 and bar_rev_finite and bar_rev >= 0.0)
+        if (not s2_valid) or (not bar_fwd_finite) or one_r_nonfinite_rev:
+            status = "scf_fail"
+        elif not is_index1:
             status = "non_index1"
-        elif irc_label == "one_R" and irc_connected and chan_key is not None and x_p_irc is not None:
+        elif (
+            irc_label == "one_R"
+            and irc_connected
+            and chan_key is not None
+            and x_p_irc is not None
+            and barrier_ok
+        ):
             status = "verified_one_R" if ((not self.require_stationary_grad) or stationary_ok) else "non_stationary"
         elif irc_label == "both_R":
             status = "index1_both_R"
         else:
             status = "index1_no_R"
 
+        converged_out = bool(s2_valid and bar_fwd_finite and (not one_r_nonfinite_rev))
         grad_scale = max(float(cfg.grad_scale_eh_bohr), 1.0e-12)
         imag_scale = max(float(cfg.imag_scale_cm1), 1.0e-12)
         sec_scale = max(float(cfg.second_mode_scale_cm1), 1.0e-12)
@@ -1145,7 +1388,7 @@ class MatrixFreeSaddleVerifier:
         reward = cap_terminal_reward(
             raw_reward,
             status=status,
-            converged=True,
+            converged=converged_out,
             is_index1_saddle=is_index1,
             irc_label=irc_label,
             irc_connected=irc_connected,
@@ -1171,7 +1414,7 @@ class MatrixFreeSaddleVerifier:
 
         return VerificationResult(
             status=status,
-            converged=True,
+            converged=converged_out,
             energy_eh=e_ts,
             barrier_fwd_kcal=bar_fwd,
             barrier_rev_kcal=bar_rev,
@@ -1198,6 +1441,8 @@ class MatrixFreeSaddleVerifier:
             ts_grad_rms_eh_bohr=g_rms,
             ts_grad_max_eh_bohr=g_max,
             stationary_ok=stationary_ok,
+            hessian_method=hessian_method,
+            curvature_confirmed=curvature_confirmed,
         )
 
     def search_and_verify_single_ended(
@@ -1212,7 +1457,8 @@ class MatrixFreeSaddleVerifier:
         seed_mode_mw: np.ndarray | None = None,
         gad_finish_prfo_steps: int | None = None,
     ) -> tuple[MoleculeInput, VerificationResult]:
-        """Run BE-seeded or mode-seeded GAD search then single-ended Morse index-1 + IRC verification."""
+        """Run BE-seeded or mode-seeded GAD search then single-ended Morse index-1 + bidirectional_endpoint_connectivity verification."""
+        self._assert_matching_species(mol_ts, mol_r)
         seed_mw_in: np.ndarray | None = None
         if seed_mode_mw is not None:
             smw = np.asarray(seed_mode_mw, dtype=np.float64)
@@ -1220,7 +1466,11 @@ class MatrixFreeSaddleVerifier:
                 seed_mw_in = smw.reshape(mol_ts.n_atoms, 3)
 
         verify_seed_mw: np.ndarray | None = seed_mw_in
-        if gad_steps > 0 and min_interatomic_distance(mol_ts.coords_ang) >= self.cfg.min_dist_cutoff_ang:
+        if (
+            gad_steps > 0
+            and np.all(np.isfinite(mol_ts.coords_ang))
+            and min_interatomic_distance(mol_ts.coords_ang) >= self.cfg.min_dist_cutoff_ang
+        ):
             seed_dir = None
             if seed_mw_in is None:
                 seed_dir = (
@@ -1241,23 +1491,38 @@ class MatrixFreeSaddleVerifier:
                 delta_bohr=self.delta_bohr,
                 prefer_negative_curvature=self.prefer_negative_curvature,
             )
-            if seed_mw_in is not None and v1_gad is not None:
+            if v1_gad is not None:
                 cand_mw = cart_mode_to_mw(
                     v1_gad, refined.coords_ang, atomic_masses_au(refined.atomic_numbers)
                 )
-                if float(np.linalg.norm(cand_mw)) > 1.0e-12:
+                if np.all(np.isfinite(cand_mw)) and float(np.linalg.norm(cand_mw)) > 1.0e-12:
                     verify_seed_mw = cand_mw
         else:
             refined, v1_gad, n_gad = mol_ts, None, 0
 
         finish_steps = self.gad_finish_prfo_steps if gad_finish_prfo_steps is None else int(gad_finish_prfo_steps)
-        if finish_steps > 0 and min_interatomic_distance(refined.coords_ang) >= self.cfg.min_dist_cutoff_ang:
+        if (
+            finish_steps > 0
+            and np.all(np.isfinite(refined.coords_ang))
+            and min_interatomic_distance(refined.coords_ang) >= self.cfg.min_dist_cutoff_ang
+        ):
             from rxnrlvr.qct.dynamics import prfo_optimize_saddle
+
+            target_cart_for_prfo = v1_gad
+            if target_cart_for_prfo is None and verify_seed_mw is not None:
+                cand_cart = mw_mode_to_cart(
+                    verify_seed_mw,
+                    refined.coords_ang,
+                    atomic_masses_au(refined.atomic_numbers),
+                    project_cart_tr=False,
+                )
+                if np.all(np.isfinite(cand_cart)) and float(np.linalg.norm(cand_cart)) > 1.0e-12:
+                    target_cart_for_prfo = cand_cart
 
             pr_res = prfo_optimize_saddle(
                 self.oracle,
                 refined,
-                target_mode_cart=v1_gad,
+                target_mode_cart=target_cart_for_prfo,
                 max_steps=finish_steps,
                 grad_rms_tol=self.stationary_grad_rms_tol,
                 grad_max_tol=self.stationary_grad_max_tol,
@@ -1265,7 +1530,20 @@ class MatrixFreeSaddleVerifier:
                 final_hessian_on_fail=False,
             )
             n_gad += int(pr_res.oracle_calls)
-            if np.isfinite(pr_res.energy_eh) and min_interatomic_distance(pr_res.coords_ang) >= 0.55:
+            prfo_improved = bool(
+                pr_res.converged
+                or (
+                    np.isfinite(pr_res.grad_rms_eh_bohr)
+                    and np.isfinite(pr_res.init_grad_rms_eh_bohr)
+                    and pr_res.grad_rms_eh_bohr <= pr_res.init_grad_rms_eh_bohr
+                )
+            )
+            if (
+                prfo_improved
+                and np.isfinite(pr_res.energy_eh)
+                and np.all(np.isfinite(pr_res.coords_ang))
+                and min_interatomic_distance(pr_res.coords_ang) >= self.cfg.min_dist_cutoff_ang
+            ):
                 refined = MoleculeInput(
                     mol_ts.atomic_numbers, pr_res.coords_ang, mol_ts.charge, mol_ts.uhf
                 )
@@ -1292,6 +1570,7 @@ class MatrixFreeSaddleVerifier:
         e_p_eh: float | None = None,
     ) -> VerificationResult:
         """Verify a double-ended candidate TS for scale-consistency parity ablations."""
+        self._assert_matching_species(mol_ts, mol_r, mol_p)
         cfg = self.cfg
         min_d = min_interatomic_distance(mol_ts.coords_ang)
         if (not np.all(np.isfinite(mol_ts.coords_ang))) or min_d < cfg.min_dist_cutoff_ang:
@@ -1316,6 +1595,16 @@ class MatrixFreeSaddleVerifier:
         g_rms = float(np.sqrt(np.mean(f_ts * f_ts)))
         g_max = float(np.max(np.abs(f_ts)))
         s2_contam, s2_valid = self._extract_spin_contamination(sp_res.s2_expectation, mol_ts.exact_s2)
+        if not s2_valid:
+            return self._scf_fail_result(
+                min_d,
+                n_evals,
+                energy_eh=e_ts,
+                grad_rms_eh_bohr=g_rms,
+                grad_max_eh_bohr=g_max,
+                spin_contamination=s2_contam,
+                s2_invalid=True,
+            )
         ptr = 1
         if need_r:
             if not bool(sp_res.converged[ptr]):
@@ -1358,32 +1647,51 @@ class MatrixFreeSaddleVerifier:
         bar_rev = (e_ts - float(e_p_eh)) * HARTREE_TO_KCAL_MOL
 
         seed_dir = mol_p.coords_ang - mol_r.coords_ang
+        masses_ts = atomic_masses_au(mol_ts.atomic_numbers)
+        d_int = int(internal_mw_basis(mol_ts.coords_ang * BOHR_PER_ANGSTROM, masses_ts).shape[1])
         if self._use_full_fd_for(mol_ts.n_atoms):
+            hessian_method = "fd_central"
             freqs, v1_unit, spec_ok, n_h = exact_numerical_hessian_modes(
                 self.oracle, mol_ts, delta_bohr=self.delta_bohr
             )
         else:
+            hessian_method = "lanczos"
             freqs, v1_unit, spec_ok, n_h = matrix_free_lowest_modes(
                 self.oracle, mol_ts, seed_cart_dir=seed_dir, n_lanczos=self.n_lanczos, delta_bohr=self.delta_bohr
             )
         n_evals += n_h
+        if not spec_ok:
+            return self._scf_fail_result(
+                min_d,
+                n_evals,
+                energy_eh=e_ts,
+                grad_rms_eh_bohr=g_rms,
+                grad_max_eh_bohr=g_max,
+                spin_contamination=s2_contam,
+                s2_invalid=(not s2_valid),
+                hessian_method=hessian_method,
+            )
         v1_mw_unit, v1_unit = self._canonical_mw_and_cart(mol_ts, v1_unit, spec_ok)
+        curvature_confirmed = bool(
+            spec_ok and d_int > 0 and len(freqs) >= d_int and bool(np.all(np.isfinite(freqs)))
+        )
         nu1 = float(freqs[0]) if (spec_ok and len(freqs) >= 1) else 0.0
-        nu2 = float(freqs[1]) if (spec_ok and len(freqs) >= 2) else 100.0
+        nu2 = float(freqs[1]) if (spec_ok and len(freqs) >= 2) else (float("inf") if d_int == 1 else 100.0)
         n_imag = int(np.sum(freqs < -cfg.second_mode_tol_cm1)) if spec_ok else 0
         is_index1 = bool(
             spec_ok
             and len(freqs) >= 1
             and np.isfinite(nu1)
-            and np.isfinite(nu2)
+            and (np.isfinite(nu2) or d_int == 1)
             and (nu1 < -cfg.imag_min_cm1)
             and (nu2 > -cfg.second_mode_tol_cm1)
+            and (n_imag == 1)
         )
 
         irc_connected = False
         irc_score = 0.0
         irc_label = "not_run"
-        if self.check_irc and v1_unit is not None and nu1 < -20.0:
+        if self.check_irc and is_index1 and v1_unit is not None and nu1 < -20.0:
             irc_connected, irc_score, n_irc = damped_irc_double_ended(
                 self.oracle,
                 mol_ts,
@@ -1402,11 +1710,17 @@ class MatrixFreeSaddleVerifier:
             and g_rms <= self.stationary_grad_rms_tol
             and g_max <= self.stationary_grad_max_tol
         )
-        status = (
-            ("verified_double" if ((not self.require_stationary_grad) or stationary_ok) else "non_stationary")
-            if (is_index1 and irc_connected)
-            else ("non_index1" if not is_index1 else "index1_no_R")
-        )
+        bars_finite = bool(np.isfinite(bar_fwd) and np.isfinite(bar_rev))
+        barrier_ok = bool(bars_finite and bar_fwd >= 0.0 and bar_rev >= 0.0)
+        if (not s2_valid) or (not bars_finite):
+            status = "scf_fail"
+        elif not is_index1:
+            status = "non_index1"
+        elif irc_connected and barrier_ok:
+            status = "verified_double" if ((not self.require_stationary_grad) or stationary_ok) else "non_stationary"
+        else:
+            status = "index1_no_R"
+        converged_out = bool(s2_valid and bars_finite)
         is_verified = status == "verified_double"
         grad_scale = max(float(cfg.grad_scale_eh_bohr), 1.0e-12)
         imag_scale = max(float(cfg.imag_scale_cm1), 1.0e-12)
@@ -1436,7 +1750,7 @@ class MatrixFreeSaddleVerifier:
         reward = cap_terminal_reward(
             raw_reward,
             status=status,
-            converged=True,
+            converged=converged_out,
             is_index1_saddle=is_index1,
             irc_label=irc_label,
             irc_connected=irc_connected,
@@ -1457,7 +1771,7 @@ class MatrixFreeSaddleVerifier:
         if not s2_valid:
             reward_components["s2_invalid"] = 1.0
         return VerificationResult(
-            status=status, converged=True, energy_eh=e_ts,
+            status=status, converged=converged_out, energy_eh=e_ts,
             barrier_fwd_kcal=bar_fwd, barrier_rev_kcal=bar_rev,
             grad_rms_eh_bohr=g_rms, grad_max_eh_bohr=g_max,
             min_dist_ang=min_d, nu1_cm1=nu1, nu2_cm1=nu2, n_imag=n_imag,
@@ -1470,4 +1784,6 @@ class MatrixFreeSaddleVerifier:
             ts_grad_rms_eh_bohr=g_rms,
             ts_grad_max_eh_bohr=g_max,
             stationary_ok=stationary_ok,
+            hessian_method=hessian_method,
+            curvature_confirmed=curvature_confirmed,
         )

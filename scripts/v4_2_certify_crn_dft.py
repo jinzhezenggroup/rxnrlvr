@@ -22,12 +22,10 @@ for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUME
     os.environ[_var] = "1"
 
 import argparse
-import hashlib
 import json
 import math
 import re
 import socket
-import subprocess
 import sys
 import time
 from collections import Counter
@@ -38,19 +36,29 @@ from typing import Any
 
 import numpy as np
 
-from rxnrlvr.crn.certify import (
+from rxnrlvr.crn import (
     ElementaryStep,
+    compute_eyring_branching,
+    compute_root_reachable_strict_subgraph,
+)
+from rxnrlvr.crn.certify import (
     _oracle_accounting_snapshot,
     _oracle_provenance,
     assert_single_engine_no_cross_fallback,
     certify_step_full_dft,
 )
-from rxnrlvr.crn.explorer import compute_eyring_branching
+from rxnrlvr.io_utils import (
+    assert_not_mapping_key_path,
+    atomic_write_json as _io_atomic_write_json,
+    default_data_dir,
+    safe_git_sha,
+    sanitize_json_obj,
+    sha256_bytes,
+)
 from rxnrlvr.oracles import PySCFDftOracle
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_OUT_DIR = Path("/data/lhshen/rxnrlvr/v4/crn_dft")
-FORBIDDEN_KEY_TOKENS: tuple[str, ...] = ("mapping_key", "arm_mapping")
+DEFAULT_OUT_DIR = default_data_dir() / "v4" / "crn_dft"
 
 
 def _utc_now_iso() -> str:
@@ -58,16 +66,7 @@ def _utc_now_iso() -> str:
 
 
 def _git_sha(root: Path) -> str:
-    try:
-        out = subprocess.check_output(
-            ["git", "-C", str(root), "rev-parse", "HEAD"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=5,
-        ).strip()
-        return out or "unknown"
-    except Exception:
-        return "unknown"
+    return safe_git_sha(root)
 
 
 def _slug(text: str, default: str = "queue") -> str:
@@ -76,56 +75,21 @@ def _slug(text: str, default: str = "queue") -> str:
 
 
 def _assert_not_blind_key(path: Path) -> None:
-    names = [path.name.lower()]
+    assert_not_mapping_key_path(Path(path.name), context="v4_2_certify_crn_dft")
     try:
-        rn = path.resolve().name.lower()
-        if rn not in names:
-            names.append(rn)
+        rn = path.resolve().name
+        if rn != path.name:
+            assert_not_mapping_key_path(Path(rn), context="v4_2_certify_crn_dft")
     except OSError:
         pass
-    for nm in names:
-        for tok in FORBIDDEN_KEY_TOKENS:
-            if tok in nm:
-                raise ValueError(f"Refusing to open forbidden blind-key file: {path}")
 
 
 def _json_sanitize(obj: Any) -> Any:
-    if isinstance(obj, dict):
-        return {str(k): _json_sanitize(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_json_sanitize(v) for v in obj]
-    if isinstance(obj, np.ndarray):
-        return _json_sanitize(obj.tolist())
-    if isinstance(obj, (np.bool_, bool)):
-        return bool(obj)
-    if isinstance(obj, (np.floating, float)):
-        fv = float(obj)
-        return fv if math.isfinite(fv) else None
-    if isinstance(obj, (np.integer, int)):
-        return int(obj)
-    if isinstance(obj, Path):
-        return str(obj)
-    return obj
+    return sanitize_json_obj(obj)
 
 
 def _atomic_write_json(path: Path, payload: Any) -> str:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    raw = (json.dumps(_json_sanitize(payload), indent=2, allow_nan=False) + "\n").encode("utf-8")
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    with tmp.open("wb") as fh:
-        fh.write(raw)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
-    digest = hashlib.sha256(raw).hexdigest()
-    sidecar = Path(f"{path}.sha256")
-    tmp_sc = sidecar.with_name(f".{sidecar.name}.tmp.{os.getpid()}")
-    with tmp_sc.open("wb") as fh:
-        fh.write(f"{digest}  {path.name}\n".encode("utf-8"))
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp_sc, sidecar)
-    return digest
+    return _io_atomic_write_json(path, payload, write_sha256=True)
 
 
 def _parse_float_list(spec: str) -> tuple[float, ...]:
@@ -148,6 +112,12 @@ def _protocol_signature(args: argparse.Namespace) -> dict[str, Any]:
         "hessian_method": str(args.hessian_method).lower(),
         "optimizer": str(args.optimizer).lower(),
         "endpoint_optimizer": str(args.endpoint_optimizer).lower(),
+        "max_prfo_steps": int(args.max_prfo_steps),
+        "irc_steps": int(args.irc_steps),
+        "conv_tol": float(args.conv_tol),
+        "max_cycle": int(args.max_cycle),
+        "final_hessian_on_fail": bool(args.final_hessian_on_fail),
+        "seed_target_mode": bool(args.seed_target_mode),
         "verify_endpoint_hessians": bool(args.verify_endpoint_hessians),
         "max_endpoint_grad_rms_meh": float(args.max_endpoint_grad_rms_meh),
         "ts_nu2_min_cm1": float(args.ts_nu2_min_cm1),
@@ -156,15 +126,46 @@ def _protocol_signature(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _truncate_and_fsync(path: Path, size: int) -> None:
+    with path.open("r+b") as fh:
+        fh.truncate(int(size))
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
 def _load_resume_checkpoint(ckpt_jsonl: Path, proto_sig: dict[str, Any]) -> dict[str, dict[str, Any]]:
     done: dict[str, dict[str, Any]] = {}
     if not ckpt_jsonl.is_file():
         return done
-    for line in ckpt_jsonl.read_text(encoding="utf-8").splitlines():
-        s = line.strip()
-        if not s:
+    raw_bytes = ckpt_jsonl.read_bytes()
+    if not raw_bytes.strip():
+        if raw_bytes:
+            _truncate_and_fsync(ckpt_jsonl, 0)
+        return done
+
+    raw_lines = raw_bytes.splitlines(keepends=True)
+    valid_end = 0
+    last_had_newline = True
+    for line_no, raw_line in enumerate(raw_lines, start=1):
+        if not raw_line.strip():
+            valid_end += len(raw_line)
+            last_had_newline = raw_line.endswith(b"\n")
             continue
-        row = json.loads(s)
+        try:
+            row = json.loads(raw_line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            if line_no == len(raw_lines):
+                print(
+                    f"[WARN] Truncating partial trailing line {line_no} in {ckpt_jsonl} "
+                    f"(to {valid_end} bytes): {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                _truncate_and_fsync(ckpt_jsonl, valid_end)
+                break
+            raise ValueError(f"Corrupt JSONL line {line_no} in {ckpt_jsonl}: {exc}") from exc
+        valid_end += len(raw_line)
+        last_had_newline = raw_line.endswith(b"\n")
         if not isinstance(row, dict) or "step_id" not in row:
             continue
         raw_sig = row.get("protocol_signature")
@@ -176,6 +177,12 @@ def _load_resume_checkpoint(ckpt_jsonl: Path, proto_sig: dict[str, Any]) -> dict
                 f"DFT/density_fit/optimizer/endpoint_optimizer verdicts). Pass --no-resume or a fresh --out-dir."
             )
         done[str(row["step_id"])] = row
+
+    if valid_end > 0 and not last_had_newline:
+        with ckpt_jsonl.open("ab") as fh:
+            fh.write(b"\n")
+            fh.flush()
+            os.fsync(fh.fileno())
     return done
 
 
@@ -250,32 +257,100 @@ def _candidate_to_step(cand: dict[str, Any]) -> tuple[ElementaryStep, np.ndarray
     return step, seed_vecs_mw
 
 
-def _budget_skipped_row(cand: dict[str, Any], proto_sig: dict[str, Any], engine_name: str) -> dict[str, Any]:
+def _budget_skipped_row(
+    cand: dict[str, Any],
+    proto_sig: dict[str, Any],
+    engine_name: str,
+    *,
+    priority_rank: int | None = None,
+    engine_method: str = "",
+    engine_provenance: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return a budget-skipped certification row matching the full certified-row schema."""
+    p_rank = cand.get("priority_rank") if priority_rank is None else priority_rank
     return {
         "step_id": str(cand["step_id"]),
+        "priority_rank": p_rank,
         "reactant_id": str(cand.get("reactant_id", "")),
         "r_key": str(cand.get("r_key", cand.get("source_key", ""))),
         "p_key": str(cand.get("p_key", cand.get("target_key", ""))),
         "channel_key": str(cand.get("channel_key", "")),
         "is_dissociation": bool(cand.get("is_dissociation", False)),
+        "spin_assignment_status": cand.get("spin_assignment_status"),
+        "fragment_formulas": cand.get("fragment_formulas", []),
+        "reverse_step_id": cand.get("reverse_step_id"),
+        "cofragment_energy_offset_eh": cand.get("cofragment_energy_offset_eh", 0.0),
         "gfn2_barrier_fwd_kcal": cand.get("gfn2_barrier_fwd_kcal"),
         "passed_full_certification": False,
         "rerouted_certified": False,
         "optts_converged": False,
         "ts_is_index1": False,
-        "budget_exhausted": True,
-        "failure_reason": "budget_exhausted",
+        "ts_nu1_cm1": None,
+        "ts_nu2_cm1": None,
+        "ts_n_imag": 0,
+        "ts_grad_rms_meh": None,
+        "ts_grad_max_meh": None,
+        "ts_energy_eh": None,
+        "ts_spin_contamination": None,
+        "irc_label": "budget_exhausted",
+        "irc_connects_discovered_r": False,
+        "irc_connects_discovered_p": False,
+        "endpoint_a_key": "",
+        "endpoint_b_key": "",
+        "r_dft_energy_eh": None,
+        "p_dft_energy_eh": None,
+        "r_min_nu1_cm1": None,
+        "p_min_nu1_cm1": None,
+        "r_is_minimum": False,
+        "p_is_minimum": False,
         "dft_barrier_fwd_kcal": None,
         "dft_barrier_rev_kcal": None,
         "dft_reaction_energy_kcal": None,
         "dft_minus_gfn2_barrier_kcal": None,
+        "ts_coords_dft_ang": cand.get("ts_coords_ang", []),
+        "r_coords_dft_ang": cand.get("r_coords_ang", []),
+        "p_coords_dft_ang": cand.get("p_coords_ang", []),
+        "dft_calls_optts_hess": 0,
+        "dft_calls_irc_minima": 0,
         "total_dft_calls": 0,
-        "uncached_dft_calls": 0,
-        "cache_hits": 0,
+        "wall_sec": 0.0,
+        "r_grad_rms_meh": None,
+        "p_grad_rms_meh": None,
+        "endpoint_a_grad_rms_meh": None,
+        "endpoint_b_grad_rms_meh": None,
+        "r_grad_converged": False,
+        "p_grad_converged": False,
+        "max_endpoint_grad_rms_meh": float(proto_sig.get("max_endpoint_grad_rms_meh", 1.5)),
+        "r_has_no_imag_strict": False,
+        "p_has_no_imag_strict": False,
+        "ts_nu2_positive": False,
+        "connectivity_method": "bidirectional_endpoint_connectivity",
+        "bidirectional_endpoint_connectivity_label": "budget_exhausted",
+        "bidirectional_endpoint_connectivity_connects_r": False,
+        "bidirectional_endpoint_connectivity_connects_p": False,
+        "hessian_method_requested": str(proto_sig.get("hessian_method", "analytic")),
+        "hessian_method_ts": "",
+        "hessian_method_r": "",
+        "hessian_method_p": "",
         "engine_track": "gpu4pyscf",
         "engine_name": engine_name,
-        "density_fit": bool(proto_sig["density_fit"]),
+        "engine_method": str(engine_method),
+        "engine_provenance": dict(engine_provenance) if engine_provenance is not None else {},
+        "hessian_calls": 0,
+        "hvp_calls": 0,
+        "hessian_gpu_sec": 0.0,
+        "hvp_gpu_sec": 0.0,
+        "cache_hits": 0,
+        "uncached_dft_calls": 0,
+        "budget_exhausted": True,
+        "failure_reason": "budget_exhausted",
+        "endpoint_hessians_verified": False,
+        "optimizer": str(proto_sig.get("optimizer", "geometric_tric")),
+        "init_grad_rms_meh": None,
+        "min_grad_rms_meh": None,
         "endpoint_optimizer": str(proto_sig["endpoint_optimizer"]),
+        "curvature_unconfirmed": False,
+        "density_fit": bool(proto_sig["density_fit"]),
         "protocol_signature": proto_sig,
         "finished_utc": _utc_now_iso(),
     }
@@ -290,6 +365,8 @@ def _recompute_dft_eyring(
 ) -> dict[str, Any]:
     step_dicts: list[dict[str, Any]] = []
     for row in rows:
+        if bool(row.get("curvature_unconfirmed", False)):
+            continue
         ok = bool(row.get("passed_full_certification")) or (
             include_rerouted and bool(row.get("rerouted_certified"))
         )
@@ -314,11 +391,16 @@ def _recompute_dft_eyring(
                 "target_key": tgt_key,
                 "channel_key": str(row.get("channel_key", "")),
                 "barrier_fwd_kcal": float(ea),
+                "ts_energy_eh": row.get("ts_energy_eh"),
+                "r_dft_energy_eh": row.get("r_dft_energy_eh"),
+                "r_energy_eh": row.get("r_dft_energy_eh"),
+                "protocol_signature": row.get("protocol_signature"),
             }
         )
     return compute_eyring_branching(
         {"root_species_key": root_species_key, "steps": step_dicts},
         temperatures_k=temperatures_k,
+        reference_mode="common_reactant",
     )
 
 
@@ -353,7 +435,7 @@ def _certify_queue(
 ) -> tuple[Path, dict[str, Any]]:
     _assert_not_blind_key(queue_path)
     raw_bytes = queue_path.read_bytes()
-    queue_sha = hashlib.sha256(raw_bytes).hexdigest()
+    queue_sha = sha256_bytes(raw_bytes)
     q_data = json.loads(raw_bytes.decode("utf-8"))
     if not isinstance(q_data, dict) or not isinstance(q_data.get("candidates"), list):
         raise ValueError(f"Invalid CRN DFT queue JSON: {queue_path}")
@@ -397,10 +479,26 @@ def _certify_queue(
             )
             continue
 
-        if int(oracle.total_calls) >= int(args.max_calls):
-            row = _budget_skipped_row(cand, proto_sig, oracle.name)
+        hess_used = int(getattr(oracle, "n_hessian_calls", 0))
+        hit_call_cap = int(oracle.total_calls) >= int(args.max_calls)
+        hit_hess_cap = (args.max_hessian_calls is not None) and (hess_used >= int(args.max_hessian_calls))
+        if hit_call_cap or hit_hess_cap:
+            engine_m_skip, engine_p_skip = _oracle_provenance(oracle, "gpu4pyscf")
+            row = _budget_skipped_row(
+                cand,
+                proto_sig,
+                oracle.name,
+                priority_rank=cand.get("priority_rank", idx + 1),
+                engine_method=engine_m_skip,
+                engine_provenance=engine_p_skip,
+            )
             rows_out.append(row)
-            print(f"  [{idx + 1}/{len(candidates)} {sid}] SKIPPED budget_exhausted ({oracle.total_calls}/{args.max_calls})", flush=True)
+            print(
+                f"  [{idx + 1}/{len(candidates)} {sid}] SKIPPED budget_exhausted "
+                f"(calls={oracle.total_calls}/{args.max_calls}, "
+                f"hess={hess_used}/{args.max_hessian_calls})",
+                flush=True,
+            )
             continue
 
         step, seed_vecs_mw = _candidate_to_step(cand)
@@ -479,6 +577,11 @@ def _certify_queue(
         for r in rows_out
     )
     root_key = q_data.get("root_species_key")
+    root_subgraph = (
+        compute_root_reachable_strict_subgraph(rows_out, str(root_key))
+        if root_key is not None and str(root_key).strip()
+        else None
+    )
     eyring_strict = _recompute_dft_eyring(
         rows_out, root_species_key=root_key, temperatures_k=temps, include_rerouted=False
     )
@@ -488,7 +591,11 @@ def _certify_queue(
         else None
     )
 
-    n_passed = sum(1 for r in rows_out if bool(r.get("passed_full_certification")))
+    n_passed = sum(
+        1
+        for r in rows_out
+        if bool(r.get("passed_full_certification")) and not bool(r.get("curvature_unconfirmed", False))
+    )
     n_rerouted = sum(1 for r in rows_out if bool(r.get("rerouted_certified")))
     n_budget = sum(1 for r in rows_out if bool(r.get("budget_exhausted")))
     payload: dict[str, Any] = {
@@ -527,6 +634,16 @@ def _certify_queue(
             "pass_rate": round(float(n_passed) / float(len(rows_out)), 6) if rows_out else 0.0,
             "outcome_counts": dict(sorted(reason_counts.items())),
             "dft_minus_gfn2_barrier_stats": _barrier_error_stats(rows_out),
+            "n_strict_steps_reachable_from_root": (
+                root_subgraph["n_strict_steps_reachable_from_root"] if root_subgraph is not None else None
+            ),
+            "root_disconnected": root_subgraph["root_disconnected"] if root_subgraph is not None else None,
+            "root_incident_all_failed": (
+                root_subgraph["root_incident_all_failed"] if root_subgraph is not None else None
+            ),
+            "root_reachability_warning": root_subgraph["warning"] if root_subgraph is not None else None,
+            "eyring_reference_mode": eyring_strict.get("reference_mode"),
+            "eyring_warnings": eyring_strict.get("warnings", []),
         },
         "accounting": {
             "queue_uncached_calls": int(round(acc_end["total_calls"] - acc_start["total_calls"])),
@@ -534,8 +651,10 @@ def _certify_queue(
             "queue_cache_hits": int(round(acc_end["n_cache_hits"] - acc_start["n_cache_hits"])),
             "run_total_uncached_calls": int(round(acc_end["total_calls"])),
             "max_calls": int(args.max_calls),
+            "max_hessian_calls": args.max_hessian_calls,
             "wall_sec": round(time.monotonic() - t0, 2),
         },
+        "root_reachable_strict_subgraph": root_subgraph,
         "eyring_branching_dft": eyring_strict,
         "eyring_branching_dft_including_rerouted": eyring_with_rerouted,
         "certifications": rows_out,
@@ -625,39 +744,45 @@ def main(argv: list[str] | None = None) -> int:
         hessian_grid_response=bool(args.grid_response),
         density_fit=bool(args.density_fit),
     )
-    assert_single_engine_no_cross_fallback(oracle, expected_track="gpu4pyscf")
-
     summaries: list[dict[str, Any]] = []
-    for q_path in args.queue:
-        if not q_path.is_file():
-            raise FileNotFoundError(f"Queue file not found: {q_path}")
-        out_path, payload = _certify_queue(q_path, oracle=oracle, args=args, proto_sig=proto_sig, temps=temps)
-        summaries.append(
-            {
-                "queue_path": str(q_path),
-                "certified_path": str(out_path),
-                "reactant_id": payload.get("reactant_id"),
-                "label": payload.get("label"),
-                "mode": payload.get("mode"),
-                "summary": payload["summary"],
-            }
-        )
+    try:
+        assert_single_engine_no_cross_fallback(oracle, expected_track="gpu4pyscf")
 
-    if len(summaries) > 1:
-        sum_path = args.out_dir / "crn_dft_certified_summary.json"
-        _atomic_write_json(
-            sum_path,
-            {
-                "schema": "rxnrlvr-crn-dft-summary/v4",
-                "created_utc": _utc_now_iso(),
-                "repo_commit": _git_sha(REPO_ROOT),
-                "protocol": proto_sig,
-                "n_queues": len(summaries),
-                "total_uncached_calls": int(oracle.total_calls),
-                "max_calls": int(args.max_calls),
-                "queues": summaries,
-            },
-        )
+        for q_path in args.queue:
+            if not q_path.is_file():
+                raise FileNotFoundError(f"Queue file not found: {q_path}")
+            out_path, payload = _certify_queue(q_path, oracle=oracle, args=args, proto_sig=proto_sig, temps=temps)
+            summaries.append(
+                {
+                    "queue_path": str(q_path),
+                    "certified_path": str(out_path),
+                    "reactant_id": payload.get("reactant_id"),
+                    "label": payload.get("label"),
+                    "mode": payload.get("mode"),
+                    "summary": payload["summary"],
+                    "root_reachable_strict_subgraph": payload.get("root_reachable_strict_subgraph"),
+                    "eyring_reference_mode": payload.get("eyring_branching_dft", {}).get("reference_mode"),
+                }
+            )
+
+        if len(summaries) > 1:
+            sum_path = args.out_dir / "crn_dft_certified_summary.json"
+            _atomic_write_json(
+                sum_path,
+                {
+                    "schema": "rxnrlvr-crn-dft-summary/v4",
+                    "created_utc": _utc_now_iso(),
+                    "repo_commit": _git_sha(REPO_ROOT),
+                    "protocol": proto_sig,
+                    "n_queues": len(summaries),
+                    "total_uncached_calls": int(oracle.total_calls),
+                    "max_calls": int(args.max_calls),
+                    "queues": summaries,
+                },
+            )
+    finally:
+        if hasattr(oracle, "close"):
+            oracle.close()
     return 0
 
 

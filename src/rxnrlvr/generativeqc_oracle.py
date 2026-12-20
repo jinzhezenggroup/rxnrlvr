@@ -24,16 +24,18 @@ from __future__ import annotations
 import inspect
 import os
 import sys
+import tempfile
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import asdict, is_dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from rxnrlvr.geometry import BOHR_PER_ANGSTROM, Z_TO_SYMBOL
+from rxnrlvr.io_utils import sanitize_json_obj
 from rxnrlvr.oracles import (
     PERIODIC_TABLE_ELEMENTS,
     HessianResult,
@@ -195,6 +197,25 @@ _NATIVE_CPU_ONLY_SECOND_ORDER_KWARGS: frozenset[str] = frozenset(
         "max_map_terms",
     }
 )
+
+
+def _serialize_ks_options(ks_options: Any) -> Any:
+    """Convert optional ``ks_options`` into a deterministic JSON-serializable representation."""
+    if ks_options is None:
+        return None
+    if is_dataclass(ks_options) and not isinstance(ks_options, type):
+        return sanitize_json_obj(asdict(ks_options))
+    if isinstance(ks_options, dict):
+        return sanitize_json_obj(ks_options)
+    if isinstance(ks_options, (list, tuple, set, frozenset, str, int, float, bool)):
+        return sanitize_json_obj(ks_options)
+    raw_dict = getattr(ks_options, "__dict__", None)
+    if isinstance(raw_dict, dict):
+        return {
+            "__type__": type(ks_options).__name__,
+            **sanitize_json_obj({k: v for k, v in raw_dict.items() if not str(k).startswith("_")}),
+        }
+    return repr(ks_options)
 
 
 def _filter_second_order_kwargs(
@@ -424,7 +445,8 @@ class GenerativeQCOracle(QuantumOracle):
         elif self.cache_dir is not None:
             self.artifact_cache_dir = self.cache_dir / "gqc_artifacts"
         else:
-            self.artifact_cache_dir = Path(".artifacts")
+            user_tag = str(os.getuid()) if hasattr(os, "getuid") else os.environ.get("USER", "user")
+            self.artifact_cache_dir = Path(tempfile.gettempdir()) / f"rxnrlvr_gqc_artifacts_{user_tag}"
 
         self.name = f"generativeqc_{self.device}_{self.method}_{self.basis}"
         self._cache: OracleDiskCache | None = (
@@ -583,7 +605,7 @@ class GenerativeQCOracle(QuantumOracle):
         return out
 
     def _method_signature(self, spin_key: str, *, device: str | None = None) -> dict[str, Any]:
-        return {
+        sig: dict[str, Any] = {
             "engine": "generativeqc",
             "method": self._method_for_spin(spin_key).lower(),
             "basis": self.basis.lower(),
@@ -595,6 +617,9 @@ class GenerativeQCOracle(QuantumOracle):
             "energy_tolerance": self.energy_tolerance,
             "density_tolerance": self.density_tolerance,
         }
+        if self.ks_options is not None:
+            sig["ks_options"] = _serialize_ks_options(self.ks_options)
+        return sig
 
     def _check_budget(self, add_calls: int, *, add_hessian: int = 0, add_hvp: int = 0) -> None:
         if self.max_calls is not None and self.total_calls + add_calls > self.max_calls:
@@ -681,6 +706,7 @@ class GenerativeQCOracle(QuantumOracle):
             "max_iterations": self.max_iterations,
             "energy_tolerance": self.energy_tolerance,
             "density_tolerance": self.density_tolerance,
+            "ks_options": _serialize_ks_options(self.ks_options),
             "force_uks": self.force_uks,
             "use_prepare_batch": self.use_prepare_batch,
             "cache_dir": str(self.cache_dir) if self.cache_dir is not None else None,
@@ -1141,6 +1167,19 @@ class GenerativeQCOracle(QuantumOracle):
             )
             elapsed = time.perf_counter() - t0
             self.hessian_gpu_sec += elapsed
+            if not bool(getattr(h_res, "converged", True)):
+                msg = str(getattr(h_res, "status_message", "") or "hessian_not_converged")
+                self.n_failures += 1
+                self.last_error = msg
+                return HessianResult(
+                    hessian_cart_eh_bohr2=None,
+                    converged=False,
+                    method=method_label,
+                    calls_consumed=self.hessian_call_weight,
+                    hessian_calls_consumed=1,
+                    gpu_sec=elapsed,
+                    error=msg,
+                )
             raw = getattr(h_res, "matrix", h_res)
             h_arr = _to_numpy_f64(raw)
             n_at = molecule.n_atoms
@@ -1298,6 +1337,19 @@ class GenerativeQCOracle(QuantumOracle):
             )
             elapsed = time.perf_counter() - t0
             self.hvp_gpu_sec += elapsed
+            if not bool(getattr(r_obj, "converged", True)):
+                msg = str(getattr(r_obj, "status_message", "") or "hvp_not_converged")
+                self.n_failures += 1
+                self.last_error = msg
+                return HVPResult(
+                    hvp_cart_eh_bohr2=None,
+                    converged=False,
+                    method=method_label,
+                    calls_consumed=self.hvp_call_weight,
+                    hvp_calls_consumed=1,
+                    gpu_sec=elapsed,
+                    error=msg,
+                )
             raw = getattr(r_obj, "value", r_obj)
             val = _to_numpy_f64(raw).reshape(molecule.n_atoms, 3)
             if not bool(np.all(np.isfinite(val))):

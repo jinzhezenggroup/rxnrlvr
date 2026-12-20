@@ -924,7 +924,7 @@ def _build_track_oracle(args: argparse.Namespace, cache_dir: Path | None) -> Qua
 
 
 def main() -> int:
-    repo_root = Path(__file__).resolve().parents[1]
+    repo_root = Path(__file__).resolve().parents[3]
     ap = argparse.ArgumentParser(
         description="Issue #10 dual-engine DFT qualification & cost pilot (Track A ∥ Track B)."
     )

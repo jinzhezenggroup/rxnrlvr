@@ -15,6 +15,8 @@ from typing import Any
 import numpy as np
 import pytest
 
+pytestmark = pytest.mark.archive
+
 torch = pytest.importorskip("torch")
 
 from rxnrlvr.data import ReactionRecord, save_records_npz
@@ -29,8 +31,8 @@ from rxnrlvr.rlvr.trainer import (
 from rxnrlvr.verifier.saddle import VerificationResult
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-TRAIN_SCRIPT = REPO_ROOT / "scripts" / "v3_1_train_arm.py"
-EVAL_SCRIPT = REPO_ROOT / "scripts" / "v3_1_eval_and_export_blind_queue.py"
+TRAIN_SCRIPT = REPO_ROOT / "scripts" / "archive" / "v3" / "v3_1_train_arm.py"
+EVAL_SCRIPT = REPO_ROOT / "scripts" / "archive" / "v3" / "v3_1_eval_and_export_blind_queue.py"
 
 
 def _load_script_module(path: Path, mod_name: str) -> ModuleType:

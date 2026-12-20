@@ -146,7 +146,7 @@ def main() -> int:
         "issue": "#10 item 3 (tblite real <S^2> check)",
         "host": socket.gethostname(),
         "python": sys.version.split()[0],
-        "repo_commit": _git_sha(Path(__file__).resolve().parents[1]),
+        "repo_commit": _git_sha(Path(__file__).resolve().parents[3]),
         "electronic_temperature_k": float(args.electronic_temp_k),
         "ef_calls_consumed": int(oracle.total_calls),
         "probes": rows,

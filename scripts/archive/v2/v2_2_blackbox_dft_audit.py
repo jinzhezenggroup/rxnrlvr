@@ -267,7 +267,7 @@ def main() -> None:
         )
     )
 
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[3]
     report = {
         "schema": "rxnrlvr-evidence/v1",
         "issue": "#215 (V2-2 Gate G2 Go/No-Go — RLVR MVP + Black-Box Hybrid DFT Audit)",

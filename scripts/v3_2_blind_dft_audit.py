@@ -27,19 +27,18 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import hashlib
 import json
 import math
 import os
 
-for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
     os.environ.setdefault(_var, "4")
 
+import re
 import socket
-import subprocess
 import sys
 import time
-import re
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -54,8 +53,10 @@ from rxnrlvr.crn.certify import (
     assert_single_engine_no_cross_fallback,
     bidirectional_endpoint_connectivity,
     compute_hessian_mw_for_oracle,
+    is_full_space_curvature,
 )
 from rxnrlvr.geometry import (
+    BOHR_PER_ANGSTROM,
     HARTREE_TO_KCAL_MOL,
     canonical_channel_key,
     canonical_graph_key,
@@ -63,14 +64,25 @@ from rxnrlvr.geometry import (
     covalent_adjacency,
     mw_mode_to_cart,
 )
+from rxnrlvr.io_utils import (
+    assert_no_blind_key_fields,
+    assert_not_mapping_key_path,
+    atomic_write_json as _io_atomic_write_json,
+    default_data_dir,
+    safe_git_sha,
+    sanitize_json_obj,
+    sha256_bytes,
+    sha256_file,
+)
 from rxnrlvr.oracles import MoleculeInput, OracleBudgetExceededError, QuantumOracle
-from rxnrlvr.qct.dynamics import atomic_masses_au
+from rxnrlvr.qct.dynamics import atomic_masses_au, project_tr_rot_basis
 
 ANON_VERDICTS_SCHEMA = "rxnrlvr-v3-2-anon-verdicts/v1"
 SHARD_META_TYPE = "meta"
 SHARD_VERDICT_TYPE = "verdict"
 
 # Track defaults & user-approved Option A #12 caps
+_DATA_DIR = default_data_dir()
 TRACK_DEFAULTS: dict[str, dict[str, Any]] = {
     "gpu4pyscf": {
         "xc": "wb97x",
@@ -81,8 +93,8 @@ TRACK_DEFAULTS: dict[str, dict[str, Any]] = {
         "lanczos_m": 10,
         "max_calls": 3200,
         "max_gpu_hours": 18.0,
-        "cache_dir": "/data/lhshen/rxnrlvr/runs/v3_2_gpu4pyscf/cache_gpu4pyscf",
-        "out_json": "/data/lhshen/rxnrlvr/runs/v3_2_gpu4pyscf/v3_2_anon_verdicts_gpu4pyscf.json",
+        "cache_dir": str(_DATA_DIR / "runs" / "v3_2_gpu4pyscf" / "cache_gpu4pyscf"),
+        "out_json": str(_DATA_DIR / "runs" / "v3_2_gpu4pyscf" / "v3_2_anon_verdicts_gpu4pyscf.json"),
     },
     "generativeqc": {
         "gqc_method": "pbe0-d3(bj)",
@@ -92,8 +104,8 @@ TRACK_DEFAULTS: dict[str, dict[str, Any]] = {
         "lanczos_m": 10,
         "max_calls": 7500,
         "max_gpu_hours": 10.0,
-        "cache_dir": "/data/lhshen/rxnrlvr/runs/v3_2_generativeqc/cache_generativeqc",
-        "out_json": "/data/lhshen/rxnrlvr/runs/v3_2_generativeqc/v3_2_anon_verdicts_generativeqc.json",
+        "cache_dir": str(_DATA_DIR / "runs" / "v3_2_generativeqc" / "cache_generativeqc"),
+        "out_json": str(_DATA_DIR / "runs" / "v3_2_generativeqc" / "v3_2_anon_verdicts_generativeqc.json"),
     },
 }
 
@@ -137,6 +149,8 @@ FORBIDDEN_CANDIDATE_SUBSTRINGS: tuple[str, ...] = (
     "source_",
     "discovered_by",
     "k_index",
+    "k_idx",
+    "sample_idx",
     "parent_rank",
     "uuid_to_members",
 )
@@ -152,77 +166,39 @@ def utc_now_iso() -> str:
 
 
 def _git_sha(repo_root: Path) -> str:
-    try:
-        out = subprocess.check_output(
-            ["git", "-C", str(repo_root), "rev-parse", "--short=12", "HEAD"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=3,
-        ).strip()
-        return out or "unknown"
-    except Exception:
-        return "unknown"
-
-
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+    return safe_git_sha(repo_root)
 
 
 def file_sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    return sha256_file(path)
 
 
 def json_sanitize(obj: Any) -> Any:
-    """Recursively convert NaN/Inf and NumPy scalars into strict RFC-8259 JSON values.
-
-    Checks ``(np.bool_, bool)`` strictly BEFORE ``(np.integer, int)`` so Python/NumPy
-    booleans serialize as JSON ``true``/``false`` rather than ``1``/``0``.
-    """
-    if isinstance(obj, dict):
-        return {str(k): json_sanitize(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [json_sanitize(v) for v in obj]
-    if isinstance(obj, np.ndarray):
-        return json_sanitize(obj.tolist())
-    if isinstance(obj, (np.bool_, bool)):
-        return bool(obj)
-    if isinstance(obj, (np.floating, float)):
-        fv = float(obj)
-        return fv if math.isfinite(fv) else None
-    if isinstance(obj, (np.integer, int)):
-        return int(obj)
-    if isinstance(obj, Path):
-        return str(obj)
-    return obj
+    """Recursively convert NaN/Inf and NumPy scalars into strict RFC-8259 JSON values."""
+    return sanitize_json_obj(obj)
 
 
-def atomic_write_json(path: Path, payload: Any) -> str:
+def atomic_write_json(path: Path, payload: Any, *, write_sha256: bool = False) -> str:
     """Write strict RFC-8259 JSON atomically and return its SHA-256 hex digest."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(json_sanitize(payload), indent=2, allow_nan=False) + "\n"
-    raw = text.encode("utf-8")
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    with tmp.open("wb") as fh:
-        fh.write(raw)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
-    return sha256_bytes(raw)
+    return _io_atomic_write_json(path, payload, write_sha256=write_sha256)
 
 
 def write_sha256_sidecar(target_path: Path, digest: str) -> Path:
     sidecar = Path(f"{target_path}.sha256")
-    tmp = sidecar.with_name(f".{sidecar.name}.tmp.{os.getpid()}")
+    tmp = sidecar.with_name(f".{sidecar.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:12]}")
     line = f"{digest}  {target_path.name}\n".encode("utf-8")
-    with tmp.open("wb") as fh:
-        fh.write(line)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, sidecar)
+    try:
+        with tmp.open("wb") as fh:
+            fh.write(line)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, sidecar)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return sidecar
 
 
@@ -261,20 +237,13 @@ def _is_forbidden_candidate_key(key: str) -> bool:
 
 def load_and_validate_blind_queue(queue_path: Path) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
     """Load ``v3_1_blind_dft_queue_anon.json`` and refuse any arm-mapping file/fields."""
-    names_to_check = [queue_path.name.lower()]
+    assert_not_mapping_key_path(Path(queue_path.name), context="v3_2_blind_dft_audit")
     try:
-        resolved_name = queue_path.resolve().name.lower()
-        if resolved_name not in names_to_check:
-            names_to_check.append(resolved_name)
+        resolved_name = queue_path.resolve().name
+        if resolved_name != queue_path.name:
+            assert_not_mapping_key_path(Path(resolved_name), context="v3_2_blind_dft_audit")
     except OSError:
         pass
-    for nm in names_to_check:
-        for tok in FORBIDDEN_QUEUE_NAME_TOKENS:
-            if tok in nm:
-                raise ValueError(
-                    f"Refusing to open forbidden mapping-key file {queue_path!s} (matched {tok!r} in {nm!r}). "
-                    "The blinded DFT auditor may only read v3_1_blind_dft_queue_anon.json."
-                )
     if not queue_path.is_file():
         raise FileNotFoundError(f"Blind queue JSON not found: {queue_path}")
 
@@ -296,6 +265,7 @@ def load_and_validate_blind_queue(queue_path: Path) -> tuple[dict[str, Any], lis
         raise ValueError(
             f"Refusing queue {queue_path} containing forbidden arm-mapping top-level keys: {bad_top}"
         )
+    assert_no_blind_key_fields(data, context=str(queue_path))
 
     cands = data.get("candidates")
     if not isinstance(cands, list):
@@ -501,6 +471,9 @@ def make_skipped_budget_verdict(
     engine_name: str,
     engine_method: str,
     reason: str = "budget_exhausted",
+    n_seed_modes_used: int = 0,
+    optimizer: str = "prfo",
+    endpoint_optimizer: str = "lbfgs",
 ) -> dict[str, Any]:
     z = [int(v) for v in cand["atomic_numbers"]]
     uhf = int(cand["uhf"])
@@ -518,10 +491,12 @@ def make_skipped_budget_verdict(
         "priority_rank": int(priority_rank),
         "shard_idx": int(shard_idx),
         "passed_full_certification": False,
+        "rerouted_certified": False,
         "failure_reason": str(reason),
         "budget_exhausted": True,
         "optts_converged": False,
         "ts_is_index1": False,
+        "curvature_unconfirmed": False,
         "ts_nu1_cm1": None,
         "ts_nu2_cm1": None,
         "ts_n_imag": 0,
@@ -572,9 +547,12 @@ def make_skipped_budget_verdict(
         "cache_hits": 0,
         "gpu_sec": 0.0,
         "wall_sec": 0.0,
+        "n_seed_modes_used": int(n_seed_modes_used),
         "engine_track": str(track),
         "engine_name": str(engine_name),
         "engine_method": str(engine_method),
+        "optimizer": str(optimizer).lower().strip(),
+        "endpoint_optimizer": str(endpoint_optimizer).lower().strip(),
         "finished_utc": utc_now_iso(),
     }
 
@@ -733,6 +711,9 @@ def audit_single_candidate(
             engine_name=str(oracle.name),
             engine_method=_oracle_provenance(oracle, track)[0],
             reason="budget_exhausted",
+            n_seed_modes_used=int(seed_vecs_mw.shape[1]) if seed_vecs_mw is not None else 0,
+            optimizer=opt_mode,
+            endpoint_optimizer=ep_opt_mode,
         )
         deltas = _make_accounting_deltas(oracle, acc0)
         rec.update(
@@ -754,6 +735,25 @@ def audit_single_candidate(
         )
         return rec
 
+    masses_au = atomic_masses_au(z)
+    d_int_ts = int(
+        project_tr_rot_basis(
+            np.asarray(prfo.coords_ang, dtype=np.float64) * BOHR_PER_ANGSTROM,
+            masses_au,
+        ).shape[1]
+    )
+    if prfo.converged and len(prfo.freqs_cm1) > 0:
+        ts_curv_unconfirmed = bool(
+            getattr(prfo, "curvature_unconfirmed", False)
+            or (not is_full_space_curvature(prfo.freqs_cm1, d_int_ts, hess_method_ts))
+        )
+    else:
+        ts_curv_unconfirmed = bool(getattr(prfo, "curvature_unconfirmed", False))
+
+    ts_is_idx1_strict = bool(prfo.is_index1_saddle and not ts_curv_unconfirmed)
+    is_diatomic_full = bool(len(prfo.freqs_cm1) == 1 and d_int_ts == 1 and not ts_curv_unconfirmed)
+    nu2_ok = bool(is_diatomic_full or (np.isfinite(prfo.nu2_cm1) and prfo.nu2_cm1 > float(ts_nu2_min_cm1)))
+
     ts_v1_mw_list = (
         _canonicalize_mode_sign(prfo.evecs_mw[:, 0], n_atoms)
         if prfo.evecs_mw.ndim == 2 and prfo.evecs_mw.shape[1] > 0
@@ -761,21 +761,22 @@ def audit_single_candidate(
     )
     ts_ok = bool(
         prfo.converged
-        and prfo.is_index1_saddle
+        and ts_is_idx1_strict
+        and (not ts_curv_unconfirmed)
         and np.isfinite(prfo.grad_rms_eh_bohr)
         and prfo.grad_rms_eh_bohr <= STRICT_TS_GRAD_RMS_EH_BOHR
         and np.isfinite(prfo.grad_max_eh_bohr)
         and prfo.grad_max_eh_bohr <= STRICT_TS_GRAD_MAX_EH_BOHR
         and np.isfinite(prfo.nu1_cm1)
         and prfo.nu1_cm1 < STRICT_TS_NU1_MAX_CM1
-        and np.isfinite(prfo.nu2_cm1)
-        and prfo.nu2_cm1 > float(ts_nu2_min_cm1)
+        and nu2_ok
         and prfo.evecs_mw.ndim == 2
         and prfo.evecs_mw.shape[1] > 0
     )
     ts_fields = {
         "optts_converged": bool(prfo.converged),
-        "ts_is_index1": bool(prfo.is_index1_saddle),
+        "ts_is_index1": bool(ts_is_idx1_strict),
+        "curvature_unconfirmed": bool(ts_curv_unconfirmed),
         "ts_nu1_cm1": float(prfo.nu1_cm1),
         "ts_nu2_cm1": float(prfo.nu2_cm1),
         "ts_n_imag": int(prfo.n_imag),
@@ -805,9 +806,12 @@ def audit_single_candidate(
         elif not (np.isfinite(prfo.nu1_cm1) and prfo.nu1_cm1 < STRICT_TS_NU1_MAX_CM1):
             fail_reason = "ts_nu1_above_tol"
             skip_lbl = "not_run_non_index1"
-        elif not (np.isfinite(prfo.nu2_cm1) and prfo.nu2_cm1 > float(ts_nu2_min_cm1)):
+        elif not nu2_ok:
             fail_reason = "ts_nu2_not_positive"
             skip_lbl = "not_run_non_index1"
+        elif ts_curv_unconfirmed:
+            fail_reason = "curvature_unconfirmed"
+            skip_lbl = "not_run_curvature_unconfirmed"
         else:
             fail_reason = "non_index1"
             skip_lbl = "not_run_non_index1"
@@ -848,7 +852,6 @@ def audit_single_candidate(
         )
         return rec
 
-    masses_au = atomic_masses_au(z)
     v1_cart = mw_mode_to_cart(
         prfo.evecs_mw[:, 0].reshape(n_atoms, 3),
         np.asarray(prfo.coords_ang, dtype=np.float64),
@@ -962,6 +965,8 @@ def audit_single_candidate(
     p_nu1: float | None = None
     r_is_min = False
     p_is_min = False
+    r_curv_unconfirmed = False
+    p_curv_unconfirmed = False
     hess_method_r = ""
     hess_method_p = ""
 
@@ -979,8 +984,15 @@ def audit_single_candidate(
             )
             calls_conn += int(c_hr)
             if ok_hr and len(freqs_r) > 0:
+                d_int_r = int(
+                    project_tr_rot_basis(
+                        np.asarray(mol_r_fin.coords_ang, dtype=np.float64) * BOHR_PER_ANGSTROM,
+                        masses_au,
+                    ).shape[1]
+                )
+                r_curv_unconfirmed = not is_full_space_curvature(freqs_r, d_int_r, hess_method_r)
                 r_nu1 = float(freqs_r[0])
-                r_is_min = bool(np.isfinite(r_nu1) and r_nu1 > float(min_imag_tol_cm1))
+                r_is_min = bool((not r_curv_unconfirmed) and np.isfinite(r_nu1) and r_nu1 > float(min_imag_tol_cm1))
             if r_is_min:
                 _, _, _, freqs_p, ok_hp, c_hp, hess_method_p, _ = compute_hessian_mw_for_oracle(
                     oracle,
@@ -994,13 +1006,21 @@ def audit_single_candidate(
                 )
                 calls_conn += int(c_hp)
                 if ok_hp and len(freqs_p) > 0:
+                    d_int_p = int(
+                        project_tr_rot_basis(
+                            np.asarray(mol_p_fin.coords_ang, dtype=np.float64) * BOHR_PER_ANGSTROM,
+                            masses_au,
+                        ).shape[1]
+                    )
+                    p_curv_unconfirmed = not is_full_space_curvature(freqs_p, d_int_p, hess_method_p)
                     p_nu1 = float(freqs_p[0])
-                    p_is_min = bool(np.isfinite(p_nu1) and p_nu1 > float(min_imag_tol_cm1))
+                    p_is_min = bool((not p_curv_unconfirmed) and np.isfinite(p_nu1) and p_nu1 > float(min_imag_tol_cm1))
         except OracleBudgetExceededError:
             rec = _base(False, "budget_exhausted", True)
             rec.update(ts_fields)
             rec.update(
                 {
+                    "curvature_unconfirmed": bool(ts_curv_unconfirmed or r_curv_unconfirmed or p_curv_unconfirmed),
                     "bidirectional_endpoint_connectivity_label": conn_label,
                     "irc_label": conn_label,
                     "irc_connects_discovered_r": connects_r,
@@ -1034,12 +1054,14 @@ def audit_single_candidate(
             )
             return rec
 
+    any_curv_unconfirmed = bool(ts_curv_unconfirmed or r_curv_unconfirmed or p_curv_unconfirmed)
     bar_fwd = float((prfo.energy_eh - e_r_fin) * HARTREE_TO_KCAL_MOL)
     bar_rev = float((prfo.energy_eh - e_p_fin) * HARTREE_TO_KCAL_MOL)
     d_rxn = float((e_p_fin - e_r_fin) * HARTREE_TO_KCAL_MOL)
 
     passed = bool(
         ts_ok
+        and (not any_curv_unconfirmed)
         and conn_label == "one_R"
         and connects_r
         and connects_p
@@ -1055,6 +1077,7 @@ def audit_single_candidate(
     rerouted_certified = bool(
         certify_rerouted_endpoints
         and ts_ok
+        and (not any_curv_unconfirmed)
         and conn_label == "one_R"
         and connects_r
         and (not connects_p)
@@ -1082,10 +1105,16 @@ def audit_single_candidate(
             fail_reason = "endpoint_r_grad_unconverged"
         elif not p_grad_conv:
             fail_reason = "endpoint_p_grad_unconverged"
+        elif r_curv_unconfirmed and (r_nu1 is not None and np.isfinite(r_nu1) and r_nu1 > float(min_imag_tol_cm1)):
+            fail_reason = "curvature_unconfirmed"
         elif not r_is_min:
             fail_reason = "endpoint_r_not_minimum"
+        elif p_curv_unconfirmed and (p_nu1 is not None and np.isfinite(p_nu1) and p_nu1 > float(min_imag_tol_cm1)):
+            fail_reason = "curvature_unconfirmed"
         elif not p_is_min:
             fail_reason = "endpoint_p_not_minimum"
+        elif any_curv_unconfirmed:
+            fail_reason = "curvature_unconfirmed"
         else:
             fail_reason = "non_positive_barrier"
 
@@ -1093,6 +1122,7 @@ def audit_single_candidate(
     rec.update(ts_fields)
     rec.update(
         {
+            "curvature_unconfirmed": any_curv_unconfirmed,
             "bidirectional_endpoint_connectivity_label": conn_label,
             "irc_label": conn_label,
             "irc_connects_discovered_r": connects_r,
@@ -1516,8 +1546,7 @@ def merge_shard_files(
         "finished_utc": utc_now_iso(),
         "verdicts": verdicts_sorted,
     }
-    digest = atomic_write_json(out_json, merged)
-    write_sha256_sidecar(out_json, digest)
+    atomic_write_json(out_json, merged, write_sha256=True)
     return merged
 
 
@@ -1780,7 +1809,7 @@ def run_audit(
         args.trust_bohr_init = 0.12 if opt_mode == "prfo_v4" else (0.10 if opt_mode == "geometric_tric" else 0.08)
     if args.recompute_hessian_every is None:
         args.recompute_hessian_every = 10 if opt_mode == "prfo_v4" else 18
-    final_hess_on_fail = (not bool(args.no_final_hessian_on_fail)) and (opt_mode == "prfo")
+    final_hess_on_fail = not bool(args.no_final_hessian_on_fail)
 
     method_label = (
         f"{args.xc}/{args.basis}"
@@ -1924,6 +1953,8 @@ def run_audit(
                     engine_name=str(oracle.name),
                     engine_method=m_cur,
                     reason="budget_exhausted",
+                    optimizer=opt_mode,
+                    endpoint_optimizer=ep_opt_mode,
                 )
                 verdicts.append(v_skip)
                 any_budget_hit = True
@@ -1939,6 +1970,8 @@ def run_audit(
                     engine_name=str(oracle.name),
                     engine_method=m_cur,
                     reason="gpu_hours_exhausted",
+                    optimizer=opt_mode,
+                    endpoint_optimizer=ep_opt_mode,
                 )
                 verdicts.append(v_skip)
                 any_budget_hit = True
@@ -2046,8 +2079,7 @@ def run_audit(
         "finished_utc": utc_now_iso(),
         "verdicts": verdicts,
     }
-    digest = atomic_write_json(out_json, report)
-    write_sha256_sidecar(out_json, digest)
+    digest = atomic_write_json(out_json, report, write_sha256=True)
     print(
         f"=== [V3-2 DONE {args.track}] shard={args.shard_idx}/{args.num_shards} "
         f"verdicts={len(verdicts)} passed={n_passed} failed={n_failed} budget={n_budget} "

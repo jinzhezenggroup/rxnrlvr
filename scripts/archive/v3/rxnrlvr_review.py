@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-"""Reproduce the review of jinzhezenggroup/rxnrlvr at 8e33a8b.
-Review by 6.3astra.
+"""Historical post-hoc review reproduction script for jinzhezenggroup/rxnrlvr at 8e33a8b.
+Review by 6.3astra (PR #15; archived under scripts/archive/v3/).
+
+Note: This script reproduced ``docs/evidence/v3_2_review_8e33a8b.json`` against baseline
+commit ``8e33a8b``. On newer commits (HEAD), the ``graph_keys`` site-merging collision
+and truncated-Lanczos ``saddle`` false-pass bugs have been fixed in ``src/rxnrlvr/`` and
+are permanently covered by pytest regression tests, so running it on HEAD reflects the
+fixed behavior rather than the historical ``8e33a8b`` counterexamples.
 
 Run from a trusted checkout with Python 3.10+, NumPy and SciPy:
-    python3 scripts/rxnrlvr_review.py
+    python3 scripts/archive/v3/rxnrlvr_review.py
 No model checkpoints, GPU, real QC calls or repository changes are needed.
 All examples except archived_results() are synthetic. A reported issue is a
 counterexample, not a count of errors among the published candidates.
@@ -27,9 +33,9 @@ from typing import Any
 for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_var, "1")
 
-ROOT = Path.cwd()
+ROOT = Path(__file__).resolve().parents[3]
 if not (ROOT / "src/rxnrlvr/geometry.py").is_file():
-    raise SystemExit("Please run from the rxnrlvr checkout root.")
+    raise SystemExit("Please run from the rxnrlvr checkout.")
 sys.path[:0] = [str(ROOT / "src"), str(ROOT)]
 sys.dont_write_bytecode = True
 
@@ -41,7 +47,7 @@ from rxnrlvr.geometry import (
 )
 from rxnrlvr.oracles import HarmonicSaddleMockOracle, MoleculeInput
 from rxnrlvr.qct.dynamics import project_tr_rot_basis, atomic_masses_au
-from scripts import v3_2_decode_and_verdict as dec
+from scripts.archive.v3 import v3_2_decode_and_verdict as dec
 
 
 def decode(candidates, members, verdicts):
@@ -84,7 +90,7 @@ def load_clustering():
              "FORBIDDEN_ANON_VALUE_TOKENS", "_SHORT_ARM_BOUNDARY_RE", "_SINGLE_ARM_LETTER_RE",
              "_sanitize_json", "_centered_coord_digest", "_e3_invariant_coord_digest",
              "_deterministic_uuid_v4", "assert_queue_json_blinded", "cluster_and_blind_candidates"}
-    for path in ["src/rxnrlvr/rlvr/trainer.py", "scripts/v3_1_eval_and_export_blind_queue.py"]:
+    for path in ["src/rxnrlvr/rlvr/arms.py", "scripts/archive/v3/v3_1_eval_and_export_blind_queue.py"]:
         tree = ast.parse((ROOT / path).read_text(encoding="utf8"))
         picked = []
         for node in tree.body:

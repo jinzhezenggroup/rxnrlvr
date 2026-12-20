@@ -1,12 +1,22 @@
-# Python / Packaging
+# Python / Packaging / Environments
 __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.venv/
+venv/
+.coverage
+htmlcov/
 build/
 dist/
+
+# Local tools, editor & OS noise
+.artifacts/
+.env
+.DS_Store
+*.swp
 
 # Scientific artifacts, datasets, checkpoints, and local scratch (store heavy data on /data)
 runs/

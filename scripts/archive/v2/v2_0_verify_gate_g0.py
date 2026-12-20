@@ -49,7 +49,7 @@ def main() -> None:
     parser.add_argument(
         "--manifest",
         type=Path,
-        default=Path(__file__).resolve().parents[1] / "manifests" / "ood_splits_v1.json",
+        default=Path(__file__).resolve().parents[3] / "manifests" / "ood_splits_v1.json",
     )
     parser.add_argument(
         "--frozen-dir",
@@ -59,7 +59,7 @@ def main() -> None:
     parser.add_argument(
         "--out-json",
         type=Path,
-        default=Path(__file__).resolve().parents[1]
+        default=Path(__file__).resolve().parents[3]
         / "docs"
         / "evidence"
         / "v2_0_rxnrlvr_gate_g0_verify.json",
@@ -153,7 +153,7 @@ def main() -> None:
         "issue": "#212 (V2-0 clean-room verification)",
         "host": socket.gethostname(),
         "python": sys.version.split()[0],
-        "repo_commit": _git_sha(Path(__file__).resolve().parents[1]),
+        "repo_commit": _git_sha(Path(__file__).resolve().parents[3]),
         "manifest_sha256": _sha256(args.manifest),
         "frozen_sha_checks": sha_checks,
         "zero_overlap_audits": {

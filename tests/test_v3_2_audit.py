@@ -46,7 +46,7 @@ def _load_script_module(name: str, rel_path: str):
 
 
 audit_mod = _load_script_module("v3_2_blind_dft_audit_mod", "scripts/v3_2_blind_dft_audit.py")
-decode_mod = _load_script_module("v3_2_decode_and_verdict_mod", "scripts/v3_2_decode_and_verdict.py")
+decode_mod = _load_script_module("v3_2_decode_and_verdict_mod", "scripts/archive/v3/v3_2_decode_and_verdict.py")
 
 
 # ---------------------------------------------------------------------------
@@ -287,9 +287,13 @@ def _make_anon_report(
 
 def test_scripts_are_torch_free() -> None:
     audit_src = (REPO_ROOT / "scripts" / "v3_2_blind_dft_audit.py").read_text(encoding="utf-8")
-    decode_src = (REPO_ROOT / "scripts" / "v3_2_decode_and_verdict.py").read_text(encoding="utf-8")
     assert "import torch" not in audit_src and "from torch" not in audit_src
     assert "import scipy" not in audit_src and "from scipy" not in audit_src
+
+
+@pytest.mark.archive
+def test_archived_decode_script_is_torch_free() -> None:
+    decode_src = (REPO_ROOT / "scripts" / "archive" / "v3" / "v3_2_decode_and_verdict.py").read_text(encoding="utf-8")
     assert "import torch" not in decode_src and "from torch" not in decode_src
 
 
@@ -563,6 +567,9 @@ def test_audit_budget_libcudart_thresholds_seeds_and_no_fallback(
     )
 
     # 6. Strict min_imag_tol_cm1 = 0.0 rejects endpoint r_min_nu1 = -0.5 cm^-1
+    d_int = max(1, 3 * n_at - 6)
+    ts_freqs = np.array([-500.0] + [120.0 + 50.0 * i for i in range(d_int - 1)], dtype=np.float64)
+    ts_evals = np.array([-1e-5] + [1e-6 * (i + 1) for i in range(d_int - 1)], dtype=np.float64)
     good_prfo = PRFOResult(
         converged=True,
         is_index1_saddle=True,
@@ -573,9 +580,9 @@ def test_audit_budget_libcudart_thresholds_seeds_and_no_fallback(
         nu1_cm1=-500.0,
         nu2_cm1=120.0,
         n_imag=1,
-        freqs_cm1=np.array([-500.0, 120.0, 200.0]),
-        evals_int=np.array([-1e-5, 1e-6, 2e-6]),
-        evecs_mw=np.eye(3 * n_at, 3),
+        freqs_cm1=ts_freqs,
+        evals_int=ts_evals,
+        evecs_mw=np.eye(3 * n_at, d_int),
         steps_done=1,
         oracle_calls=2,
         spin_contamination=0.0,
@@ -588,10 +595,12 @@ def test_audit_budget_libcudart_thresholds_seeds_and_no_fallback(
         "bidirectional_endpoint_connectivity",
         lambda *a, **kw: ((mol_r, -10.02, 1.0e-4, 4), (mol_p, -10.03, 1.0e-4, 4)),
     )
+    ep_freqs = np.array([-0.5] + [100.0 + 50.0 * i for i in range(d_int - 1)], dtype=np.float64)
+    ep_evals = np.array([-1e-10] + [1e-6 * (i + 1) for i in range(d_int - 1)], dtype=np.float64)
     monkeypatch.setattr(
         audit_mod,
         "compute_hessian_mw_for_oracle",
-        lambda *a, **kw: (None, np.array([-1e-10]), np.eye(3 * n_at, 1), np.array([-0.5, 100.0]), True, 1, "mock", 0.0),
+        lambda *a, **kw: (None, ep_evals, np.eye(3 * n_at, d_int), ep_freqs, True, 1, "mock", 0.0),
     )
     v_ep = audit_mod.audit_single_candidate(
         _TrackMockOracle(ora0, track="gpu4pyscf"),
@@ -610,6 +619,7 @@ def test_audit_budget_libcudart_thresholds_seeds_and_no_fallback(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.archive
 def test_decode_dual_lock_before_opening_mapping_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -769,6 +779,7 @@ def _run_synthetic_verdict(
     )
 
 
+@pytest.mark.archive
 def test_decode_tost_vs_p_gt_005_and_all_six_verdicts() -> None:
     n = 40
     low = [1] * 8 + [0] * 32
@@ -834,6 +845,7 @@ def test_decode_tost_vs_p_gt_005_and_all_six_verdicts() -> None:
     assert "equal_budget" in r_sc["arms"]["Classical_SE_GAD"]["metrics_by_k"]
 
 
+@pytest.mark.archive
 def test_decode_end_to_end_and_cross_engine_concordance(tmp_path: Path) -> None:
     # 5 candidates: 2 both-pass, 1 A-only, 1 both-fail, 1 budget_exhausted on B (excluded from common_audited)
     uuids = [f"00000000-0000-4000-8000-{i:012d}" for i in range(1, 6)]
@@ -1052,6 +1064,22 @@ def test_review_130_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     )
     assert v_bud["budget_exhausted"] is True and v_bud["dft_calls_optts_hess"] >= v_bud["dft_calls_uncached"] >= 1
 
+    # Minor: device="cuda:0" triggers check_libcudart_available
+    called_cuda: list[bool] = []
+    monkeypatch.setattr(audit_mod, "check_libcudart_available", lambda: (_ for _ in ()).throw(RuntimeError("cuda0_guard")))
+    with pytest.raises(RuntimeError, match="cuda0_guard"):
+        audit_mod.run_audit(
+            ["--track", "generativeqc", "--device", "cuda:0", "--queue-json", str(q_path), "--out-json", str(tmp_path / "c0.json")],
+            oracle_override=_TrackMockOracle(ora0, track="generativeqc"),
+        )
+    assert not called_cuda
+
+
+@pytest.mark.archive
+def test_review_130_decode_regressions(tmp_path: Path) -> None:
+    """Archived v3_2_decode_and_verdict.py regressions from review #130."""
+    _, _, c1 = _make_queue_candidate("00000000-0000-4000-8000-000000000201", seed=0, k_min=1)
+
     # #6: bare --train-summary honors tag; missing --train-runs-dir raises FileNotFoundError
     ts_on = tmp_path / "arm_D1_summary.json"
     ts_off = tmp_path / "arm_D1_offline_summary.json"
@@ -1063,11 +1091,8 @@ def test_review_130_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
         decode_mod.load_world_c_and_train_info(None, None, tmp_path / "does_not_exist")
 
     # #7: PIVOT_VERIFIER requires ci95[1] <= delta_eq (wide CI with delta=+0.08 -> INCONCLUSIVE)
-    n_p = 40
-    a_vec = [1] * 12 + [0] * 10 + [0] * 18
-    d_vec = [1] * 12 + [1] * 6 + [0] * 4 + [0] * 18  # delta=+0.15, or construct noisy delta=+0.05 with huge CI
     a_noisy = [1] * 10 + [0] * 10 + [1] * 8 + [0] * 12
-    d_noisy = [1] * 10 + [1] * 10 + [0] * 8 + [0] * 12  # 10 only-D, 8 only-A -> delta=+0.05, CI95 spans ~[-0.15, +0.25]
+    d_noisy = [1] * 10 + [1] * 10 + [0] * 8 + [0] * 12
     r_pv = _run_synthetic_verdict(
         {"A": a_noisy, "D1": d_noisy, "E": d_noisy, "C": a_noisy},
         online_sig_arms=["D1"],
@@ -1076,7 +1101,7 @@ def test_review_130_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert r_pv["six_way_verdict"]["verdict"] == "INCONCLUSIVE"
     assert "D_better_than_E" in r_pv["six_way_verdict"]["diagnostics"]
 
-    # Minor: duplicate UUID in queue.json rejected by verify_dual_lock_and_load; tampered mapping_key.sha256 rejected
+    # Minor: duplicate UUID in queue.json rejected by verify_dual_lock_and_load
     q_dup = tmp_path / "q_dup.json"
     _write_json_with_sha(q_dup, {"schema": "blind-quantum-audit-queue/v1", "candidates": [c1, dict(c1)]}, with_sidecar=False)
     with pytest.raises(ValueError, match="Duplicate"):
@@ -1086,16 +1111,6 @@ def test_review_130_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
             verdicts_b_path=tmp_path / "y.json",
             mapping_key_path=tmp_path / "k.json",
         )
-
-    # Minor: device="cuda:0" triggers check_libcudart_available
-    called_cuda: list[bool] = []
-    monkeypatch.setattr(audit_mod, "check_libcudart_available", lambda: (_ for _ in ()).throw(RuntimeError("cuda0_guard")))
-    with pytest.raises(RuntimeError, match="cuda0_guard"):
-        audit_mod.run_audit(
-            ["--track", "generativeqc", "--device", "cuda:0", "--queue-json", str(q_path), "--out-json", str(tmp_path / "c0.json")],
-            oracle_override=_TrackMockOracle(ora0, track="generativeqc"),
-        )
-    assert not called_cuda
 
     # Minor: online_sig_arms numeric K fallback (K=16 > K=2 > K=1)
     verdict_numk = decode_mod.compute_six_way_verdict(

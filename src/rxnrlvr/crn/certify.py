@@ -1,9 +1,10 @@
 """Torch-free independent hybrid-DFT path certification.
 
-Performs (1) DFT P-RFO OptTS, (2) second-order TS curvature verification (exact central-FD
-Hessian, native analytic Hessian, or warm-started block/reorthogonalized Lanczos),
-(3) short damped steepest-descent + L-BFGS ``bidirectional_endpoint_connectivity`` check
-(explicitly distinct from a full mass-weighted IRC), and (4) both endpoint minima
+Performs (1) DFT P-RFO / TRIC OptTS, (2) second-order TS curvature verification (exact
+central-FD Hessian, native analytic Hessian, or warm-started block/reorthogonalized
+Lanczos — with strict fail-closed gating against truncated Lanczos ``m < d_int``),
+(3) short damped steepest-descent + L-BFGS/TRIC ``bidirectional_endpoint_connectivity``
+check (explicitly distinct from a full mass-weighted IRC), and (4) both endpoint minima
 gradient convergence and Hessian verification.
 
 Designed to run cleanly inside isolated torch-free QC environments (Track A
@@ -12,22 +13,25 @@ per-track provenance and zero cross-engine fallback.
 """
 from __future__ import annotations
 
-import logging
-import os
-import tempfile
+import inspect
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
+from rxnrlvr.crn.geometric_opt import (
+    _geometric_tric_optimize_saddle,
+    _relax_minimum_geometric_tric,
+    geometric_tric_optimize_saddle,
+    relax_minimum_geometric_tric,
+)
+from rxnrlvr.crn.schema import DFTFullCertification, ElementaryStep
 from rxnrlvr.geometry import (
     ANGSTROM_PER_BOHR,
     AU_TO_CM1,
     BOHR_PER_ANGSTROM,
     HARTREE_TO_KCAL_MOL,
-    Z_TO_SYMBOL,
     canonical_graph_key,
     covalent_adjacency,
 )
@@ -52,158 +56,6 @@ HessianFn = Callable[
     [QuantumOracle, MoleculeInput],
     tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool, int],
 ]
-
-
-@dataclass
-class ElementaryStep:
-    step_id: str
-    source_key: str
-    target_key: str
-    channel_key: str
-    generation: int
-    ts_coords_ang: np.ndarray
-    r_coords_ang: np.ndarray
-    p_coords_ang: np.ndarray
-    ts_energy_eh: float
-    r_energy_eh: float
-    p_energy_eh: float
-    barrier_fwd_kcal: float
-    barrier_rev_kcal: float
-    nu1_cm1: float
-    nu2_cm1: float
-    grad_rms_eh_bohr: float
-    charge: float
-    uhf: int
-    atomic_numbers: np.ndarray
-
-    def to_json_dict(self) -> dict[str, Any]:
-        return {
-            "step_id": self.step_id,
-            "source_key": self.source_key,
-            "target_key": self.target_key,
-            "channel_key": self.channel_key,
-            "generation": self.generation,
-            "ts_coords_ang": self.ts_coords_ang.tolist(),
-            "r_coords_ang": self.r_coords_ang.tolist(),
-            "p_coords_ang": self.p_coords_ang.tolist(),
-            "ts_energy_eh": self.ts_energy_eh,
-            "r_energy_eh": self.r_energy_eh,
-            "p_energy_eh": self.p_energy_eh,
-            "barrier_fwd_kcal": self.barrier_fwd_kcal,
-            "barrier_rev_kcal": self.barrier_rev_kcal,
-            "nu1_cm1": self.nu1_cm1,
-            "nu2_cm1": self.nu2_cm1,
-            "grad_rms_eh_bohr": self.grad_rms_eh_bohr,
-            "charge": self.charge,
-            "uhf": self.uhf,
-            "atomic_numbers": self.atomic_numbers.tolist(),
-        }
-
-    @classmethod
-    def from_json_dict(cls, d: dict[str, Any]) -> ElementaryStep:
-        return cls(
-            step_id=str(d["step_id"]),
-            source_key=str(d["source_key"]),
-            target_key=str(d["target_key"]),
-            channel_key=str(d["channel_key"]),
-            generation=int(d["generation"]),
-            ts_coords_ang=np.asarray(d["ts_coords_ang"], dtype=np.float64),
-            r_coords_ang=np.asarray(d["r_coords_ang"], dtype=np.float64),
-            p_coords_ang=np.asarray(d["p_coords_ang"], dtype=np.float64),
-            ts_energy_eh=float(d["ts_energy_eh"]),
-            r_energy_eh=float(d["r_energy_eh"]),
-            p_energy_eh=float(d["p_energy_eh"]),
-            barrier_fwd_kcal=float(d["barrier_fwd_kcal"]),
-            barrier_rev_kcal=float(d["barrier_rev_kcal"]),
-            nu1_cm1=float(d["nu1_cm1"]),
-            nu2_cm1=float(d["nu2_cm1"]),
-            grad_rms_eh_bohr=float(d["grad_rms_eh_bohr"]),
-            charge=float(d["charge"]),
-            uhf=int(d["uhf"]),
-            atomic_numbers=np.asarray(d["atomic_numbers"], dtype=np.int32),
-        )
-
-
-@dataclass
-class DFTFullCertification:
-    """Full independent hybrid-DFT certification of an elementary step.
-
-    Note on naming: ``irc_label``, ``irc_connects_discovered_r``, and
-    ``irc_connects_discovered_p`` are retained strictly for backward schema compatibility
-    with archived ``v2`` callers and tests; they report the result of the short SD+L-BFGS
-    ``bidirectional_endpoint_connectivity`` check (NOT a full mass-weighted IRC).
-    """
-
-    step_id: str
-    passed_full_certification: bool
-    optts_converged: bool
-    ts_is_index1: bool
-    ts_nu1_cm1: float
-    ts_nu2_cm1: float
-    ts_n_imag: int
-    ts_grad_rms_meh: float
-    ts_grad_max_meh: float
-    ts_energy_eh: float
-    ts_spin_contamination: float
-    irc_label: str
-    irc_connects_discovered_r: bool
-    irc_connects_discovered_p: bool
-    endpoint_a_key: str
-    endpoint_b_key: str
-    r_dft_energy_eh: float
-    p_dft_energy_eh: float
-    r_min_nu1_cm1: float | None
-    p_min_nu1_cm1: float | None
-    r_is_minimum: bool | None
-    p_is_minimum: bool | None
-    dft_barrier_fwd_kcal: float
-    dft_barrier_rev_kcal: float
-    dft_reaction_energy_kcal: float
-    ts_coords_dft_ang: list[list[float]]
-    r_coords_dft_ang: list[list[float]]
-    p_coords_dft_ang: list[list[float]]
-    dft_calls_optts_hess: int
-    dft_calls_irc_minima: int
-    total_dft_calls: int
-    wall_sec: float
-    # v3 hardening fields (defaulted at end for backward compatibility)
-    r_grad_rms_meh: float = float("nan")
-    p_grad_rms_meh: float = float("nan")
-    endpoint_a_grad_rms_meh: float = float("nan")
-    endpoint_b_grad_rms_meh: float = float("nan")
-    r_grad_converged: bool = False
-    p_grad_converged: bool = False
-    max_endpoint_grad_rms_meh: float = 1.5
-    r_has_no_imag_strict: bool = False
-    p_has_no_imag_strict: bool = False
-    ts_nu2_positive: bool = False
-    connectivity_method: str = "bidirectional_endpoint_connectivity"
-    bidirectional_endpoint_connectivity_label: str = ""
-    bidirectional_endpoint_connectivity_connects_r: bool = False
-    bidirectional_endpoint_connectivity_connects_p: bool = False
-    hessian_method_requested: str = "fd"
-    hessian_method_ts: str = ""
-    hessian_method_r: str = ""
-    hessian_method_p: str = ""
-    engine_track: str = "unknown"
-    engine_name: str = ""
-    engine_method: str = ""
-    engine_provenance: dict[str, Any] = field(default_factory=dict)
-    hessian_calls: int = 0
-    hvp_calls: int = 0
-    hessian_gpu_sec: float = 0.0
-    hvp_gpu_sec: float = 0.0
-    cache_hits: int = 0
-    uncached_dft_calls: int = 0
-    budget_exhausted: bool = False
-    failure_reason: str | None = None
-    # v4 solver & endpoint-gate provenance (defaulted at end for backward compatibility)
-    endpoint_hessians_verified: bool = True
-    optimizer: str = "prfo"
-    init_grad_rms_meh: float = float("nan")
-    min_grad_rms_meh: float = float("nan")
-    rerouted_certified: bool = False
-    endpoint_optimizer: str = "lbfgs"
 
 
 def assert_single_engine_no_cross_fallback(
@@ -259,6 +111,101 @@ def _oracle_provenance(oracle: QuantumOracle, track: str) -> tuple[str, dict[str
         "method": str(oracle.name),
         "cross_fallback_allowed": False,
     }
+
+
+def _callable_accepts_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if kwarg_name in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _maybe_probe_oracle_capabilities(oracle: QuantumOracle, mol: MoleculeInput) -> None:
+    """Lazily probe oracle second-order capabilities once (0 SCF calls) when unprobed."""
+    probe_fn = getattr(oracle, "probe_capabilities", None)
+    if not callable(probe_fn):
+        return
+    spin_key = "uks" if int(mol.uhf) > 0 else "rks"
+    cap_meta = getattr(oracle, "capability_metadata", None)
+    accepts_spin = _callable_accepts_kwarg(probe_fn, "spin_keys")
+    if isinstance(cap_meta, dict) and (spin_key in cap_meta or (cap_meta and not accepts_spin)):
+        return
+    try:
+        if accepts_spin:
+            probe_fn(spin_keys=(spin_key,))
+        else:
+            probe_fn()
+    except Exception:
+        pass
+
+
+def is_full_space_curvature(
+    freqs_cm1: np.ndarray,
+    d_int: int,
+    method_used: str,
+) -> bool:
+    """Return True iff curvature covers the full internal subspace with finite frequencies.
+
+    Truncated spectra (``len(freqs_cm1) < d_int``) or non-finite frequencies can mask
+    negative curvature orthogonal to the probed subspace and therefore MUST NEVER pass
+    strict index-1 saddle or local-minimum certification.
+    """
+    if int(d_int) <= 0:
+        return False
+    arr = np.asarray(freqs_cm1, dtype=np.float64).ravel()
+    if int(arr.size) < int(d_int):
+        return False
+    if not bool(np.all(np.isfinite(arr))):
+        return False
+    m = str(method_used).lower().strip()
+    if m == "seed_hessian_for_prfo":
+        return False
+    return True
+
+
+def _classify_saddle_curvature(
+    freqs_cm1: np.ndarray,
+    *,
+    h_ok: bool,
+    d_int: int,
+    method_used: str,
+    ts_nu2_min_cm1: float,
+) -> tuple[float, float, int, bool, bool]:
+    """Classify TS curvature into ``(nu1, nu2, n_imag, is_index1, curvature_unconfirmed)``.
+
+    - Supports diatomics (``d_int == 1``, ``len(freqs_cm1) == 1``): sets ``nu2 = +inf``
+      and confirms index-1 iff ``nu1 < -50.0`` and ``n_imag == 1``.
+    - Fails closed on any non-finite frequency or truncated spectrum (``len(freqs_cm1) < d_int``):
+      marks ``curvature_unconfirmed = True`` and forces ``is_index1 = False``.
+    """
+    arr = np.asarray(freqs_cm1, dtype=np.float64).ravel()
+    if (not h_ok) or arr.size == 0:
+        return 0.0, 0.0, 0, False, False
+    if not bool(np.all(np.isfinite(arr))):
+        return float("nan"), float("nan"), 0, False, True
+
+    full_curv = is_full_space_curvature(arr, d_int, method_used)
+    curv_unconfirmed = not full_curv
+
+    nu1 = float(arr[0])
+    n_imag = int(np.sum(arr < float(ts_nu2_min_cm1)))
+    if arr.size == 1:
+        if full_curv:
+            nu2 = float("inf")
+            is_idx1 = bool(nu1 < -50.0 and n_imag == 1)
+        else:
+            nu2 = float("nan")
+            is_idx1 = False
+    else:
+        nu2 = float(arr[1])
+        if full_curv:
+            is_idx1 = bool(nu1 < -50.0 and nu2 > float(ts_nu2_min_cm1) and n_imag == 1)
+        else:
+            is_idx1 = False
+    return nu1, nu2, n_imag, is_idx1, curv_unconfirmed
 
 
 def diagonalize_cartesian_hessian_mw(
@@ -318,6 +265,9 @@ def warm_started_lanczos_mw(
     (``oracle.compute_hvp_cart``) when advertised and enabled, otherwise batched central-FD
     force HVPs on the *same* oracle (never cross-engine fallback).
 
+    Note: when ``n_lanczos < d_int``, the returned Ritz spectrum is a truncated subspace
+    diagnostic ONLY and cannot confirm full index-1 curvature.
+
     Returns ``(evals_int, evecs_mw, freqs_cm1, converged, calls_used, method_used)``.
     """
     n = mol.n_atoms
@@ -326,6 +276,8 @@ def warm_started_lanczos_mw(
     pos_b = np.asarray(mol.coords_ang, dtype=np.float64).reshape(n, 3) * BOHR_PER_ANGSTROM
     q_int = project_tr_rot_basis(pos_b, masses_au)
     d_int = int(q_int.shape[1])
+    if use_analytic_hvp:
+        _maybe_probe_oracle_capabilities(oracle, mol)
     has_hvp = bool(
         use_analytic_hvp
         and getattr(oracle.capabilities, "supports_analytic_hvp", False)
@@ -363,7 +315,11 @@ def warm_started_lanczos_mw(
                 v_cart_bohr = (v_mw * inv_sqrt_m3).reshape(n, 3)
                 hvp_res = oracle.compute_hvp_cart(mol, v_cart_bohr)  # type: ignore[attr-defined]
                 calls_used += int(hvp_res.calls_consumed)
-                if (not hvp_res.converged) or hvp_res.hvp_cart_eh_bohr2 is None:
+                if (
+                    (not hvp_res.converged)
+                    or hvp_res.hvp_cart_eh_bohr2 is None
+                    or (not bool(np.all(np.isfinite(hvp_res.hvp_cart_eh_bohr2))))
+                ):
                     return np.zeros(0), np.zeros((3 * n, 0)), np.zeros(0), False, calls_used, method_used
                 hv_mw = hvp_res.hvp_cart_eh_bohr2.ravel() * inv_sqrt_m3
                 h_vecs.append(q_int.T @ hv_mw)
@@ -390,8 +346,17 @@ def warm_started_lanczos_mw(
             if (not bool(np.all(b_res.converged))) or b_res.forces_eh_bohr is None:
                 return np.zeros(0), np.zeros((3 * n, 0)), np.zeros(0), False, calls_used, method_used
             for j, scale in enumerate(scales):
-                fp = b_res.forces_eh_bohr[2 * j].ravel()
-                fm = b_res.forces_eh_bohr[2 * j + 1].ravel()
+                fp_raw = b_res.forces_eh_bohr[2 * j]
+                fm_raw = b_res.forces_eh_bohr[2 * j + 1]
+                if (
+                    fp_raw is None
+                    or fm_raw is None
+                    or (not bool(np.all(np.isfinite(fp_raw))))
+                    or (not bool(np.all(np.isfinite(fm_raw))))
+                ):
+                    return np.zeros(0), np.zeros((3 * n, 0)), np.zeros(0), False, calls_used, method_used
+                fp = fp_raw.ravel()
+                fm = fm_raw.ravel()
                 hv_cart = -(fp - fm) / (2.0 * scale)
                 hv_mw = hv_cart * inv_sqrt_m3
                 h_vecs.append(q_int.T @ hv_mw)
@@ -426,6 +391,8 @@ def warm_started_lanczos_mw(
     hq_mat = np.column_stack(h_vecs)
     t_mat = q_mat.T @ hq_mat
     t_mat = 0.5 * (t_mat + t_mat.T)
+    if not bool(np.all(np.isfinite(t_mat))):
+        return np.zeros(0), np.zeros((3 * n, 0)), np.zeros(0), False, calls_used, method_used
     evals, evecs_t = np.linalg.eigh(t_mat)
     evecs_mw = q_int @ (q_mat @ evecs_t)
     freqs_cm1 = np.sign(evals) * np.sqrt(np.abs(evals)) * AU_TO_CM1
@@ -457,16 +424,26 @@ def compute_hessian_mw_for_oracle(
 
     req = str(hessian_method).lower().strip()
     if req == "auto":
+        _maybe_probe_oracle_capabilities(oracle, mol)
         if bool(getattr(oracle.capabilities, "supports_analytic_hessian", False)) and callable(
             getattr(oracle, "compute_hessian_cart", None)
         ):
             req = "analytic"
-        elif seed_vecs_mw is not None or bool(getattr(oracle.capabilities, "supports_analytic_hvp", False)):
-            req = "lanczos"
         else:
-            req = "fd"
+            masses_au = atomic_masses_au(mol.atomic_numbers)
+            pos_b = np.asarray(mol.coords_ang, dtype=np.float64).reshape(n, 3) * BOHR_PER_ANGSTROM
+            d_int_auto = int(project_tr_rot_basis(pos_b, masses_au).shape[1])
+            want_lanczos = bool(
+                seed_vecs_mw is not None
+                or (use_analytic_hvp and getattr(oracle.capabilities, "supports_analytic_hvp", False))
+            )
+            if want_lanczos and d_int_auto > 0 and int(n_lanczos) >= d_int_auto:
+                req = "lanczos"
+            else:
+                req = "fd"
 
     if req == "analytic":
+        _maybe_probe_oracle_capabilities(oracle, mol)
         fn = getattr(oracle, "compute_hessian_cart", None)
         if not callable(fn):
             return (
@@ -479,11 +456,15 @@ def compute_hessian_mw_for_oracle(
                 "analytic_unavailable",
                 "oracle_lacks_compute_hessian_cart",
             )
-        if grid_response is not None and hasattr(oracle, "hessian_grid_response"):
+        if grid_response is not None and _callable_accepts_kwarg(fn, "grid_response"):
             h_res = fn(mol, grid_response=grid_response)
         else:
             h_res = fn(mol)
-        if (not h_res.converged) or h_res.hessian_cart_eh_bohr2 is None:
+        if (
+            (not h_res.converged)
+            or h_res.hessian_cart_eh_bohr2 is None
+            or (not bool(np.all(np.isfinite(h_res.hessian_cart_eh_bohr2))))
+        ):
             return (
                 np.zeros((3 * n, 3 * n)),
                 np.zeros(0),
@@ -606,30 +587,79 @@ def _prfo_optimize_saddle_pluggable(
     inv_sqrt_m3 = 1.0 / sqrt_m3
 
     pos_b = mol_init.coords_ang.astype(np.float64) * BOHR_PER_ANGSTROM
-    e_cur, f_cur, ok0, s2_cur = oracle.evaluate_one(mol_init, want_forces=True)
-    calls = 1
-    if (not ok0) or f_cur is None or (not np.isfinite(e_cur)):
+    calls0 = int(getattr(oracle, "total_calls", 0))
+    calls = 0
+    m_used = str(hessian_method)
+    steps_done = 0
+    e_cur = float("nan")
+    f_cur: np.ndarray | None = None
+    s2_cur = float("nan")
+    init_grad_rms = float("nan")
+    min_grad_rms_seen = float("nan")
+
+    def _budget_prfo_result() -> tuple[PRFOResult, str]:
+        calls_now = int(getattr(oracle, "total_calls", calls0))
+        eff_calls = max(int(calls), max(0, calls_now - calls0))
+        if f_cur is not None and bool(np.all(np.isfinite(f_cur))):
+            rms_now = float(np.sqrt(np.mean(f_cur * f_cur)))
+            max_now = float(np.max(np.abs(f_cur)))
+        else:
+            rms_now = float("inf")
+            max_now = float("inf")
+        sc_b = float(s2_cur - mol_init.exact_s2) if np.isfinite(s2_cur) else float("nan")
         return (
             PRFOResult(
                 converged=False,
                 is_index1_saddle=False,
-                coords_ang=mol_init.coords_ang.copy(),
-                energy_eh=float("nan"),
-                grad_rms_eh_bohr=float("inf"),
-                grad_max_eh_bohr=float("inf"),
+                coords_ang=(pos_b / BOHR_PER_ANGSTROM).copy(),
+                energy_eh=float(e_cur),
+                grad_rms_eh_bohr=rms_now,
+                grad_max_eh_bohr=max_now,
                 nu1_cm1=0.0,
                 nu2_cm1=0.0,
                 n_imag=0,
                 freqs_cm1=np.zeros(0),
                 evals_int=np.zeros(0),
                 evecs_mw=np.zeros((3 * n, 0)),
-                steps_done=0,
-                oracle_calls=calls,
-                spin_contamination=float("nan"),
+                steps_done=steps_done,
+                oracle_calls=eff_calls,
+                spin_contamination=max(0.0, sc_b) if np.isfinite(sc_b) else float("nan"),
+                budget_exhausted=True,
+                init_grad_rms_eh_bohr=init_grad_rms,
+                min_grad_rms_eh_bohr=min_grad_rms_seen,
+                final_grad_rms_eh_bohr=rms_now,
                 optimizer=opt_mode,
+                curvature_unconfirmed=False,
             ),
-            hessian_method,
+            m_used,
         )
+
+    try:
+        e_cur, f_cur, ok0, s2_cur = oracle.evaluate_one(mol_init, want_forces=True)
+        calls += 1
+    except OracleBudgetExceededError:
+        return _budget_prfo_result()
+    if (not ok0) or f_cur is None or (not np.isfinite(e_cur)) or (not bool(np.all(np.isfinite(f_cur)))):
+        res0 = PRFOResult(
+            converged=False,
+            is_index1_saddle=False,
+            coords_ang=mol_init.coords_ang.copy(),
+            energy_eh=float("nan"),
+            grad_rms_eh_bohr=float("inf"),
+            grad_max_eh_bohr=float("inf"),
+            nu1_cm1=0.0,
+            nu2_cm1=0.0,
+            n_imag=0,
+            freqs_cm1=np.zeros(0),
+            evals_int=np.zeros(0),
+            evecs_mw=np.zeros((3 * n, 0)),
+            steps_done=0,
+            oracle_calls=calls,
+            spin_contamination=float("nan"),
+            optimizer=opt_mode,
+            curvature_unconfirmed=False,
+        )
+        return res0, hessian_method
 
     init_grad_rms = float(np.sqrt(np.mean(f_cur * f_cur)))
     min_grad_rms_seen = init_grad_rms
@@ -644,66 +674,10 @@ def _prfo_optimize_saddle_pluggable(
         h_ok = True
         m_used = "seed_hessian_for_prfo"
     else:
-        h_mw, evals, evecs_mw, freqs_cm1, h_ok, h_calls, m_used, _ = compute_hessian_mw_for_oracle(
-            oracle,
-            mol_init,
-            hessian_method=hessian_method,
-            hessian_fn=hessian_fn,
-            eps_bohr=eps_bohr,
-            grid_response=grid_response,
-            seed_vecs_mw=seed_vecs_mw,
-            n_lanczos=n_lanczos,
-            use_analytic_hvp=use_analytic_hvp,
-        )
-        calls += h_calls
-
-    if not h_ok:
-        sc = float(s2_cur - mol_init.exact_s2) if np.isfinite(s2_cur) else float("nan")
-        return (
-            PRFOResult(
-                converged=False,
-                is_index1_saddle=False,
-                coords_ang=mol_init.coords_ang.copy(),
-                energy_eh=float(e_cur),
-                grad_rms_eh_bohr=init_grad_rms,
-                grad_max_eh_bohr=float(np.max(np.abs(f_cur))),
-                nu1_cm1=0.0,
-                nu2_cm1=0.0,
-                n_imag=0,
-                freqs_cm1=np.zeros(0),
-                evals_int=np.zeros(0),
-                evecs_mw=np.zeros((3 * n, 0)),
-                steps_done=0,
-                oracle_calls=calls,
-                spin_contamination=max(0.0, sc) if np.isfinite(sc) else float("nan"),
-                init_grad_rms_eh_bohr=init_grad_rms,
-                min_grad_rms_eh_bohr=min_grad_rms_seen,
-                final_grad_rms_eh_bohr=init_grad_rms,
-                optimizer=opt_mode,
-            ),
-            m_used,
-        )
-
-    target_mw: np.ndarray | None = _resolve_seed_target_mode(seed_target_mode, seed_vecs_mw, n)
-    t_min = float(trust_min)
-    t_max = max(float(trust_max), t_min)
-    trust = float(trust_bohr_init)
-    if opt_mode == "prfo_v4":
-        trust = float(np.clip(trust, t_min, t_max))
-    steps_done = 0
-    for it in range(1, max_steps + 1):
-        max_f = float(np.max(np.abs(f_cur)))
-        rms_f = float(np.sqrt(np.mean(f_cur * f_cur)))
-        if max_f <= grad_max_tol and rms_f <= grad_rms_tol:
-            break
-        steps_done = it
-        if it > 1 and recompute_hessian_every > 0 and (it % recompute_hessian_every == 0):
-            cur_mol = MoleculeInput(
-                mol_init.atomic_numbers, pos_b / BOHR_PER_ANGSTROM, mol_init.charge, mol_init.uhf
-            )
-            h_new_ex, _, _, _, ok_ex, c_ex, _, _ = compute_hessian_mw_for_oracle(
+        try:
+            h_mw, evals, evecs_mw, freqs_cm1, h_ok, h_calls, m_used, _ = compute_hessian_mw_for_oracle(
                 oracle,
-                cur_mol,
+                mol_init,
                 hessian_method=hessian_method,
                 hessian_fn=hessian_fn,
                 eps_bohr=eps_bohr,
@@ -712,7 +686,66 @@ def _prfo_optimize_saddle_pluggable(
                 n_lanczos=n_lanczos,
                 use_analytic_hvp=use_analytic_hvp,
             )
-            calls += c_ex
+            calls += h_calls
+        except OracleBudgetExceededError:
+            return _budget_prfo_result()
+
+    if not h_ok:
+        sc = float(s2_cur - mol_init.exact_s2) if np.isfinite(s2_cur) else float("nan")
+        res_hfail = PRFOResult(
+            converged=False,
+            is_index1_saddle=False,
+            coords_ang=mol_init.coords_ang.copy(),
+            energy_eh=float(e_cur),
+            grad_rms_eh_bohr=init_grad_rms,
+            grad_max_eh_bohr=float(np.max(np.abs(f_cur))),
+            nu1_cm1=0.0,
+            nu2_cm1=0.0,
+            n_imag=0,
+            freqs_cm1=np.zeros(0),
+            evals_int=np.zeros(0),
+            evecs_mw=np.zeros((3 * n, 0)),
+            steps_done=0,
+            oracle_calls=calls,
+            spin_contamination=max(0.0, sc) if np.isfinite(sc) else float("nan"),
+            init_grad_rms_eh_bohr=init_grad_rms,
+            min_grad_rms_eh_bohr=min_grad_rms_seen,
+            final_grad_rms_eh_bohr=init_grad_rms,
+            optimizer=opt_mode,
+            curvature_unconfirmed=False,
+        )
+        return res_hfail, m_used
+
+    target_mw: np.ndarray | None = _resolve_seed_target_mode(seed_target_mode, seed_vecs_mw, n)
+    t_min = float(trust_min)
+    t_max = max(float(trust_max), t_min)
+    trust = float(trust_bohr_init)
+    if opt_mode == "prfo_v4":
+        trust = float(np.clip(trust, t_min, t_max))
+    for it in range(1, max_steps + 1):
+        max_f = float(np.max(np.abs(f_cur)))
+        rms_f = float(np.sqrt(np.mean(f_cur * f_cur)))
+        if max_f <= grad_max_tol and rms_f <= grad_rms_tol:
+            break
+        if it > 1 and recompute_hessian_every > 0 and (it % recompute_hessian_every == 0):
+            cur_mol = MoleculeInput(
+                mol_init.atomic_numbers, pos_b / BOHR_PER_ANGSTROM, mol_init.charge, mol_init.uhf
+            )
+            try:
+                h_new_ex, _, _, _, ok_ex, c_ex, _, _ = compute_hessian_mw_for_oracle(
+                    oracle,
+                    cur_mol,
+                    hessian_method=hessian_method,
+                    hessian_fn=hessian_fn,
+                    eps_bohr=eps_bohr,
+                    grid_response=grid_response,
+                    seed_vecs_mw=seed_vecs_mw,
+                    n_lanczos=n_lanczos,
+                    use_analytic_hvp=use_analytic_hvp,
+                )
+                calls += c_ex
+            except OracleBudgetExceededError:
+                return _budget_prfo_result()
             if ok_ex:
                 h_mw = h_new_ex
 
@@ -734,9 +767,12 @@ def _prfo_optimize_saddle_pluggable(
                 mol_try = MoleculeInput(
                     mol_init.atomic_numbers, pos_try / BOHR_PER_ANGSTROM, mol_init.charge, mol_init.uhf
                 )
-                e_new, f_new, ok_new, s2_new = oracle.evaluate_one(mol_try, want_forces=True)
-                calls += 1
-                if ok_new and f_new is not None and np.isfinite(e_new):
+                try:
+                    e_new, f_new, ok_new, s2_new = oracle.evaluate_one(mol_try, want_forces=True)
+                    calls += 1
+                except OracleBudgetExceededError:
+                    return _budget_prfo_result()
+                if ok_new and f_new is not None and np.isfinite(e_new) and bool(np.all(np.isfinite(f_new))):
                     g_new_mw = -f_new.ravel() * inv_sqrt_m3
                     h_mw = bofill_hessian_update(h_mw, dx_mw, g_new_mw - g_cur_mw)
                     new_rms = float(np.sqrt(np.mean(f_new * f_new)))
@@ -750,6 +786,7 @@ def _prfo_optimize_saddle_pluggable(
                 dx_mw *= 0.5
             if not accepted:
                 break
+            steps_done += 1
         else:
             # prfo_v4: full trust-region step quality & rejection without the tight 0.08 ceiling
             cur_trust = trust
@@ -766,8 +803,11 @@ def _prfo_optimize_saddle_pluggable(
                 mol_try = MoleculeInput(
                     mol_init.atomic_numbers, pos_try / BOHR_PER_ANGSTROM, mol_init.charge, mol_init.uhf
                 )
-                e_new, f_new, ok_new, s2_new = oracle.evaluate_one(mol_try, want_forces=True)
-                calls += 1
+                try:
+                    e_new, f_new, ok_new, s2_new = oracle.evaluate_one(mol_try, want_forces=True)
+                    calls += 1
+                except OracleBudgetExceededError:
+                    return _budget_prfo_result()
                 if ok_new and f_new is not None and np.isfinite(e_new) and bool(np.all(np.isfinite(f_new))):
                     g_new_mw = -f_new.ravel() * inv_sqrt_m3
                     new_rms = float(np.sqrt(np.mean(f_new * f_new)))
@@ -832,6 +872,7 @@ def _prfo_optimize_saddle_pluggable(
                     accepted = True
             if not accepted:
                 break
+            steps_done += 1
 
     max_f = float(np.max(np.abs(f_cur)))
     rms_f = float(np.sqrt(np.mean(f_cur * f_cur)))
@@ -839,457 +880,6 @@ def _prfo_optimize_saddle_pluggable(
 
     final_mol = MoleculeInput(
         mol_init.atomic_numbers, pos_b / BOHR_PER_ANGSTROM, mol_init.charge, mol_init.uhf
-    )
-    need_final_geom = steps_done > 0 or (seed_hessian_mw is not None and hessian_method == "lanczos")
-    need_final = need_final_geom and (opt_conv or bool(final_hessian_on_fail))
-    if need_final:
-        _, evals, evecs_mw, freqs_cm1, h_ok_fin, h_calls_fin, m_used, _ = compute_hessian_mw_for_oracle(
-            oracle,
-            final_mol,
-            hessian_method=hessian_method,
-            hessian_fn=hessian_fn,
-            eps_bohr=eps_bohr,
-            grid_response=grid_response,
-            seed_vecs_mw=seed_vecs_mw,
-            n_lanczos=n_lanczos,
-            use_analytic_hvp=use_analytic_hvp,
-        )
-        calls += h_calls_fin
-    elif not need_final_geom:
-        h_ok_fin = True
-    else:
-        evals = np.zeros(0)
-        evecs_mw = np.zeros((3 * n, 0))
-        freqs_cm1 = np.zeros(0)
-        h_ok_fin = False
-
-    if h_ok_fin and len(freqs_cm1) >= 2:
-        nu1 = float(freqs_cm1[0])
-        nu2 = float(freqs_cm1[1])
-        n_imag = int(np.sum(freqs_cm1 < ts_nu2_min_cm1))
-        is_idx1 = bool(nu1 < -50.0 and nu2 > ts_nu2_min_cm1 and n_imag == 1)
-    else:
-        nu1, nu2, n_imag, is_idx1 = 0.0, 0.0, 0, False
-
-    sc_fin = float(s2_cur - mol_init.exact_s2) if np.isfinite(s2_cur) else float("nan")
-    return (
-        PRFOResult(
-            converged=opt_conv,
-            is_index1_saddle=is_idx1,
-            coords_ang=final_mol.coords_ang,
-            energy_eh=float(e_cur),
-            grad_rms_eh_bohr=rms_f,
-            grad_max_eh_bohr=max_f,
-            nu1_cm1=nu1,
-            nu2_cm1=nu2,
-            n_imag=n_imag,
-            freqs_cm1=freqs_cm1,
-            evals_int=evals,
-            evecs_mw=evecs_mw,
-            steps_done=steps_done,
-            oracle_calls=calls,
-            spin_contamination=max(0.0, sc_fin) if np.isfinite(sc_fin) else float("nan"),
-            init_grad_rms_eh_bohr=init_grad_rms,
-            min_grad_rms_eh_bohr=min_grad_rms_seen,
-            final_grad_rms_eh_bohr=rms_f,
-            optimizer=opt_mode,
-        ),
-        m_used,
-    )
-
-
-def _geometric_tric_optimize_saddle(
-    oracle: QuantumOracle,
-    mol_init: MoleculeInput,
-    *,
-    hessian_method: str,
-    hessian_fn: HessianFn | None = None,
-    seed_hessian_mw: np.ndarray | None = None,
-    seed_vecs_mw: np.ndarray | None = None,
-    n_lanczos: int = 14,
-    use_analytic_hvp: bool = True,
-    grid_response: bool | None = None,
-    max_steps: int = 80,
-    grad_rms_tol: float = 1.0e-3,
-    grad_max_tol: float = 2.5e-3,
-    trust_bohr_init: float = 0.10,
-    trust_max: float = 0.30,
-    eps_bohr: float = 2.0e-3,
-    ts_nu2_min_cm1: float = -20.0,
-    final_hessian_on_fail: bool = False,
-    convergence_energy: float = 1.0e-2,
-    convergence_drms: float = 1.0e-1,
-    convergence_dmax: float = 2.0e-1,
-) -> tuple[PRFOResult, str]:
-    """Single-engine TRIC transition-state optimization via ``geomeTRIC`` (lazy import).
-
-    Fails closed with :class:`RuntimeError` if ``geometric`` is unavailable (zero silent
-    fallback). Passes the initial pluggable single-engine Cartesian Hessian via
-    ``hessian="file:<path>"`` (Eh/bohr^2) so ``geomeTRIC`` never invokes unbudgeted internal
-    finite-difference Hessians. Re-verifies the final stationary geometry with the exact same
-    single-engine ``compute_hessian_mw_for_oracle`` helper as P-RFO.
-    """
-    try:
-        from geometric import errors as _geom_errors
-        from geometric.engine import Engine as _GeometricEngine
-        from geometric.errors import EngineError as _GeometricEngineError
-        from geometric.errors import GeomOptNotConvergedError as _GeometricNotConvError
-        from geometric.molecule import Molecule as _GeometricMolecule
-        from geometric.optimize import run_optimizer as _geometric_run_optimizer
-    except ImportError as exc:
-        raise RuntimeError(
-            "optimizer='geometric_tric' requires the 'geometric' package "
-            "(not installed in this environment; zero silent fallback)."
-        ) from exc
-    _geom_base_err = getattr(_geom_errors, "Error", None)
-    _geom_exc_types: tuple[type[BaseException], ...] = (
-        _GeometricNotConvError,
-        _GeometricEngineError,
-        RuntimeError,
-        ValueError,
-        OSError,
-    ) + (
-        (_geom_base_err,)
-        if isinstance(_geom_base_err, type) and issubclass(_geom_base_err, BaseException)
-        else ()
-    )
-
-    n = mol_init.n_atoms
-    masses_au = atomic_masses_au(mol_init.atomic_numbers)
-    sqrt_m3 = np.repeat(np.sqrt(masses_au), 3)
-    pos0_ang = np.asarray(mol_init.coords_ang, dtype=np.float64).reshape(n, 3).copy()
-    pos0_bohr = pos0_ang * BOHR_PER_ANGSTROM
-
-    def _empty_result(
-        *,
-        coords_ang: np.ndarray,
-        energy_eh: float,
-        rms_f: float,
-        max_f: float,
-        calls_used: int,
-        steps_used: int,
-        s2_val: float,
-        init_rms: float,
-        min_rms: float,
-        budget_hit: bool,
-    ) -> PRFOResult:
-        sc = float(s2_val - mol_init.exact_s2) if np.isfinite(s2_val) else float("nan")
-        return PRFOResult(
-            converged=False,
-            is_index1_saddle=False,
-            coords_ang=coords_ang,
-            energy_eh=float(energy_eh),
-            grad_rms_eh_bohr=float(rms_f),
-            grad_max_eh_bohr=float(max_f),
-            nu1_cm1=0.0,
-            nu2_cm1=0.0,
-            n_imag=0,
-            freqs_cm1=np.zeros(0),
-            evals_int=np.zeros(0),
-            evecs_mw=np.zeros((3 * n, 0)),
-            steps_done=int(steps_used),
-            oracle_calls=int(calls_used),
-            spin_contamination=max(0.0, sc) if np.isfinite(sc) else float("nan"),
-            budget_exhausted=bool(budget_hit),
-            init_grad_rms_eh_bohr=float(init_rms),
-            min_grad_rms_eh_bohr=float(min_rms),
-            final_grad_rms_eh_bohr=float(rms_f),
-            optimizer="geometric_tric",
-        )
-
-    calls = 0
-    try:
-        e0, f0, ok0, s2_0 = oracle.evaluate_one(mol_init, want_forces=True)
-        calls += 1
-    except OracleBudgetExceededError:
-        return (
-            _empty_result(
-                coords_ang=pos0_ang,
-                energy_eh=float("nan"),
-                rms_f=float("inf"),
-                max_f=float("inf"),
-                calls_used=calls,
-                steps_used=0,
-                s2_val=float("nan"),
-                init_rms=float("nan"),
-                min_rms=float("nan"),
-                budget_hit=True,
-            ),
-            hessian_method,
-        )
-    if (not ok0) or f0 is None or (not np.isfinite(e0)) or (not bool(np.all(np.isfinite(f0)))):
-        return (
-            _empty_result(
-                coords_ang=pos0_ang,
-                energy_eh=float("nan"),
-                rms_f=float("inf"),
-                max_f=float("inf"),
-                calls_used=calls,
-                steps_used=0,
-                s2_val=float("nan"),
-                init_rms=float("nan"),
-                min_rms=float("nan"),
-                budget_hit=False,
-            ),
-            hessian_method,
-        )
-
-    f0_arr = np.asarray(f0, dtype=np.float64).reshape(n, 3)
-    init_grad_rms = float(np.sqrt(np.mean(f0_arr * f0_arr)))
-    init_grad_max = float(np.max(np.abs(f0_arr)))
-
-    m_used = str(hessian_method)
-    try:
-        if seed_hessian_mw is not None and hessian_method == "lanczos":
-            h_mw = np.asarray(seed_hessian_mw, dtype=np.float64).reshape(3 * n, 3 * n).copy()
-            q_int0 = project_tr_rot_basis(pos0_bohr, masses_au)
-            h_int0 = 0.5 * (q_int0.T @ h_mw @ q_int0 + (q_int0.T @ h_mw @ q_int0).T)
-            evals, evecs_int0 = np.linalg.eigh(h_int0)
-            evecs_mw = q_int0 @ evecs_int0
-            freqs_cm1 = np.sign(evals) * np.sqrt(np.abs(evals)) * AU_TO_CM1
-            h_ok = True
-            m_used = "seed_hessian_for_prfo"
-        else:
-            h_mw, evals, evecs_mw, freqs_cm1, h_ok, h_calls, m_used, _ = compute_hessian_mw_for_oracle(
-                oracle,
-                mol_init,
-                hessian_method=hessian_method,
-                hessian_fn=hessian_fn,
-                eps_bohr=eps_bohr,
-                grid_response=grid_response,
-                seed_vecs_mw=seed_vecs_mw,
-                n_lanczos=n_lanczos,
-                use_analytic_hvp=use_analytic_hvp,
-            )
-            calls += int(h_calls)
-    except OracleBudgetExceededError:
-        return (
-            _empty_result(
-                coords_ang=pos0_ang,
-                energy_eh=float(e0),
-                rms_f=init_grad_rms,
-                max_f=init_grad_max,
-                calls_used=calls,
-                steps_used=0,
-                s2_val=float(s2_0),
-                init_rms=init_grad_rms,
-                min_rms=init_grad_rms,
-                budget_hit=True,
-            ),
-            m_used,
-        )
-
-    if not h_ok:
-        return (
-            _empty_result(
-                coords_ang=pos0_ang,
-                energy_eh=float(e0),
-                rms_f=init_grad_rms,
-                max_f=init_grad_max,
-                calls_used=calls,
-                steps_used=0,
-                s2_val=float(s2_0),
-                init_rms=init_grad_rms,
-                min_rms=init_grad_rms,
-                budget_hit=False,
-            ),
-            m_used,
-        )
-
-    # Convert mass-weighted Hessian back to Cartesian Hessian in Eh/bohr^2 for geomeTRIC
-    h_cart_raw = (h_mw * sqrt_m3[:, None]) * sqrt_m3[None, :]
-    h_cart0 = 0.5 * (h_cart_raw + h_cart_raw.T)
-
-    # Already stationary at step 0 -> skip optimizer loop
-    if init_grad_max <= grad_max_tol and init_grad_rms <= grad_rms_tol:
-        steps_done = 0
-        pos_fin_ang, e_fin, f_fin, s2_fin = pos0_ang, float(e0), f0_arr, float(s2_0)
-        min_grad_rms_seen = init_grad_rms
-    elif int(max_steps) <= 0:
-        steps_done = 0
-        pos_fin_ang, e_fin, f_fin, s2_fin = pos0_ang, float(e0), f0_arr, float(s2_0)
-        min_grad_rms_seen = init_grad_rms
-    else:
-        class _SingleOracleGeometricEngine(_GeometricEngine):
-            def __init__(self, molecule: Any) -> None:
-                super().__init__(molecule)
-                self.extra_calls = 0
-                self.n_evals = 0
-                self.used_initial = False
-                self.budget_exhausted = False
-                self.scf_failed = False
-                self.min_grad_rms = init_grad_rms
-                init_state = (pos0_ang.copy(), float(e0), f0_arr.copy(), float(s2_0))
-                self.last_state = init_state
-                self.best_state = init_state
-                self.states: list[tuple[np.ndarray, float, np.ndarray, float]] = [init_state]
-
-            def calc_new(self, coords: np.ndarray, dirname: str) -> dict[str, Any]:
-                _ = dirname
-                coords_b = np.asarray(coords, dtype=np.float64).reshape(n, 3)
-                if (not self.used_initial) and float(np.max(np.abs(coords_b - pos0_bohr))) < 1.0e-10:
-                    self.used_initial = True
-                    self.n_evals += 1
-                    return {
-                        "energy": float(e0),
-                        "gradient": (-f0_arr).ravel().copy(),
-                    }
-                coords_ang = coords_b * ANGSTROM_PER_BOHR
-                mol_try = MoleculeInput(
-                    mol_init.atomic_numbers, coords_ang, charge=mol_init.charge, uhf=mol_init.uhf
-                )
-                try:
-                    e_new, f_new, ok_new, s2_new = oracle.evaluate_one(mol_try, want_forces=True)
-                except OracleBudgetExceededError:
-                    self.budget_exhausted = True
-                    raise
-                self.extra_calls += 1
-                self.n_evals += 1
-                if (
-                    (not ok_new)
-                    or f_new is None
-                    or (not np.isfinite(e_new))
-                    or (not bool(np.all(np.isfinite(f_new))))
-                ):
-                    self.scf_failed = True
-                    raise _GeometricEngineError("Single-engine SCF failed inside geometric_tric")
-                f_arr = np.asarray(f_new, dtype=np.float64).reshape(n, 3)
-                st = (coords_ang.copy(), float(e_new), f_arr.copy(), float(s2_new))
-                self.last_state = st
-                self.states.append(st)
-                rms_new = float(np.sqrt(np.mean(f_arr * f_arr)))
-                if rms_new < self.min_grad_rms:
-                    self.min_grad_rms = rms_new
-                    self.best_state = st
-                return {
-                    "energy": float(e_new),
-                    "gradient": (-f_arr).ravel().copy(),
-                }
-
-        mol_g = _GeometricMolecule()
-        mol_g.elem = [Z_TO_SYMBOL.get(int(zi), "X") for zi in mol_init.atomic_numbers]
-        mol_g.xyzs = [pos0_ang.copy()]
-        if hasattr(mol_g, "build_topology") and callable(mol_g.build_topology):
-            mol_g.build_topology()
-
-        eng = _SingleOracleGeometricEngine(mol_g)
-        trust_init = float(trust_bohr_init)
-        tmax_val = max(float(trust_max), trust_init)
-        progress: Any = None
-        geom_converged = False
-
-        root_logger = logging.getLogger()
-        prev_handlers = list(root_logger.handlers)
-        prev_level = root_logger.level
-        prev_disabled = {
-            name: lg.disabled
-            for name, lg in list(logging.Logger.manager.loggerDict.items())
-            if isinstance(lg, logging.Logger)
-        }
-        with tempfile.TemporaryDirectory(prefix="rxnrlvr_geom_") as tmpdir:
-            hess_path = os.path.join(tmpdir, "init_hess.txt")
-            np.savetxt(hess_path, h_cart0, fmt="%.16e")
-            log_ini_path = os.path.join(tmpdir, "log.ini")
-            with open(log_ini_path, "w", encoding="utf-8") as fh:
-                fh.write(
-                    "[loggers]\nkeys=root\n"
-                    "[handlers]\nkeys=file_handler\n"
-                    "[formatters]\nkeys=formatter\n"
-                    "[logger_root]\nlevel=WARNING\nhandlers=file_handler\n"
-                    "[handler_file_handler]\nclass=logging.FileHandler\nlevel=WARNING\n"
-                    "formatter=formatter\nargs=(r'%(logfilename)s', 'w')\n"
-                    "[formatter_formatter]\nformat=%(message)s\n"
-                )
-            try:
-                progress = _geometric_run_optimizer(
-                    customengine=eng,
-                    prefix=os.path.join(tmpdir, "opt"),
-                    logIni=log_ini_path,
-                    transition=True,
-                    coordsys="tric",
-                    hessian=f"file:{hess_path}",
-                    frequency=False,
-                    maxiter=int(max_steps),
-                    trust=trust_init,
-                    tmax=tmax_val,
-                    convergence_grms=float(grad_rms_tol),
-                    convergence_gmax=float(grad_max_tol),
-                    convergence_energy=float(convergence_energy),
-                    convergence_drms=float(convergence_drms),
-                    convergence_dmax=float(convergence_dmax),
-                    verbose=False,
-                )
-                geom_converged = True
-            except OracleBudgetExceededError:
-                eng.budget_exhausted = True
-            except _geom_exc_types:
-                geom_converged = False
-            finally:
-                cur_handlers = list(root_logger.handlers)
-                for hdl in cur_handlers:
-                    if hdl not in prev_handlers:
-                        root_logger.removeHandler(hdl)
-                        try:
-                            hdl.close()
-                        except Exception:
-                            pass
-                root_logger.handlers[:] = prev_handlers
-                root_logger.setLevel(prev_level)
-                for name, was_disabled in prev_disabled.items():
-                    lg = logging.Logger.manager.loggerDict.get(name)
-                    if isinstance(lg, logging.Logger):
-                        lg.disabled = was_disabled
-
-        calls += int(eng.extra_calls)
-        steps_done = max(0, int(eng.n_evals) - 1) if eng.n_evals > 0 else 0
-        min_grad_rms_seen = float(eng.min_grad_rms)
-
-        if eng.budget_exhausted:
-            lc, le, lf, ls2 = eng.last_state
-            return (
-                _empty_result(
-                    coords_ang=lc,
-                    energy_eh=le,
-                    rms_f=float(np.sqrt(np.mean(lf * lf))),
-                    max_f=float(np.max(np.abs(lf))),
-                    calls_used=calls,
-                    steps_used=steps_done,
-                    s2_val=ls2,
-                    init_rms=init_grad_rms,
-                    min_rms=min_grad_rms_seen,
-                    budget_hit=True,
-                ),
-                m_used,
-            )
-
-        # Prefer the accepted final trajectory geometry from progress when available
-        chosen = eng.last_state
-        if progress is not None and hasattr(progress, "xyzs") and len(progress.xyzs) > 0:
-            x_prog = np.asarray(progress.xyzs[-1], dtype=np.float64).reshape(n, 3)
-            for st in reversed(eng.states):
-                if float(np.max(np.abs(st[0] - x_prog))) < 1.0e-7:
-                    chosen = st
-                    break
-        if not geom_converged:
-            bc, be, bf, bs2 = eng.best_state
-            b_rms = float(np.sqrt(np.mean(bf * bf)))
-            b_max = float(np.max(np.abs(bf)))
-            c_rms = float(np.sqrt(np.mean(chosen[2] * chosen[2])))
-            c_max = float(np.max(np.abs(chosen[2])))
-            if (b_rms <= grad_rms_tol and b_max <= grad_max_tol) and not (
-                c_rms <= grad_rms_tol and c_max <= grad_max_tol
-            ):
-                chosen = (bc, be, bf, bs2)
-            elif eng.scf_failed and b_rms < c_rms:
-                chosen = (bc, be, bf, bs2)
-        pos_fin_ang, e_fin, f_fin, s2_fin = chosen
-
-    rms_f = float(np.sqrt(np.mean(f_fin * f_fin)))
-    max_f = float(np.max(np.abs(f_fin)))
-    opt_conv = bool(max_f <= grad_max_tol and rms_f <= grad_rms_tol)
-
-    final_mol = MoleculeInput(
-        mol_init.atomic_numbers, pos_fin_ang, charge=mol_init.charge, uhf=mol_init.uhf
     )
     need_final_geom = steps_done > 0 or (seed_hessian_mw is not None and hessian_method == "lanczos")
     need_final = need_final_geom and (opt_conv or bool(final_hessian_on_fail))
@@ -1306,23 +896,9 @@ def _geometric_tric_optimize_saddle(
                 n_lanczos=n_lanczos,
                 use_analytic_hvp=use_analytic_hvp,
             )
-            calls += int(h_calls_fin)
+            calls += h_calls_fin
         except OracleBudgetExceededError:
-            return (
-                _empty_result(
-                    coords_ang=pos_fin_ang,
-                    energy_eh=e_fin,
-                    rms_f=rms_f,
-                    max_f=max_f,
-                    calls_used=calls,
-                    steps_used=steps_done,
-                    s2_val=s2_fin,
-                    init_rms=init_grad_rms,
-                    min_rms=min_grad_rms_seen,
-                    budget_hit=True,
-                ),
-                m_used,
-            )
+            return _budget_prfo_result()
     elif not need_final_geom:
         h_ok_fin = True
     else:
@@ -1331,272 +907,62 @@ def _geometric_tric_optimize_saddle(
         freqs_cm1 = np.zeros(0)
         h_ok_fin = False
 
-    if h_ok_fin and len(freqs_cm1) >= 2:
-        nu1 = float(freqs_cm1[0])
-        nu2 = float(freqs_cm1[1])
-        n_imag = int(np.sum(freqs_cm1 < ts_nu2_min_cm1))
-        is_idx1 = bool(nu1 < -50.0 and nu2 > ts_nu2_min_cm1 and n_imag == 1)
-    else:
-        nu1, nu2, n_imag, is_idx1 = 0.0, 0.0, 0, False
-
-    sc_fin = float(s2_fin - mol_init.exact_s2) if np.isfinite(s2_fin) else float("nan")
-    return (
-        PRFOResult(
-            converged=opt_conv,
-            is_index1_saddle=is_idx1,
-            coords_ang=final_mol.coords_ang,
-            energy_eh=float(e_fin),
-            grad_rms_eh_bohr=rms_f,
-            grad_max_eh_bohr=max_f,
-            nu1_cm1=nu1,
-            nu2_cm1=nu2,
-            n_imag=n_imag,
-            freqs_cm1=freqs_cm1,
-            evals_int=evals,
-            evecs_mw=evecs_mw,
-            steps_done=steps_done,
-            oracle_calls=calls,
-            spin_contamination=max(0.0, sc_fin) if np.isfinite(sc_fin) else float("nan"),
-            budget_exhausted=False,
-            init_grad_rms_eh_bohr=init_grad_rms,
-            min_grad_rms_eh_bohr=min_grad_rms_seen,
-            final_grad_rms_eh_bohr=rms_f,
-            optimizer="geometric_tric",
-        ),
-        m_used,
+    d_int_fin = int(project_tr_rot_basis(pos_b, masses_au).shape[1])
+    nu1, nu2, n_imag, is_idx1, curv_unconfirmed = _classify_saddle_curvature(
+        freqs_cm1,
+        h_ok=h_ok_fin,
+        d_int=d_int_fin,
+        method_used=m_used,
+        ts_nu2_min_cm1=ts_nu2_min_cm1,
     )
 
+    sc_fin = float(s2_cur - mol_init.exact_s2) if np.isfinite(s2_cur) else float("nan")
+    res = PRFOResult(
+        converged=opt_conv,
+        is_index1_saddle=is_idx1,
+        coords_ang=final_mol.coords_ang,
+        energy_eh=float(e_cur),
+        grad_rms_eh_bohr=rms_f,
+        grad_max_eh_bohr=max_f,
+        nu1_cm1=nu1,
+        nu2_cm1=nu2,
+        n_imag=n_imag,
+        freqs_cm1=freqs_cm1,
+        evals_int=evals,
+        evecs_mw=evecs_mw,
+        steps_done=steps_done,
+        oracle_calls=calls,
+        spin_contamination=max(0.0, sc_fin) if np.isfinite(sc_fin) else float("nan"),
+        init_grad_rms_eh_bohr=init_grad_rms,
+        min_grad_rms_eh_bohr=min_grad_rms_seen,
+        final_grad_rms_eh_bohr=rms_f,
+        optimizer=opt_mode,
+        curvature_unconfirmed=bool(curv_unconfirmed),
+    )
+    return res, m_used
 
-def _relax_minimum_geometric_tric(
-    oracle: QuantumOracle,
-    z: np.ndarray,
-    coords_ang: np.ndarray,
-    charge: float,
-    uhf: int,
-    *,
-    max_steps: int = 40,
-    grad_rms_tol_eh_bohr: float = 4.5e-4,
-    grad_max_tol_eh_bohr: float = 1.2e-3,
-    trust: float = 0.10,
-    tmax: float = 0.25,
-) -> tuple[np.ndarray, float, float, float, bool, int, bool]:
-    """Single-engine TRIC local-minimum relaxation via ``geomeTRIC`` (lazy import).
 
-    Fails closed with :class:`RuntimeError` if ``geometric`` is unavailable (zero silent
-    fallback). Uses ``transition=False``, ``coordsys="tric"``, ``hessian="never"`` (0 FD
-    Hessian calls), and ``frequency=False``.
+def _relax_steps_consumed(
+    coords_before: np.ndarray,
+    coords_after: np.ndarray,
+    calls_used: int,
+    max_s: int,
+    ep_optimizer: str,
+) -> int:
+    """Convert oracle call count from an endpoint relaxer into optimization steps consumed.
 
-    Returns ``(best_coords_ang, best_energy_eh, final_grad_rms, final_grad_max,
-    converged, n_evals, budget_exhausted)``.
+    Separates the optimization-step budget from the oracle-call count so L-BFGS backtracking
+    (up to 4 oracle calls per step) does not prematurely exhaust ``rem_steps`` and disable
+    ridge-escape rescue.
     """
-    try:
-        from geometric import errors as _geom_errors
-        from geometric.engine import Engine as _GeometricEngine
-        from geometric.errors import EngineError as _GeometricEngineError
-        from geometric.errors import GeomOptNotConvergedError as _GeometricNotConvError
-        from geometric.molecule import Molecule as _GeometricMolecule
-        from geometric.optimize import run_optimizer as _geometric_run_optimizer
-    except ImportError as exc:
-        raise RuntimeError(
-            "endpoint_optimizer='geometric_tric' requires the 'geometric' package "
-            "(not installed in this environment; zero silent fallback)."
-        ) from exc
-    _geom_base_err = getattr(_geom_errors, "Error", None)
-    _geom_exc_types: tuple[type[BaseException], ...] = (
-        _GeometricNotConvError,
-        _GeometricEngineError,
-        RuntimeError,
-        ValueError,
-        OSError,
-    ) + (
-        (_geom_base_err,)
-        if isinstance(_geom_base_err, type) and issubclass(_geom_base_err, BaseException)
-        else ()
-    )
-
-    z_arr = np.asarray(z, dtype=np.int32).reshape(-1)
-    n = int(len(z_arr))
-    q_val = float(charge)
-    uhf_val = int(uhf)
-    pos0_ang = np.asarray(coords_ang, dtype=np.float64).reshape(n, 3).copy()
-    pos0_bohr = pos0_ang * BOHR_PER_ANGSTROM
-
-    mol0 = MoleculeInput(z_arr, pos0_ang, charge=q_val, uhf=uhf_val)
-    n_evals = 0
-    try:
-        e0, f0, ok0, _ = oracle.evaluate_one(mol0, want_forces=True)
-        n_evals += 1
-    except OracleBudgetExceededError:
-        return pos0_ang, float("nan"), float("inf"), float("inf"), False, n_evals, True
-
-    if (not ok0) or f0 is None or (not np.isfinite(e0)) or (not bool(np.all(np.isfinite(f0)))):
-        return pos0_ang, float("nan"), float("inf"), float("inf"), False, n_evals, False
-
-    f0_arr = np.asarray(f0, dtype=np.float64).reshape(n, 3)
-    grms0 = float(np.sqrt(np.mean(f0_arr * f0_arr)))
-    gmax0 = float(np.max(np.abs(f0_arr)))
-    grms_tol = float(grad_rms_tol_eh_bohr)
-    gmax_tol = float(grad_max_tol_eh_bohr)
-
-    if grms0 <= grms_tol and gmax0 <= gmax_tol:
-        return pos0_ang, float(e0), grms0, gmax0, True, n_evals, False
-    if int(max_steps) <= 0:
-        return pos0_ang, float(e0), grms0, gmax0, False, n_evals, False
-
-    class _SingleOracleMinGeometricEngine(_GeometricEngine):
-        def __init__(self, molecule: Any) -> None:
-            super().__init__(molecule)
-            self.extra_calls = 0
-            self.n_evals = 0
-            self.used_initial = False
-            self.budget_exhausted = False
-            self.scf_failed = False
-            init_state = (pos0_ang.copy(), float(e0), grms0, gmax0)
-            self.last_state = init_state
-            self.states: list[tuple[np.ndarray, float, float, float]] = [init_state]
-
-        def calc_new(self, coords: np.ndarray, dirname: str) -> dict[str, Any]:
-            _ = dirname
-            coords_b = np.asarray(coords, dtype=np.float64).reshape(n, 3)
-            if (not self.used_initial) and float(np.max(np.abs(coords_b - pos0_bohr))) < 1.0e-10:
-                self.used_initial = True
-                self.n_evals += 1
-                return {
-                    "energy": float(e0),
-                    "gradient": (-f0_arr).ravel().copy(),
-                }
-            coords_try_ang = coords_b * ANGSTROM_PER_BOHR
-            mol_try = MoleculeInput(z_arr, coords_try_ang, charge=q_val, uhf=uhf_val)
-            try:
-                e_new, f_new, ok_new, _ = oracle.evaluate_one(mol_try, want_forces=True)
-            except OracleBudgetExceededError:
-                self.budget_exhausted = True
-                raise
-            self.extra_calls += 1
-            self.n_evals += 1
-            if (
-                (not ok_new)
-                or f_new is None
-                or (not np.isfinite(e_new))
-                or (not bool(np.all(np.isfinite(f_new))))
-            ):
-                self.scf_failed = True
-                raise _GeometricEngineError("Single-engine SCF failed inside geometric_tric endpoint relaxation")
-            f_arr = np.asarray(f_new, dtype=np.float64).reshape(n, 3)
-            g_rms = float(np.sqrt(np.mean(f_arr * f_arr)))
-            g_max = float(np.max(np.abs(f_arr)))
-            st = (coords_try_ang.copy(), float(e_new), g_rms, g_max)
-            self.last_state = st
-            self.states.append(st)
-            return {
-                "energy": float(e_new),
-                "gradient": (-f_arr).ravel().copy(),
-            }
-
-    mol_g = _GeometricMolecule()
-    mol_g.elem = [Z_TO_SYMBOL.get(int(zi), "X") for zi in z_arr]
-    mol_g.xyzs = [pos0_ang.copy()]
-    if hasattr(mol_g, "build_topology") and callable(mol_g.build_topology):
-        mol_g.build_topology()
-
-    eng = _SingleOracleMinGeometricEngine(mol_g)
-    trust_init = float(trust)
-    tmax_val = max(float(tmax), trust_init)
-    progress: Any = None
-    geom_converged = False
-
-    root_logger = logging.getLogger()
-    prev_handlers = list(root_logger.handlers)
-    prev_level = root_logger.level
-    prev_disabled = {
-        name: lg.disabled
-        for name, lg in list(logging.Logger.manager.loggerDict.items())
-        if isinstance(lg, logging.Logger)
-    }
-    with tempfile.TemporaryDirectory(prefix="rxnrlvr_geom_min_") as tmpdir:
-        log_ini_path = os.path.join(tmpdir, "log.ini")
-        with open(log_ini_path, "w", encoding="utf-8") as fh:
-            fh.write(
-                "[loggers]\nkeys=root\n"
-                "[handlers]\nkeys=file_handler\n"
-                "[formatters]\nkeys=formatter\n"
-                "[logger_root]\nlevel=WARNING\nhandlers=file_handler\n"
-                "[handler_file_handler]\nclass=logging.FileHandler\nlevel=WARNING\n"
-                "formatter=formatter\nargs=(r'%(logfilename)s', 'w')\n"
-                "[formatter_formatter]\nformat=%(message)s\n"
-            )
-        try:
-            progress = _geometric_run_optimizer(
-                customengine=eng,
-                prefix=os.path.join(tmpdir, "min"),
-                logIni=log_ini_path,
-                transition=False,
-                coordsys="tric",
-                hessian="never",
-                frequency=False,
-                maxiter=int(max_steps),
-                trust=trust_init,
-                tmax=tmax_val,
-                convergence_grms=grms_tol,
-                convergence_gmax=gmax_tol,
-                convergence_energy=1.0e-2,
-                convergence_drms=1.0e-1,
-                convergence_dmax=2.0e-1,
-                verbose=False,
-            )
-            geom_converged = True
-        except OracleBudgetExceededError:
-            eng.budget_exhausted = True
-        except _geom_exc_types:
-            geom_converged = False
-        finally:
-            cur_handlers = list(root_logger.handlers)
-            for hdl in cur_handlers:
-                if hdl not in prev_handlers:
-                    root_logger.removeHandler(hdl)
-                    try:
-                        hdl.close()
-                    except Exception:
-                        pass
-            root_logger.handlers[:] = prev_handlers
-            root_logger.setLevel(prev_level)
-            for name, was_disabled in prev_disabled.items():
-                lg = logging.Logger.manager.loggerDict.get(name)
-                if isinstance(lg, logging.Logger):
-                    lg.disabled = was_disabled
-
-    n_evals += int(eng.extra_calls)
-
-    chosen = eng.last_state
-    if progress is not None and hasattr(progress, "xyzs") and len(progress.xyzs) > 0:
-        x_prog = np.asarray(progress.xyzs[-1], dtype=np.float64).reshape(n, 3)
-        for st in reversed(eng.states):
-            if float(np.max(np.abs(st[0] - x_prog))) < 1.0e-7:
-                chosen = st
-                break
-
-    conv_states = [st for st in eng.states if st[2] <= grms_tol and st[3] <= gmax_tol]
-    if geom_converged and chosen[2] <= grms_tol and chosen[3] <= gmax_tol:
-        best = chosen
-    elif conv_states:
-        best = min(conv_states, key=lambda st: (st[1], st[2]))
-    else:
-        min_e = min(st[1] for st in eng.states)
-        near_min = [st for st in eng.states if st[1] <= min_e + 5.0e-4]
-        best = min(near_min, key=lambda st: (st[2], st[1]))
-
-    best_coords_ang, best_e, best_grms, best_gmax = best
-    if eng.budget_exhausted:
-        return best_coords_ang, float(best_e), float(best_grms), float(best_gmax), False, n_evals, True
-
-    converged = bool(
-        np.isfinite(best_e)
-        and np.isfinite(best_grms)
-        and np.isfinite(best_gmax)
-        and best_grms <= grms_tol
-        and best_gmax <= gmax_tol
-    )
-    return best_coords_ang, float(best_e), float(best_grms), float(best_gmax), converged, n_evals, False
+    c = int(calls_used)
+    if c <= 1:
+        return 0
+    if float(np.max(np.abs(coords_after - coords_before))) < 1.0e-12:
+        return 1
+    if ep_optimizer == "lbfgs":
+        return min(int(max_s), max(1, (c - 1 + 3) // 4))
+    return min(int(max_s), max(1, c - 1))
 
 
 def bidirectional_endpoint_connectivity_direction(
@@ -1648,6 +1014,7 @@ def bidirectional_endpoint_connectivity_direction(
         )
 
     pos_start = mol_ts.coords_ang + direction * (init_disp_bohr / BOHR_PER_ANGSTROM) * mode_cart_unit
+    calls0 = int(getattr(oracle, "total_calls", 0))
     calls = 0
     pos = pos_start.copy()
     sd_limit = min(8, n_steps)
@@ -1675,67 +1042,6 @@ def bidirectional_endpoint_connectivity_direction(
     prev_e = float("nan")
     prev_f: np.ndarray | None = None
 
-    for step_idx in range(sd_limit):
-        e_cur, f, ok, _ = oracle.evaluate_one(
-            MoleculeInput(mol_ts.atomic_numbers, pos, mol_ts.charge, mol_ts.uhf), want_forces=True
-        )
-        calls += 1
-        e_fin = float(e_cur) if (e_cur is not None and np.isfinite(e_cur)) else float("nan")
-        if last_was_kick and prev_pos is not None and prev_f is not None:
-            kick_failed = (
-                (not ok)
-                or f is None
-                or (not np.isfinite(e_fin))
-                or (np.isfinite(prev_e) and e_fin > prev_e + 1.0e-7)
-            )
-            if kick_failed:
-                kick_rejects += 1
-                kick_step = kick_step * 0.5
-                if kick_rejects >= 2:
-                    kick_active = False
-                if step_idx == sd_limit - 1:
-                    pos = prev_pos
-                    break
-                if kick_active:
-                    pos = prev_pos + kick_step
-                    last_was_kick = True
-                else:
-                    max_pf = float(np.max(np.linalg.norm(prev_f, axis=1)))
-                    pos = prev_pos + prev_f * min(max_step_ang / max(max_pf, 1.0e-12), 0.8)
-                    last_was_kick = False
-                continue
-        last_was_kick = False
-        if (not ok) or f is None:
-            break
-        rms_f = float(np.sqrt(np.mean(f * f)))
-        e_drop_kcal = (
-            (e_ts_ref - e_fin) * HARTREE_TO_KCAL_MOL
-            if (e_ts_ref is not None and np.isfinite(e_fin))
-            else float("inf")
-        )
-        dropped_enough = bool(e_drop_kcal >= drop_tol_kcal)
-        on_ridge = bool(e_ts_ref is not None and not dropped_enough)
-        if rms_f < 2.0e-3:
-            if rms_f <= grad_rms_tol_eh_bohr:
-                can_stop = (step_idx >= min_sd) and (
-                    dropped_enough or (rms_f <= flat_tol and step_idx >= flat_stop_step)
-                )
-            else:
-                # rms_f > grad_rms_tol_eh_bohr: minimum relaxer still descends; hand off directly to
-                # preserve cached paths (post-relaxation guard rescues early stop on a flat ridge).
-                can_stop = True
-            if can_stop:
-                break
-        prev_pos, prev_e, prev_f = pos, e_fin, f
-        if rms_f <= grad_rms_tol_eh_bohr and on_ridge and kick_active:
-            pos = pos + kick_step
-            last_was_kick = True
-        else:
-            max_f = float(np.max(np.linalg.norm(f, axis=1)))
-            step = f * min(max_step_ang / max(max_f, 1.0e-12), 0.8)
-            pos = pos + step
-            last_was_kick = False
-
     def _run_relax(mol_in: MoleculeInput, max_s: int) -> tuple[MoleculeInput, float, float, int]:
         if ep_opt == "lbfgs":
             return relax_minimum_lbfgs(
@@ -1756,7 +1062,9 @@ def bidirectional_endpoint_connectivity_direction(
             grad_max_tol_eh_bohr=tric_gmax_tol,
         )
         if ep_budget_hit:
-            raise OracleBudgetExceededError("geometric_tric endpoint relaxation budget exhausted")
+            err = OracleBudgetExceededError("geometric_tric endpoint relaxation budget exhausted")
+            setattr(err, "_completed_calls", int(n_ev))
+            raise err
         return (
             MoleculeInput(mol_in.atomic_numbers, b_coords, charge=mol_in.charge, uhf=mol_in.uhf),
             float(b_e),
@@ -1764,34 +1072,127 @@ def bidirectional_endpoint_connectivity_direction(
             int(n_ev),
         )
 
-    cur = MoleculeInput(mol_ts.atomic_numbers, pos, mol_ts.charge, mol_ts.uhf)
-    rem = max(n_steps - 8, 8)
-    mol_min, e_min, g_min, c_rel = _run_relax(cur, rem)
-    calls += c_rel
-    if e_ts_ref is not None and kick_active and np.isfinite(e_min):
-        rem_left = max(rem - c_rel, 0)
-        for _ in range(3):
-            if (
-                rem_left <= 0
-                or (not np.isfinite(e_min))
-                or (e_ts_ref - e_min) * HARTREE_TO_KCAL_MOL >= drop_tol_kcal
-                or g_min <= flat_tol
-            ):
-                break
-            mol_try = MoleculeInput(
-                mol_ts.atomic_numbers,
-                mol_min.coords_ang + kick_step,
-                charge=mol_ts.charge,
-                uhf=mol_ts.uhf,
+    try:
+        for step_idx in range(sd_limit):
+            e_cur, f, ok, _ = oracle.evaluate_one(
+                MoleculeInput(mol_ts.atomic_numbers, pos, mol_ts.charge, mol_ts.uhf), want_forces=True
             )
-            e_try, f_try, ok_try, _ = oracle.evaluate_one(mol_try, want_forces=True)
             calls += 1
-            if ok_try and f_try is not None and np.isfinite(e_try) and e_try <= e_min + 1.0e-7:
-                mol_min, e_min, g_min, c_extra = _run_relax(mol_try, rem_left)
-                calls += c_extra
-                rem_left = max(rem_left - c_extra, 0)
+            e_fin = float(e_cur) if (e_cur is not None and np.isfinite(e_cur)) else float("nan")
+            f_finite = f is not None and bool(np.all(np.isfinite(f)))
+            if last_was_kick and prev_pos is not None and prev_f is not None:
+                kick_failed = (
+                    (not ok)
+                    or (not f_finite)
+                    or (not np.isfinite(e_fin))
+                    or (np.isfinite(prev_e) and e_fin > prev_e + 1.0e-7)
+                )
+                if kick_failed:
+                    kick_rejects += 1
+                    kick_step = kick_step * 0.5
+                    if kick_rejects >= 2:
+                        kick_active = False
+                    if step_idx == sd_limit - 1:
+                        pos = prev_pos
+                        break
+                    if kick_active:
+                        pos = prev_pos + kick_step
+                        last_was_kick = True
+                    else:
+                        max_pf = float(np.max(np.linalg.norm(prev_f, axis=1)))
+                        pos = prev_pos + prev_f * min(max_step_ang / max(max_pf, 1.0e-12), 0.8)
+                        last_was_kick = False
+                    continue
+            last_was_kick = False
+            if (not ok) or (not f_finite) or (not np.isfinite(e_fin)):
+                if prev_pos is not None:
+                    pos = prev_pos
+                break
+            assert f is not None
+            rms_f = float(np.sqrt(np.mean(f * f)))
+            e_drop_kcal = (
+                (e_ts_ref - e_fin) * HARTREE_TO_KCAL_MOL
+                if (e_ts_ref is not None and np.isfinite(e_fin))
+                else float("inf")
+            )
+            dropped_enough = bool(e_drop_kcal >= drop_tol_kcal)
+            on_ridge = bool(e_ts_ref is not None and not dropped_enough)
+            if rms_f < 2.0e-3:
+                if rms_f <= grad_rms_tol_eh_bohr:
+                    can_stop = (step_idx >= min_sd) and (
+                        dropped_enough or (rms_f <= flat_tol and step_idx >= flat_stop_step)
+                    )
+                else:
+                    # rms_f > grad_rms_tol_eh_bohr: minimum relaxer still descends; hand off directly to
+                    # preserve cached paths (post-relaxation guard rescues early stop on a flat ridge).
+                    can_stop = True
+                if can_stop:
+                    break
+            prev_pos, prev_e, prev_f = pos, e_fin, f
+            if rms_f <= grad_rms_tol_eh_bohr and on_ridge and kick_active:
+                pos = pos + kick_step
+                last_was_kick = True
             else:
-                kick_step = kick_step * 0.5
+                max_f = float(np.max(np.linalg.norm(f, axis=1)))
+                step = f * min(max_step_ang / max(max_f, 1.0e-12), 0.8)
+                pos = pos + step
+                last_was_kick = False
+
+        cur = MoleculeInput(mol_ts.atomic_numbers, pos, mol_ts.charge, mol_ts.uhf)
+        rem = max(n_steps - 8, 8)
+        mol_min, e_min, g_min, c_rel = _run_relax(cur, rem)
+        calls += c_rel
+        if e_ts_ref is not None and kick_active and np.isfinite(e_min):
+            steps_rel = _relax_steps_consumed(cur.coords_ang, mol_min.coords_ang, c_rel, rem, ep_opt)
+            rem_left = max(rem - steps_rel, 0)
+            for _ in range(3):
+                if (
+                    rem_left <= 0
+                    or (not np.isfinite(e_min))
+                    or (e_ts_ref - e_min) * HARTREE_TO_KCAL_MOL >= drop_tol_kcal
+                    or g_min <= flat_tol
+                ):
+                    break
+                mol_try = MoleculeInput(
+                    mol_ts.atomic_numbers,
+                    mol_min.coords_ang + kick_step,
+                    charge=mol_ts.charge,
+                    uhf=mol_ts.uhf,
+                )
+                e_try, f_try, ok_try, _ = oracle.evaluate_one(mol_try, want_forces=True)
+                calls += 1
+                if (
+                    ok_try
+                    and f_try is not None
+                    and bool(np.all(np.isfinite(f_try)))
+                    and np.isfinite(e_try)
+                    and e_try <= e_min + 1.0e-7
+                ):
+                    mol_cand, e_cand, g_cand, c_extra = _run_relax(mol_try, rem_left)
+                    calls += c_extra
+                    steps_extra = max(
+                        1,
+                        _relax_steps_consumed(mol_try.coords_ang, mol_cand.coords_ang, c_extra, rem_left, ep_opt),
+                    )
+                    rem_left = max(rem_left - steps_extra, 0)
+                    if (
+                        np.isfinite(e_cand)
+                        and np.isfinite(g_cand)
+                        and (
+                            e_cand < e_min - 1.0e-7
+                            or (e_cand <= e_min + 1.0e-7 and g_cand < g_min)
+                        )
+                    ):
+                        mol_min, e_min, g_min = mol_cand, e_cand, g_cand
+                    else:
+                        kick_step = kick_step * 0.5
+                else:
+                    kick_step = kick_step * 0.5
+    except OracleBudgetExceededError as exc:
+        calls_now = int(getattr(oracle, "total_calls", calls0))
+        extra_exc = int(getattr(exc, "_completed_calls", 0))
+        setattr(exc, "_completed_calls", max(calls + extra_exc, max(0, calls_now - calls0)))
+        raise
     return mol_min, e_min, g_min, calls
 
 
@@ -1831,22 +1232,26 @@ def bidirectional_endpoint_connectivity(
         endpoint_optimizer=endpoint_optimizer,
         endpoint_grad_rms_tol_eh_bohr=endpoint_grad_rms_tol_eh_bohr,
     )
-    branch_b = bidirectional_endpoint_connectivity_direction(
-        oracle,
-        mol_ts,
-        mode_cart_unit,
-        -1.0,
-        init_disp_bohr=init_disp_bohr,
-        n_steps=n_steps,
-        max_step_ang=max_step_ang,
-        grad_rms_tol_eh_bohr=grad_rms_tol_eh_bohr,
-        e_ts_eh=e_ts_eh,
-        min_steps=min_steps,
-        min_energy_drop_kcal=min_energy_drop_kcal,
-        flat_grad_rms_tol_eh_bohr=flat_grad_rms_tol_eh_bohr,
-        endpoint_optimizer=endpoint_optimizer,
-        endpoint_grad_rms_tol_eh_bohr=endpoint_grad_rms_tol_eh_bohr,
-    )
+    try:
+        branch_b = bidirectional_endpoint_connectivity_direction(
+            oracle,
+            mol_ts,
+            mode_cart_unit,
+            -1.0,
+            init_disp_bohr=init_disp_bohr,
+            n_steps=n_steps,
+            max_step_ang=max_step_ang,
+            grad_rms_tol_eh_bohr=grad_rms_tol_eh_bohr,
+            e_ts_eh=e_ts_eh,
+            min_steps=min_steps,
+            min_energy_drop_kcal=min_energy_drop_kcal,
+            flat_grad_rms_tol_eh_bohr=flat_grad_rms_tol_eh_bohr,
+            endpoint_optimizer=endpoint_optimizer,
+            endpoint_grad_rms_tol_eh_bohr=endpoint_grad_rms_tol_eh_bohr,
+        )
+    except OracleBudgetExceededError as exc:
+        setattr(exc, "_completed_calls", int(branch_a[3]) + int(getattr(exc, "_completed_calls", 0)))
+        raise
     return branch_a, branch_b
 
 
@@ -1883,14 +1288,17 @@ def certify_step_full_dft(
     """Execute hardened single-engine hybrid-DFT certification of an elementary step.
 
     Stages:
-    (1) DFT P-RFO/TRIC OptTS, (2) second-order TS curvature check (``n_imag == 1``),
+    (1) DFT P-RFO/TRIC OptTS, (2) full-space second-order TS curvature check (``n_imag == 1``;
+        truncated Lanczos ``m < d_int`` fails closed with ``curvature_unconfirmed=True``),
     (3) short damped SD + L-BFGS/TRIC ``bidirectional_endpoint_connectivity``, and
     (4) endpoint minima gradient convergence (``<= max_endpoint_grad_rms_meh``, default 1.5 mEh/bohr)
         and Hessian verification.
 
     Enforces ``r_grad_rms_meh <= 1.5``, ``p_grad_rms_meh <= 1.5``,
-    ``irc_connects_discovered_p``, ``prfo.converged``, and ``prfo.is_index1_saddle``
-    inside ``passed_full_certification``.
+    ``irc_connects_discovered_p``, ``prfo.converged``, ``prfo.is_index1_saddle``,
+    and ``not curvature_unconfirmed`` inside ``passed_full_certification``.
+    Rerouted endpoint certification (``rerouted_certified``) is tracked strictly separately
+    from original-product strict fidelity (``passed_full_certification``).
     """
     opt_mode = str(optimizer).lower().strip()
     if opt_mode not in ("prfo", "prfo_v4", "geometric_tric"):
@@ -1932,21 +1340,49 @@ def certify_step_full_dft(
             int(round(acc1["total_calls"] - acc0["total_calls"])),
         )
 
-    def _budget_fail_cert(calls_optts: int, calls_conn: int, m_ts: str) -> DFTFullCertification:
+    def _budget_fail_cert(
+        calls_optts: int,
+        calls_conn: int,
+        m_ts: str,
+        prfo: PRFOResult | None = None,
+    ) -> DFTFullCertification:
         hc, hvpc, hsec, hvpsec, chits, total_delta = _acc_deltas()
         m_cur, p_cur = _oracle_provenance(dft_oracle, track)
+        in_optts_phase = prfo is None or bool(getattr(prfo, "budget_exhausted", False))
+        if in_optts_phase:
+            eff_optts = max(int(calls_optts), max(0, int(total_delta) - int(calls_conn)))
+            eff_conn = int(calls_conn)
+        else:
+            eff_optts = int(calls_optts)
+            eff_conn = max(int(calls_conn), max(0, int(total_delta) - int(calls_optts)))
+        ts_coords_out = prfo.coords_ang.tolist() if prfo is not None else step.ts_coords_ang.tolist()
+        ts_energy_out = float(prfo.energy_eh) if prfo is not None else float("nan")
+        ts_grms_meh = float(prfo.grad_rms_eh_bohr * 1000.0) if prfo is not None else float("inf")
+        ts_gmax_meh = float(prfo.grad_max_eh_bohr * 1000.0) if prfo is not None else float("inf")
+        ts_sc_out = float(prfo.spin_contamination) if prfo is not None else float("nan")
+        init_grms_meh = (
+            float(getattr(prfo, "init_grad_rms_eh_bohr", float("nan")) * 1000.0)
+            if prfo is not None
+            else float("nan")
+        )
+        min_grms_meh = (
+            float(getattr(prfo, "min_grad_rms_eh_bohr", float("nan")) * 1000.0)
+            if prfo is not None
+            else float("nan")
+        )
+        prfo_curv_unconf = bool(getattr(prfo, "curvature_unconfirmed", False)) if prfo is not None else False
         return DFTFullCertification(
             step_id=step.step_id,
             passed_full_certification=False,
-            optts_converged=False,
-            ts_is_index1=False,
-            ts_nu1_cm1=0.0,
-            ts_nu2_cm1=0.0,
-            ts_n_imag=0,
-            ts_grad_rms_meh=float("inf"),
-            ts_grad_max_meh=float("inf"),
-            ts_energy_eh=float("nan"),
-            ts_spin_contamination=float("nan"),
+            optts_converged=bool(prfo.converged) if prfo is not None else False,
+            ts_is_index1=bool(prfo.is_index1_saddle and not prfo_curv_unconf) if prfo is not None else False,
+            ts_nu1_cm1=float(prfo.nu1_cm1) if prfo is not None else 0.0,
+            ts_nu2_cm1=float(prfo.nu2_cm1) if prfo is not None else 0.0,
+            ts_n_imag=int(prfo.n_imag) if prfo is not None else 0,
+            ts_grad_rms_meh=ts_grms_meh,
+            ts_grad_max_meh=ts_gmax_meh,
+            ts_energy_eh=ts_energy_out,
+            ts_spin_contamination=ts_sc_out,
             irc_label="budget_exhausted",
             irc_connects_discovered_r=False,
             irc_connects_discovered_p=False,
@@ -1961,12 +1397,12 @@ def certify_step_full_dft(
             dft_barrier_fwd_kcal=float("nan"),
             dft_barrier_rev_kcal=float("nan"),
             dft_reaction_energy_kcal=float("nan"),
-            ts_coords_dft_ang=step.ts_coords_ang.tolist(),
+            ts_coords_dft_ang=ts_coords_out,
             r_coords_dft_ang=step.r_coords_ang.tolist(),
             p_coords_dft_ang=step.p_coords_ang.tolist(),
-            dft_calls_optts_hess=calls_optts,
-            dft_calls_irc_minima=calls_conn,
-            total_dft_calls=max(total_delta, calls_optts + calls_conn),
+            dft_calls_optts_hess=eff_optts,
+            dft_calls_irc_minima=eff_conn,
+            total_dft_calls=max(int(total_delta), eff_optts + eff_conn),
             wall_sec=round(time.monotonic() - t0, 2),
             max_endpoint_grad_rms_meh=float(max_endpoint_grad_rms_meh),
             bidirectional_endpoint_connectivity_label="budget_exhausted",
@@ -1986,7 +1422,10 @@ def certify_step_full_dft(
             failure_reason="budget_exhausted",
             endpoint_hessians_verified=False,
             optimizer=opt_mode,
+            init_grad_rms_meh=init_grms_meh,
+            min_grad_rms_meh=min_grms_meh,
             endpoint_optimizer=ep_opt,
+            curvature_unconfirmed=prfo_curv_unconf,
         )
 
     key_r_exp, _ = canonical_graph_key(z, covalent_adjacency(z, step.r_coords_ang), charge=q, uhf=uhf)
@@ -1998,6 +1437,15 @@ def certify_step_full_dft(
     try:
         mol_ts_init = MoleculeInput(z, step.ts_coords_ang, charge=q, uhf=uhf)
         hm_req = str(hessian_method).lower().strip()
+        prfo_accepts_nu2 = _callable_accepts_kwarg(prfo_optimize_saddle, "ts_nu2_min_cm1")
+        can_use_fd_fastpath = bool(
+            opt_mode == "prfo"
+            and hm_req == "fd"
+            and hessian_fn is None
+            and seed_target_mode is None
+            and len(z) > 2
+            and (prfo_accepts_nu2 or abs(float(ts_nu2_min_cm1) - (-20.0)) <= 1.0e-12)
+        )
         if opt_mode == "geometric_tric":
             prfo, hess_method_ts = _geometric_tric_optimize_saddle(
                 dft_oracle,
@@ -2017,18 +1465,19 @@ def certify_step_full_dft(
                 ts_nu2_min_cm1=ts_nu2_min_cm1,
                 final_hessian_on_fail=bool(final_hessian_on_fail),
             )
-        elif opt_mode == "prfo" and hm_req == "fd" and hessian_fn is None and seed_target_mode is None:
-            prfo = prfo_optimize_saddle(
-                dft_oracle,
-                mol_ts_init,
-                max_steps=max_prfo_steps,
-                grad_rms_tol=1.0e-3,
-                grad_max_tol=2.5e-3,
-                trust_bohr_init=trust_init_eff,
-                recompute_hessian_every=recomp_eff,
-                eps_bohr=eps_bohr,
-                final_hessian_on_fail=bool(final_hessian_on_fail),
-            )
+        elif can_use_fd_fastpath:
+            fd_kwargs: dict[str, Any] = {
+                "max_steps": max_prfo_steps,
+                "grad_rms_tol": 1.0e-3,
+                "grad_max_tol": 2.5e-3,
+                "trust_bohr_init": trust_init_eff,
+                "recompute_hessian_every": recomp_eff,
+                "eps_bohr": eps_bohr,
+                "final_hessian_on_fail": bool(final_hessian_on_fail),
+            }
+            if prfo_accepts_nu2:
+                fd_kwargs["ts_nu2_min_cm1"] = float(ts_nu2_min_cm1)
+            prfo = prfo_optimize_saddle(dft_oracle, mol_ts_init, **fd_kwargs)
             hess_method_ts = "fd_central"
         else:
             prfo, hess_method_ts = _prfo_optimize_saddle_pluggable(
@@ -2054,25 +1503,49 @@ def certify_step_full_dft(
             )
         calls_optts = int(prfo.oracle_calls)
         if bool(getattr(prfo, "budget_exhausted", False)):
-            return _budget_fail_cert(calls_optts, calls_conn, hess_method_ts)
+            return _budget_fail_cert(calls_optts, calls_conn, hess_method_ts, prfo=prfo)
     except OracleBudgetExceededError:
-        return _budget_fail_cert(calls_optts, calls_conn, hess_method_ts)
+        return _budget_fail_cert(calls_optts, calls_conn, hess_method_ts, prfo=None)
 
-    ts_nu2_pos = bool(np.isfinite(prfo.nu2_cm1) and prfo.nu2_cm1 > 0.0)
-    if (not prfo.converged) or (not prfo.is_index1_saddle) or prfo.evecs_mw.shape[1] == 0:
-        skip_label = (
-            "not_run_non_converged"
-            if (prfo.is_index1_saddle and not prfo.converged)
-            else "not_run_non_index1"
+    masses_au = atomic_masses_au(z)
+    d_int_ts = int(
+        project_tr_rot_basis(np.asarray(prfo.coords_ang, dtype=np.float64) * BOHR_PER_ANGSTROM, masses_au).shape[1]
+    )
+    ts_hess_failed = bool(prfo.converged and len(prfo.freqs_cm1) == 0)
+    if prfo.converged and len(prfo.freqs_cm1) > 0:
+        ts_curv_unconfirmed = bool(
+            getattr(prfo, "curvature_unconfirmed", False)
+            or (not is_full_space_curvature(prfo.freqs_cm1, d_int_ts, hess_method_ts))
         )
-        fail_reason = "optts_non_converged" if (not prfo.converged) else "non_index1"
+    elif ts_hess_failed:
+        ts_curv_unconfirmed = True
+    else:
+        ts_curv_unconfirmed = bool(getattr(prfo, "curvature_unconfirmed", False))
+
+    ts_is_idx1_strict = bool(prfo.is_index1_saddle and not ts_curv_unconfirmed)
+    is_diatomic_full = bool(len(prfo.freqs_cm1) == 1 and d_int_ts == 1 and not ts_curv_unconfirmed)
+    ts_nu2_pos = bool(is_diatomic_full or (np.isfinite(prfo.nu2_cm1) and prfo.nu2_cm1 > 0.0))
+
+    if (not prfo.converged) or (not ts_is_idx1_strict) or prfo.evecs_mw.shape[1] == 0:
+        if not prfo.converged:
+            fail_reason = "optts_non_converged"
+            skip_label = "not_run_non_converged" if ts_is_idx1_strict else "not_run_non_index1"
+        elif ts_hess_failed:
+            fail_reason = "ts_hessian_failed"
+            skip_label = "not_run_curvature_unconfirmed"
+        elif ts_curv_unconfirmed:
+            fail_reason = "curvature_unconfirmed"
+            skip_label = "not_run_curvature_unconfirmed"
+        else:
+            fail_reason = "non_index1"
+            skip_label = "not_run_non_index1"
         hc, hvpc, hsec, hvpsec, chits, total_delta = _acc_deltas()
         engine_method, engine_prov = _oracle_provenance(dft_oracle, track)
         return DFTFullCertification(
             step_id=step.step_id,
             passed_full_certification=False,
             optts_converged=bool(prfo.converged),
-            ts_is_index1=bool(prfo.is_index1_saddle),
+            ts_is_index1=ts_is_idx1_strict,
             ts_nu1_cm1=float(prfo.nu1_cm1),
             ts_nu2_cm1=float(prfo.nu2_cm1),
             ts_n_imag=int(prfo.n_imag),
@@ -2123,9 +1596,9 @@ def certify_step_full_dft(
             init_grad_rms_meh=float(getattr(prfo, "init_grad_rms_eh_bohr", float("nan")) * 1000.0),
             min_grad_rms_meh=float(getattr(prfo, "min_grad_rms_eh_bohr", float("nan")) * 1000.0),
             endpoint_optimizer=ep_opt,
+            curvature_unconfirmed=ts_curv_unconfirmed,
         )
 
-    masses_au = atomic_masses_au(z)
     inv_sqrt_m3 = 1.0 / np.repeat(np.sqrt(masses_au), 3)
     v1_cart = (prfo.evecs_mw[:, 0] * inv_sqrt_m3).reshape(len(z), 3)
     v1_cart /= max(float(np.linalg.norm(v1_cart)), 1.0e-12)
@@ -2143,8 +1616,9 @@ def certify_step_full_dft(
             endpoint_grad_rms_tol_eh_bohr=endpoint_grad_rms_tol_eh_bohr,
         )
         calls_conn += int(c_a + c_b)
-    except OracleBudgetExceededError:
-        return _budget_fail_cert(calls_optts, calls_conn, hess_method_ts)
+    except OracleBudgetExceededError as exc:
+        calls_conn += int(getattr(exc, "_completed_calls", 0))
+        return _budget_fail_cert(calls_optts, calls_conn, hess_method_ts, prfo=prfo)
 
     key_a, _ = canonical_graph_key(z, covalent_adjacency(z, mol_a.coords_ang), charge=q, uhf=uhf)
     key_b, _ = canonical_graph_key(z, covalent_adjacency(z, mol_b.coords_ang), charge=q, uhf=uhf)
@@ -2181,6 +1655,10 @@ def certify_step_full_dft(
     p_nu1: float | None = None
     r_is_min: bool | None = None if (not verify_endpoint_hessians) else False
     p_is_min: bool | None = None if (not verify_endpoint_hessians) else False
+    r_curv_unconfirmed = False
+    p_curv_unconfirmed = False
+    ok_hr = False
+    ok_hp = False
     hess_method_r = ""
     hess_method_p = ""
     run_ep_hess = bool(
@@ -2216,32 +1694,56 @@ def certify_step_full_dft(
             )
             calls_conn += int(c_hp)
         except OracleBudgetExceededError:
-            return _budget_fail_cert(calls_optts, calls_conn, hess_method_ts)
+            return _budget_fail_cert(calls_optts, calls_conn, hess_method_ts, prfo=prfo)
 
         if ok_hr and len(freqs_r) > 0:
-            r_nu1 = float(freqs_r[0])
-            r_is_min = bool(r_nu1 > float(min_imag_tol_cm1))
+            d_int_r = int(
+                project_tr_rot_basis(
+                    np.asarray(mol_r_fin.coords_ang, dtype=np.float64) * BOHR_PER_ANGSTROM, masses_au
+                ).shape[1]
+            )
+            r_curv_unconfirmed = not is_full_space_curvature(freqs_r, d_int_r, hess_method_r)
+            r_nu1 = float(freqs_r[0]) if np.isfinite(freqs_r[0]) else float("nan")
+            r_is_min = bool((not r_curv_unconfirmed) and np.isfinite(r_nu1) and r_nu1 > float(min_imag_tol_cm1))
+        else:
+            r_curv_unconfirmed = True
+            r_is_min = False
         if ok_hp and len(freqs_p) > 0:
-            p_nu1 = float(freqs_p[0])
-            p_is_min = bool(p_nu1 > float(min_imag_tol_cm1))
+            d_int_p = int(
+                project_tr_rot_basis(
+                    np.asarray(mol_p_fin.coords_ang, dtype=np.float64) * BOHR_PER_ANGSTROM, masses_au
+                ).shape[1]
+            )
+            p_curv_unconfirmed = not is_full_space_curvature(freqs_p, d_int_p, hess_method_p)
+            p_nu1 = float(freqs_p[0]) if np.isfinite(freqs_p[0]) else float("nan")
+            p_is_min = bool((not p_curv_unconfirmed) and np.isfinite(p_nu1) and p_nu1 > float(min_imag_tol_cm1))
+        else:
+            p_curv_unconfirmed = True
+            p_is_min = False
 
-    r_strict = bool(r_nu1 is not None and r_nu1 > 0.0)
-    p_strict = bool(p_nu1 is not None and p_nu1 > 0.0)
+    any_curv_unconfirmed = bool(ts_curv_unconfirmed or r_curv_unconfirmed or p_curv_unconfirmed)
+    r_strict = bool((not r_curv_unconfirmed) and r_nu1 is not None and r_nu1 > 0.0)
+    p_strict = bool((not p_curv_unconfirmed) and p_nu1 is not None and p_nu1 > 0.0)
 
     bar_fwd = float((prfo.energy_eh - e_r_fin) * HARTREE_TO_KCAL_MOL)
     bar_rev = float((prfo.energy_eh - e_p_fin) * HARTREE_TO_KCAL_MOL)
     d_rxn = float((e_p_fin - e_r_fin) * HARTREE_TO_KCAL_MOL)
 
+    nu2_gate_ok = bool(is_diatomic_full or (np.isfinite(prfo.nu2_cm1) and prfo.nu2_cm1 > float(ts_nu2_min_cm1)))
     ts_ok = bool(
         prfo.converged
-        and prfo.is_index1_saddle
+        and ts_is_idx1_strict
+        and (not ts_curv_unconfirmed)
         and prfo.grad_rms_eh_bohr <= 1.0e-3
         and prfo.grad_max_eh_bohr <= 2.5e-3
-        and prfo.nu2_cm1 > float(ts_nu2_min_cm1)
+        and nu2_gate_ok
     )
-    ep_hess_ok = (not verify_endpoint_hessians) or (bool(r_is_min) and bool(p_is_min))
+    ep_hess_ok = (not verify_endpoint_hessians) or (
+        (not r_curv_unconfirmed) and (not p_curv_unconfirmed) and bool(r_is_min) and bool(p_is_min)
+    )
     passed = bool(
         ts_ok
+        and (not any_curv_unconfirmed)
         and conn_label == "one_R"
         and connects_r
         and connects_p
@@ -2256,6 +1758,7 @@ def certify_step_full_dft(
     rerouted_certified = bool(
         certify_rerouted_endpoints
         and ts_ok
+        and (not any_curv_unconfirmed)
         and conn_label == "one_R"
         and connects_r
         and (not connects_p)
@@ -2270,7 +1773,9 @@ def certify_step_full_dft(
 
     fail_reason: str | None = None
     if not passed:
-        if not ts_ok:
+        if ts_curv_unconfirmed:
+            fail_reason = "curvature_unconfirmed"
+        elif not ts_ok:
             fail_reason = "ts_gate_failed"
         elif conn_label != "one_R":
             fail_reason = f"connectivity_{conn_label}"
@@ -2282,6 +1787,8 @@ def certify_step_full_dft(
             fail_reason = "endpoint_r_grad_unconverged"
         elif not p_grad_conv:
             fail_reason = "endpoint_p_grad_unconverged"
+        elif verify_endpoint_hessians and (r_curv_unconfirmed or p_curv_unconfirmed):
+            fail_reason = "curvature_unconfirmed"
         elif verify_endpoint_hessians and (not bool(r_is_min)):
             fail_reason = "endpoint_r_not_minimum"
         elif verify_endpoint_hessians and (not bool(p_is_min)):
@@ -2295,7 +1802,7 @@ def certify_step_full_dft(
         step_id=step.step_id,
         passed_full_certification=passed,
         optts_converged=bool(prfo.converged),
-        ts_is_index1=bool(prfo.is_index1_saddle),
+        ts_is_index1=ts_is_idx1_strict,
         ts_nu1_cm1=float(prfo.nu1_cm1),
         ts_nu2_cm1=float(prfo.nu2_cm1),
         ts_n_imag=int(prfo.n_imag),
@@ -2354,10 +1861,50 @@ def certify_step_full_dft(
         uncached_dft_calls=total_delta,
         budget_exhausted=False,
         failure_reason=fail_reason,
-        endpoint_hessians_verified=bool(verify_endpoint_hessians and run_ep_hess),
+        endpoint_hessians_verified=bool(
+            verify_endpoint_hessians
+            and run_ep_hess
+            and ok_hr
+            and ok_hp
+            and (not r_curv_unconfirmed)
+            and (not p_curv_unconfirmed)
+        ),
         optimizer=opt_mode,
         init_grad_rms_meh=float(getattr(prfo, "init_grad_rms_eh_bohr", float("nan")) * 1000.0),
         min_grad_rms_meh=float(getattr(prfo, "min_grad_rms_eh_bohr", float("nan")) * 1000.0),
         rerouted_certified=rerouted_certified,
         endpoint_optimizer=ep_opt,
+        curvature_unconfirmed=any_curv_unconfirmed,
     )
+
+
+# Public aliases for promoted helpers (keeping `_`-prefixed names for backward compatibility)
+oracle_accounting_snapshot = _oracle_accounting_snapshot
+oracle_provenance = _oracle_provenance
+prfo_optimize_saddle_pluggable = _prfo_optimize_saddle_pluggable
+
+
+__all__ = [
+    "DFTFullCertification",
+    "ElementaryStep",
+    "HessianFn",
+    "_classify_saddle_curvature",
+    "_geometric_tric_optimize_saddle",
+    "_oracle_accounting_snapshot",
+    "_oracle_provenance",
+    "_prfo_optimize_saddle_pluggable",
+    "_relax_minimum_geometric_tric",
+    "assert_single_engine_no_cross_fallback",
+    "bidirectional_endpoint_connectivity",
+    "bidirectional_endpoint_connectivity_direction",
+    "certify_step_full_dft",
+    "compute_hessian_mw_for_oracle",
+    "diagonalize_cartesian_hessian_mw",
+    "geometric_tric_optimize_saddle",
+    "is_full_space_curvature",
+    "oracle_accounting_snapshot",
+    "oracle_provenance",
+    "prfo_optimize_saddle_pluggable",
+    "relax_minimum_geometric_tric",
+    "warm_started_lanczos_mw",
+]

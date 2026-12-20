@@ -27,34 +27,70 @@ AMU_TO_ELECTRON_MASS: float = 1822.888486209
 AU_TO_CM1: float = 219474.6313705
 
 Z_TO_SYMBOL: dict[int, str] = {
-    1: "H", 2: "He", 3: "Li", 4: "Be", 5: "B", 6: "C", 7: "N", 8: "O", 9: "F", 10: "Ne",
+    1: "H", 2: "He",
+    3: "Li", 4: "Be", 5: "B", 6: "C", 7: "N", 8: "O", 9: "F", 10: "Ne",
     11: "Na", 12: "Mg", 13: "Al", 14: "Si", 15: "P", 16: "S", 17: "Cl", 18: "Ar",
-    19: "K", 20: "Ca", 22: "Ti", 24: "Cr", 25: "Mn", 26: "Fe", 27: "Co", 28: "Ni",
+    19: "K", 20: "Ca", 21: "Sc", 22: "Ti", 23: "V", 24: "Cr", 25: "Mn", 26: "Fe", 27: "Co", 28: "Ni",
     29: "Cu", 30: "Zn", 31: "Ga", 32: "Ge", 33: "As", 34: "Se", 35: "Br", 36: "Kr",
-    42: "Mo", 44: "Ru", 45: "Rh", 46: "Pd", 53: "I", 77: "Ir", 78: "Pt", 79: "Au",
+    37: "Rb", 38: "Sr", 39: "Y", 40: "Zr", 41: "Nb", 42: "Mo", 43: "Tc", 44: "Ru", 45: "Rh", 46: "Pd",
+    47: "Ag", 48: "Cd", 49: "In", 50: "Sn", 51: "Sb", 52: "Te", 53: "I", 54: "Xe",
+    55: "Cs", 56: "Ba", 57: "La", 58: "Ce", 59: "Pr", 60: "Nd", 61: "Pm", 62: "Sm", 63: "Eu", 64: "Gd",
+    65: "Tb", 66: "Dy", 67: "Ho", 68: "Er", 69: "Tm", 70: "Yb", 71: "Lu",
+    72: "Hf", 73: "Ta", 74: "W", 75: "Re", 76: "Os", 77: "Ir", 78: "Pt", 79: "Au", 80: "Hg",
+    81: "Tl", 82: "Pb", 83: "Bi", 84: "Po", 85: "At", 86: "Rn",
 }
 SYMBOL_TO_Z: dict[str, int] = {sym: z for z, sym in Z_TO_SYMBOL.items()}
 
+# Atomic masses in amu for Z=1..86 (single source of truth; IUPAC standard weights / stable isotopes).
 ATOMIC_MASS_AMU: dict[int, float] = {
-    1: 1.007825, 2: 4.002602, 5: 10.811, 6: 12.0, 7: 14.003074, 8: 15.994915, 9: 18.998403,
-    11: 22.989769, 12: 24.305, 13: 26.981538, 14: 27.976927, 15: 30.973762, 16: 31.972071,
-    17: 34.968853, 26: 55.845, 27: 58.933, 28: 58.693, 29: 63.546, 30: 65.38,
-    33: 74.921595, 34: 78.971, 35: 78.918338, 44: 101.07, 45: 102.9055, 46: 106.42,
-    53: 126.90447, 77: 192.217, 78: 195.084,
+    1: 1.007825, 2: 4.002602,
+    3: 6.94, 4: 9.012183, 5: 10.811, 6: 12.0, 7: 14.003074, 8: 15.994915, 9: 18.998403, 10: 20.1797,
+    11: 22.989769, 12: 24.305, 13: 26.981538, 14: 27.976927, 15: 30.973762, 16: 31.972071, 17: 34.968853, 18: 39.948,
+    19: 39.0983, 20: 40.078, 21: 44.955908, 22: 47.867, 23: 50.9415, 24: 51.9961, 25: 54.938044, 26: 55.845,
+    27: 58.933, 28: 58.693, 29: 63.546, 30: 65.38, 31: 69.723, 32: 72.630, 33: 74.921595, 34: 78.971,
+    35: 78.918338, 36: 83.798,
+    37: 85.4678, 38: 87.62, 39: 88.90584, 40: 91.224, 41: 92.90637, 42: 95.95, 43: 98.0, 44: 101.07,
+    45: 102.9055, 46: 106.42, 47: 107.8682, 48: 112.414, 49: 114.818, 50: 118.710, 51: 121.760, 52: 127.60,
+    53: 126.90447, 54: 131.293,
+    55: 132.905452, 56: 137.327, 57: 138.90547, 58: 140.116, 59: 140.90766, 60: 144.242, 61: 145.0, 62: 150.36,
+    63: 151.964, 64: 157.25, 65: 158.92535, 66: 162.500, 67: 164.93033, 68: 167.259, 69: 168.93422, 70: 173.045,
+    71: 174.9668, 72: 178.49, 73: 180.94788, 74: 183.84, 75: 186.207, 76: 190.23, 77: 192.217, 78: 195.084,
+    79: 196.966569, 80: 200.592, 81: 204.38, 82: 207.2, 83: 208.98040, 84: 209.0, 85: 210.0, 86: 222.0,
 }
 
-# Pyykkö single-bond covalent radii (Ångström).
+# Pyykkö & Atsumi (2009) single-bond covalent radii (Ångström) for Z=1..86.
 COVALENT_RADII_ANG: dict[int, float] = {
-    1: 0.32, 3: 1.33, 4: 1.02, 5: 0.85, 6: 0.75, 7: 0.71, 8: 0.63, 9: 0.64,
-    11: 1.55, 12: 1.39, 13: 1.26, 14: 1.16, 15: 1.11, 16: 1.03, 17: 0.99,
-    26: 1.16, 27: 1.11, 28: 1.10, 29: 1.12, 30: 1.18, 33: 1.21, 34: 1.16,
-    35: 1.14, 44: 1.25, 45: 1.25, 46: 1.20, 53: 1.33, 77: 1.22, 78: 1.23,
+    1: 0.32, 2: 0.46,
+    3: 1.33, 4: 1.02, 5: 0.85, 6: 0.75, 7: 0.71, 8: 0.63, 9: 0.64, 10: 0.67,
+    11: 1.55, 12: 1.39, 13: 1.26, 14: 1.16, 15: 1.11, 16: 1.03, 17: 0.99, 18: 0.96,
+    19: 1.96, 20: 1.71, 21: 1.48, 22: 1.36, 23: 1.34, 24: 1.22, 25: 1.19, 26: 1.16,
+    27: 1.11, 28: 1.10, 29: 1.12, 30: 1.18, 31: 1.24, 32: 1.21, 33: 1.21, 34: 1.16,
+    35: 1.14, 36: 1.17,
+    37: 2.10, 38: 1.85, 39: 1.63, 40: 1.54, 41: 1.47, 42: 1.38, 43: 1.28, 44: 1.25,
+    45: 1.25, 46: 1.20, 47: 1.28, 48: 1.36, 49: 1.42, 50: 1.40, 51: 1.40, 52: 1.36,
+    53: 1.33, 54: 1.31,
+    55: 2.32, 56: 1.96, 57: 1.80, 58: 1.63, 59: 1.76, 60: 1.74, 61: 1.73, 62: 1.72,
+    63: 1.68, 64: 1.69, 65: 1.68, 66: 1.67, 67: 1.66, 68: 1.65, 69: 1.64, 70: 1.70,
+    71: 1.62, 72: 1.52, 73: 1.46, 74: 1.37, 75: 1.31, 76: 1.29, 77: 1.22, 78: 1.23,
+    79: 1.24, 80: 1.33, 81: 1.44, 82: 1.44, 83: 1.51, 84: 1.45, 85: 1.47, 86: 1.42,
 }
 
+# Neutral valence electron counts for Z=1..86 (outside closed noble-gas / d10 / f14 cores;
+# preserves exact electron-spin parity VALENCE_ELECTRONS[z] % 2 == z % 2).
 VALENCE_ELECTRONS: dict[int, int] = {
-    1: 1, 3: 1, 4: 2, 5: 3, 6: 4, 7: 5, 8: 6, 9: 7,
-    11: 1, 12: 2, 13: 3, 14: 4, 15: 5, 16: 6, 17: 7,
-    33: 5, 34: 6, 35: 7, 53: 7,
+    1: 1, 2: 2,
+    3: 1, 4: 2, 5: 3, 6: 4, 7: 5, 8: 6, 9: 7, 10: 8,
+    11: 1, 12: 2, 13: 3, 14: 4, 15: 5, 16: 6, 17: 7, 18: 8,
+    19: 1, 20: 2, 21: 3, 22: 4, 23: 5, 24: 6, 25: 7, 26: 8,
+    27: 9, 28: 10, 29: 11, 30: 12, 31: 3, 32: 4, 33: 5, 34: 6,
+    35: 7, 36: 8,
+    37: 1, 38: 2, 39: 3, 40: 4, 41: 5, 42: 6, 43: 7, 44: 8,
+    45: 9, 46: 10, 47: 11, 48: 12, 49: 3, 50: 4, 51: 5, 52: 6,
+    53: 7, 54: 8,
+    55: 1, 56: 2, 57: 3, 58: 4, 59: 5, 60: 6, 61: 7, 62: 8,
+    63: 9, 64: 10, 65: 11, 66: 12, 67: 13, 68: 14, 69: 15, 70: 16,
+    71: 3, 72: 4, 73: 5, 74: 6, 75: 7, 76: 8, 77: 9, 78: 10,
+    79: 11, 80: 12, 81: 3, 82: 4, 83: 5, 84: 6, 85: 7, 86: 8,
 }
 
 
@@ -173,43 +209,70 @@ def bond_graph_f1(adj_a: np.ndarray, adj_b: np.ndarray) -> float:
     return float(2.0 * tp / (na + nb))
 
 
+def _wl3_graph_display(z_arr: np.ndarray, a: np.ndarray) -> str:
+    """Deterministic pure-NumPy 3-round Weisfeiler-Lehman display string."""
+    n = len(z_arr)
+    colors = [f"{int(z_arr[i])}:{int(a[i].sum())}" for i in range(n)]
+    for _ in range(3):
+        next_colors = []
+        for i in range(n):
+            nbrs = sorted(colors[j] for j in range(n) if a[i, j] > 0)
+            h = hashlib.sha256(f"{colors[i]}|{','.join(nbrs)}".encode("utf-8")).hexdigest()[:12]
+            next_colors.append(h)
+        colors = next_colors
+    return "WL3:" + ",".join(sorted(colors))
+
+
+def _rdkit_graph_display(z_arr: np.ndarray, a: np.ndarray) -> str:
+    """Canonical RDKit single-bond SMILES display string."""
+    from rdkit import Chem
+
+    mol = Chem.RWMol()
+    for zi in z_arr:
+        atom = Chem.Atom(int(zi))
+        atom.SetNoImplicit(True)
+        mol.AddAtom(atom)
+    n = len(z_arr)
+    for i in range(n):
+        for j in range(i + 1, n):
+            if a[i, j] > 0:
+                mol.AddBond(i, j, Chem.BondType.SINGLE)
+    return str(Chem.MolToSmiles(mol.GetMol(), canonical=True))
+
+
 def canonical_graph_key(
     z: np.ndarray,
     adj: np.ndarray,
     *,
     charge: float = 0.0,
     uhf: int = 0,
+    backend: str = "auto",
 ) -> tuple[str, str]:
-    """Permutation-invariant canonical key and display string for a connectivity graph."""
+    """Permutation-invariant canonical key and display string for a connectivity graph.
+
+    Parameters
+    ----------
+    backend:
+        ``"auto"`` (default): use RDKit canonical SMILES when available, falling back to WL3.
+        ``"wl"``: always use deterministic RDKit-free WL3 hashing.
+        ``"rdkit"``: require RDKit canonical SMILES (fail-closed if unavailable).
+    """
+    mode = str(backend).strip().lower()
+    if mode not in ("auto", "wl", "rdkit"):
+        raise ValueError(f"Unsupported canonical_graph_key backend {backend!r}; expected 'auto', 'wl', or 'rdkit'.")
     z_arr = np.asarray(z, dtype=np.int32)
     a = (np.asarray(adj) > 0).astype(np.int8)
     np.fill_diagonal(a, 0)
-    display = ""
-    try:
-        from rdkit import Chem
 
-        mol = Chem.RWMol()
-        for zi in z_arr:
-            atom = Chem.Atom(int(zi))
-            atom.SetNoImplicit(True)
-            mol.AddAtom(atom)
-        n = len(z_arr)
-        for i in range(n):
-            for j in range(i + 1, n):
-                if a[i, j] > 0:
-                    mol.AddBond(i, j, Chem.BondType.SINGLE)
-        display = Chem.MolToSmiles(mol.GetMol(), canonical=True)
-    except Exception:
-        n = len(z_arr)
-        colors = [f"{int(z_arr[i])}:{int(a[i].sum())}" for i in range(n)]
-        for _ in range(3):
-            next_colors = []
-            for i in range(n):
-                nbrs = sorted(colors[j] for j in range(n) if a[i, j] > 0)
-                h = hashlib.sha256(f"{colors[i]}|{','.join(nbrs)}".encode("utf-8")).hexdigest()[:12]
-                next_colors.append(h)
-            colors = next_colors
-        display = "WL3:" + ",".join(sorted(colors))
+    if mode == "wl":
+        display = _wl3_graph_display(z_arr, a)
+    elif mode == "rdkit":
+        display = _rdkit_graph_display(z_arr, a)
+    else:
+        try:
+            display = _rdkit_graph_display(z_arr, a)
+        except Exception:
+            display = _wl3_graph_display(z_arr, a)
 
     raw = f"{display}|q={int(round(charge))}|uhf={int(uhf)}|n={len(z_arr)}"
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
@@ -232,6 +295,185 @@ def graph_is_same_topology(
     return key_a == key_b
 
 
+def _canonical_edge_colored_component_code(
+    z_sub: list[int],
+    edge_sub: np.ndarray,
+    *,
+    max_nodes: int = 4096,
+) -> str:
+    """Exact canonical certificate for one connected component of an edge-colored graph.
+
+    Uses color refinement (edge-typed 1-WL to stabilization) plus twin-aware McKay
+    individualization-refinement so two atom-mapped reaction graphs have the same code
+    if and only if they are isomorphic (preserving atomic numbers and all edge colors
+    ``1=unchanged, 2=broken, 3=formed``). Falls back deterministically to the strictly
+    permutation-invariant stabilized WL + shortest-path signature only if ``max_nodes``
+    is exceeded on a pathological regular graph.
+    """
+    m = len(z_sub)
+    if m == 0:
+        return "[]"
+    if m == 1:
+        return f"Z{z_sub[0]}|E()"
+
+    nbrs: list[list[tuple[int, int]]] = [
+        [(j, int(edge_sub[i, j])) for j in range(m) if edge_sub[i, j] != 0]
+        for i in range(m)
+    ]
+
+    def _compress(sigs: list[Any]) -> tuple[list[int], int]:
+        uniq = sorted(set(sigs))
+        rank = {val: idx for idx, val in enumerate(uniq)}
+        return [rank[s] for s in sigs], len(uniq)
+
+    def _refine(init_colors: list[int]) -> tuple[list[int], int]:
+        colors, n_cls = _compress(init_colors)
+        while n_cls < m:
+            sigs = [
+                (colors[i], tuple(sorted((ec, colors[j]) for j, ec in nbrs[i])))
+                for i in range(m)
+            ]
+            new_colors, new_cls = _compress(sigs)
+            if new_cls <= n_cls:
+                return new_colors, new_cls
+            colors, n_cls = new_colors, new_cls
+        return colors, n_cls
+
+    init_sigs = []
+    for i in range(m):
+        du = sum(1 for _, ec in nbrs[i] if ec == 1)
+        db = sum(1 for _, ec in nbrs[i] if ec == 2)
+        df = sum(1 for _, ec in nbrs[i] if ec == 3)
+        init_sigs.append((z_sub[i], du, db, df))
+    base_colors, base_cls = _refine(init_sigs)
+
+    nodes_left = [int(max_nodes)]
+    budget_hit = [False]
+
+    def _search(colors: list[int], n_cls: int) -> tuple[tuple[int, ...], tuple[tuple[int, int, int], ...]] | None:
+        if budget_hit[0]:
+            return None
+        cells: list[list[int]] = [[] for _ in range(n_cls)]
+        for v, c in enumerate(colors):
+            cells[c].append(v)
+
+        if n_cls == m:
+            order = [cells[c][0] for c in range(m)]
+            z_ord = tuple(z_sub[u] for u in order)
+            e_ord = tuple(
+                (a_pos, b_pos, int(edge_sub[order[a_pos], order[b_pos]]))
+                for a_pos in range(m)
+                for b_pos in range(a_pos + 1, m)
+                if edge_sub[order[a_pos], order[b_pos]] != 0
+            )
+            return z_ord, e_ord
+
+        # Canonically select the first smallest non-singleton color cell.
+        target_col = min((len(cell), col) for col, cell in enumerate(cells) if len(cell) > 1)[1]
+        cell = cells[target_col]
+        cell_set = set(cell)
+
+        # Exact structural-twin shortcut (eliminates exponential branching on symmetric H/F groups).
+        ext0 = tuple(sorted((j, ec) for j, ec in nbrs[cell[0]] if j not in cell_set))
+        int_ec = int(edge_sub[cell[0], cell[1]])
+        is_twin_cell = all(
+            tuple(sorted((j, ec) for j, ec in nbrs[u] if j not in cell_set)) == ext0
+            for u in cell[1:]
+        ) and all(
+            int(edge_sub[cell[ia], cell[ib]]) == int_ec
+            for ia in range(len(cell))
+            for ib in range(ia + 1, len(cell))
+        )
+        branch_verts = [cell[0]] if is_twin_cell else cell
+
+        best: tuple[tuple[int, ...], tuple[tuple[int, int, int], ...]] | None = None
+        for u in branch_verts:
+            if nodes_left[0] <= 0:
+                budget_hit[0] = True
+                return None
+            nodes_left[0] -= 1
+            split_colors = [
+                (2 * c if c != target_col else (2 * target_col if v == u else 2 * target_col + 1))
+                for v, c in enumerate(colors)
+            ]
+            ref_colors, ref_cls = _refine(split_colors)
+            cand = _search(ref_colors, ref_cls)
+            if budget_hit[0] or cand is None:
+                return None
+            if best is None or cand < best:
+                best = cand
+        return best
+
+    exact = _search(base_colors, base_cls)
+    if exact is not None and not budget_hit[0]:
+        z_ord, e_ord = exact
+        return f"EXACT:{z_ord}|{e_ord}"
+
+    # Strictly permutation-invariant stabilized WL + active-edge fallback if budget was exceeded.
+    wl_nodes = sorted((base_colors[i], z_sub[i]) for i in range(m))
+    wl_edges = sorted(
+        (
+            int(edge_sub[i, j]),
+            min(base_colors[i], base_colors[j]),
+            max(base_colors[i], base_colors[j]),
+        )
+        for i in range(m)
+        for j in range(i + 1, m)
+        if edge_sub[i, j] != 0
+    )
+    return f"WL:{wl_nodes}|{wl_edges}"
+
+
+def _canonical_joint_reaction_certificate(
+    z_arr: np.ndarray,
+    ar: np.ndarray,
+    ap: np.ndarray,
+) -> str:
+    """Canonical isomorphism certificate of the atom-mapped joint reaction graph ``(Z, A_R, A_P)``.
+
+    Two atom-mapped reactions ``(Z, A_R, A_P)`` and ``(Z', A_R', A_P')`` produce the same
+    certificate if and only if there is a single global atom permutation mapping
+    ``(Z, A_R, A_P)`` to ``(Z', A_R', A_P')`` (which for fixed ``A_R`` is equivalence
+    modulo reactant graph automorphism ``Aut(Z, A_R)``).
+    """
+    n = int(len(z_arr))
+    if n == 0:
+        return "EMPTY"
+    ar_sym = ar | ar.T
+    ap_sym = ap | ap.T
+    np.fill_diagonal(ar_sym, False)
+    np.fill_diagonal(ap_sym, False)
+
+    # Edge color matrix: 0=none, 1=unchanged, 2=broken (R only), 3=formed (P only).
+    edge_code = np.zeros((n, n), dtype=np.int8)
+    edge_code[ar_sym & ap_sym] = 1
+    edge_code[ar_sym & (~ap_sym)] = 2
+    edge_code[(~ar_sym) & ap_sym] = 3
+
+    # Decompose by connected components of G_R U G_P for fast independent canonicalization.
+    union_adj = edge_code != 0
+    visited = [False] * n
+    comp_codes: list[str] = []
+    for start in range(n):
+        if visited[start]:
+            continue
+        stack = [start]
+        visited[start] = True
+        comp: list[int] = []
+        while stack:
+            u = stack.pop()
+            comp.append(u)
+            for v in np.flatnonzero(union_adj[u]).tolist():
+                if not visited[v]:
+                    visited[v] = True
+                    stack.append(v)
+        z_sub = [int(z_arr[u]) for u in comp]
+        edge_sub = edge_code[np.ix_(comp, comp)]
+        comp_codes.append(_canonical_edge_colored_component_code(z_sub, edge_sub))
+    comp_codes.sort()
+    return ";".join(comp_codes)
+
+
 def canonical_channel_key(
     z: np.ndarray,
     adj_r: np.ndarray,
@@ -240,11 +482,22 @@ def canonical_channel_key(
     charge: float = 0.0,
     uhf: int = 0,
 ) -> tuple[str, str]:
-    """Canonical channel key ``canon(G_P, delta_bonds)`` for single-ended deduplication."""
+    """Canonical channel key hashing atom-mapped ``(G_R, G_P)`` site context modulo ``Aut(G_R)``.
+
+    Two channels with identical product graph ``G_P`` and identical element-pair bond edits
+    receive **distinct** keys whenever they break/form non-equivalent reactant sites (e.g.
+    terminal ``(1,2)`` vs internal ``(2,2)`` C-C cleavage in n-pentane), while channels
+    related by a reactant graph automorphism (e.g. ``(1,2)`` vs ``(4,5)`` in n-pentane) or
+    any global atom permutation receive the **exact same** key.
+    """
     z_arr = np.asarray(z, dtype=np.int32)
-    ar = np.asarray(adj_r, dtype=bool)
-    ap = np.asarray(adj_p, dtype=bool)
-    g_key, g_disp = canonical_graph_key(z_arr, ap, charge=charge, uhf=uhf)
+    ar = np.asarray(adj_r, dtype=bool).copy()
+    ap = np.asarray(adj_p, dtype=bool).copy()
+    ar = ar | ar.T
+    ap = ap | ap.T
+    np.fill_diagonal(ar, False)
+    np.fill_diagonal(ap, False)
+    _g_key, g_disp = canonical_graph_key(z_arr, ap, charge=charge, uhf=uhf)
 
     broken: list[tuple[int, int]] = []
     formed: list[tuple[int, int]] = []
@@ -258,15 +511,11 @@ def canonical_channel_key(
     broken.sort()
     formed.sort()
     delta_sig = f"B={broken}|F={formed}"
-    digest = hashlib.sha256(f"{g_key}|{delta_sig}".encode("utf-8")).hexdigest()[:16]
+    joint_cert = _canonical_joint_reaction_certificate(z_arr, ar, ap)
+    raw = f"joint={joint_cert}|q={int(round(charge))}|uhf={int(uhf)}|n={n}"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
     return f"chan_{digest}", f"{g_disp} [{delta_sig}]"
 
-
-_NEUTRAL_TARGET_VALENCE: dict[int, int] = {
-    1: 1, 3: 1, 4: 2, 5: 3, 6: 4, 7: 3, 8: 2, 9: 1,
-    11: 1, 12: 2, 13: 3, 14: 4, 15: 3, 16: 2, 17: 1,
-    33: 3, 34: 2, 35: 1, 53: 1,
-}
 
 _PAULING_ENEG: dict[int, float] = {
     1: 2.20, 3: 0.98, 4: 1.57, 5: 2.04, 6: 2.55, 7: 3.04, 8: 3.44, 9: 3.98,

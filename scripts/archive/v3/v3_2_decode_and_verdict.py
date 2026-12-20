@@ -1572,7 +1572,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def run_decode(argv: list[str] | None = None) -> int:
-    repo_root = Path(__file__).resolve().parents[1]
+    repo_root = Path(__file__).resolve().parents[3]
     ap = build_arg_parser()
     args = ap.parse_args(argv)
 

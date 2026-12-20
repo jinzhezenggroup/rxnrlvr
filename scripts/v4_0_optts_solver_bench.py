@@ -29,19 +29,18 @@ from __future__ import annotations
 import os
 
 for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
-    os.environ.setdefault(_var, "1")
+    os.environ[_var] = "1"
 
 import argparse
-import hashlib
 import itertools
 import json
 import math
 import multiprocessing as mp
 import re
 import socket
-import subprocess
 import sys
 import time
+import uuid
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
@@ -58,24 +57,44 @@ from rxnrlvr.crn.certify import (
     assert_single_engine_no_cross_fallback,
     bidirectional_endpoint_connectivity,
     compute_hessian_mw_for_oracle,
+    is_full_space_curvature,
 )
 from rxnrlvr.geometry import (
+    BOHR_PER_ANGSTROM,
     HARTREE_TO_KCAL_MOL,
     canonical_channel_key,
     canonical_graph_key,
     covalent_adjacency,
     mw_mode_to_cart,
 )
-from rxnrlvr.oracles import MoleculeInput, OracleBudgetExceededError, QuantumOracle, build_oracle
-from rxnrlvr.qct.dynamics import atomic_masses_au
+from rxnrlvr.io_utils import (
+    assert_no_blind_key_fields,
+    assert_not_mapping_key_path as _io_assert_not_mapping_key_path,
+    atomic_write_json as _io_atomic_write_json,
+    default_data_dir,
+    safe_git_sha,
+    sanitize_json_obj,
+    sha256_bytes,
+)
+from rxnrlvr.oracles import (
+    PERIODIC_TABLE_ELEMENTS,
+    HarmonicSaddleMockOracle,
+    MoleculeInput,
+    OracleBatchResult,
+    OracleBudgetExceededError,
+    OracleCapabilities,
+    QuantumOracle,
+    build_oracle,
+)
+from rxnrlvr.qct.dynamics import atomic_masses_au, project_tr_rot_basis
 from rxnrlvr.verifier.saddle import MatrixFreeSaddleVerifier
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_QUEUE_JSON = Path("/data/lhshen/rxnrlvr/runs/v3_1/blind_queue/v3_1_blind_dft_queue_anon.json")
-DEFAULT_VERDICTS_JSON = Path("/data/lhshen/rxnrlvr/runs/v3_2_gpu4pyscf/v3_2_anon_verdicts_gpu4pyscf.json")
-DEFAULT_DEV_NPZ = Path("/data/lhshen/rxnrlvr/frozen_v3/dev_hypothesis_radicals.npz")
-DEFAULT_SFT_CKPT = Path("/data/lhshen/rxnrlvr/runs/v3_1/arm_A/ckpt_final.pt")
-DEFAULT_OUT_DIR = Path("/data/lhshen/rxnrlvr/v4/solver_bench")
+DEFAULT_QUEUE_JSON = default_data_dir() / "runs" / "v3_1" / "blind_queue" / "v3_1_blind_dft_queue_anon.json"
+DEFAULT_VERDICTS_JSON = default_data_dir() / "runs" / "v3_2_gpu4pyscf" / "v3_2_anon_verdicts_gpu4pyscf.json"
+DEFAULT_DEV_NPZ = default_data_dir() / "frozen_v3" / "dev_hypothesis_radicals.npz"
+DEFAULT_SFT_CKPT = default_data_dir() / "runs" / "v3_1" / "arm_A" / "ckpt_final.pt"
+DEFAULT_OUT_DIR = default_data_dir() / "v4" / "solver_bench"
 
 BLIND_QUEUE_SCHEMA = "blind-quantum-audit-queue/v1"
 FORBIDDEN_NAME_TOKENS: tuple[str, ...] = ("mapping_key", "arm_mapping")
@@ -116,79 +135,43 @@ def utc_now_iso() -> str:
 
 
 def _git_sha(repo_root: Path) -> str:
-    try:
-        out = subprocess.check_output(
-            ["git", "-C", str(repo_root), "rev-parse", "--short=12", "HEAD"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=3,
-        ).strip()
-        return out or "unknown"
-    except Exception:
-        return "unknown"
-
-
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+    return safe_git_sha(repo_root)
 
 
 def json_sanitize(obj: Any) -> Any:
-    if isinstance(obj, dict):
-        return {str(k): json_sanitize(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [json_sanitize(v) for v in obj]
-    if isinstance(obj, np.ndarray):
-        return json_sanitize(obj.tolist())
-    if isinstance(obj, (np.bool_, bool)):
-        return bool(obj)
-    if isinstance(obj, (np.floating, float)):
-        fv = float(obj)
-        return fv if math.isfinite(fv) else None
-    if isinstance(obj, (np.integer, int)):
-        return int(obj)
-    if isinstance(obj, Path):
-        return str(obj)
-    return obj
+    return sanitize_json_obj(obj)
 
 
-def atomic_write_json(path: Path, payload: Any) -> str:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    raw = (json.dumps(json_sanitize(payload), indent=2, allow_nan=False) + "\n").encode("utf-8")
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    with tmp.open("wb") as fh:
-        fh.write(raw)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
-    return sha256_bytes(raw)
+def atomic_write_json(path: Path, payload: Any, *, write_sha256: bool = False) -> str:
+    return _io_atomic_write_json(path, payload, write_sha256=write_sha256)
 
 
 def write_sha256_sidecar(target_path: Path, digest: str) -> Path:
     sidecar = Path(f"{target_path}.sha256")
-    tmp = sidecar.with_name(f".{sidecar.name}.tmp.{os.getpid()}")
-    with tmp.open("wb") as fh:
-        fh.write(f"{digest}  {target_path.name}\n".encode("utf-8"))
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, sidecar)
+    tmp = sidecar.with_name(f".{sidecar.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:12]}")
+    try:
+        with tmp.open("wb") as fh:
+            fh.write(f"{digest}  {target_path.name}\n".encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, sidecar)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return sidecar
 
 
 def assert_not_mapping_key_path(path: Path) -> None:
-    names = [path.name.lower()]
+    _io_assert_not_mapping_key_path(Path(path.name), context="v4_0_optts_solver_bench")
     try:
-        rname = path.resolve().name.lower()
-        if rname not in names:
-            names.append(rname)
+        rname = path.resolve().name
+        if rname != path.name:
+            _io_assert_not_mapping_key_path(Path(rname), context="v4_0_optts_solver_bench")
     except OSError:
         pass
-    for nm in names:
-        for tok in FORBIDDEN_NAME_TOKENS:
-            if tok in nm:
-                raise ValueError(
-                    f"Refusing to open forbidden mapping-key file {path!s} (matched {tok!r}). "
-                    "v4_0_optts_solver_bench may only read anonymous queue/verdict artifacts."
-                )
 
 
 def load_anon_queue(queue_path: Path) -> tuple[dict[str, dict[str, Any]], str]:
@@ -205,6 +188,7 @@ def load_anon_queue(queue_path: Path) -> tuple[dict[str, dict[str, Any]], str]:
     bad_top = sorted(FORBIDDEN_TOP_KEYS.intersection(data.keys()))
     if bad_top:
         raise ValueError(f"Refusing queue containing forbidden mapping-key fields: {bad_top}")
+    assert_no_blind_key_fields(data, context=str(queue_path))
     cands = data.get("candidates")
     if not isinstance(cands, list):
         raise ValueError("Queue JSON missing 'candidates' list")
@@ -240,6 +224,7 @@ def load_anon_verdicts(verdicts_path: Path) -> tuple[dict[str, Any], dict[str, d
     bad_top = sorted(FORBIDDEN_TOP_KEYS.intersection(data.keys()))
     if bad_top:
         raise ValueError(f"Refusing verdicts containing forbidden fields: {bad_top}")
+    assert_no_blind_key_fields(data, context=str(verdicts_path))
     rows = data.get("verdicts")
     if not isinstance(rows, list):
         raise ValueError("Verdicts JSON missing 'verdicts' list")
@@ -500,9 +485,10 @@ def _run_one_dft_replay(
         return payload
 
     mol_ts_init = MoleculeInput(z, ts_ang, charge=q, uhf=uhf)
+    hess_method_ts = "analytic"
     try:
         if solver == "geometric_tric":
-            prfo, _ = _geometric_tric_optimize_saddle(
+            prfo, hess_method_ts = _geometric_tric_optimize_saddle(
                 oracle,
                 mol_ts_init,
                 hessian_method="analytic",
@@ -517,7 +503,7 @@ def _run_one_dft_replay(
                 final_hessian_on_fail=bool(final_hessian_on_fail),
             )
         elif solver == "prfo_v4":
-            prfo, _ = _prfo_optimize_saddle_pluggable(
+            prfo, hess_method_ts = _prfo_optimize_saddle_pluggable(
                 oracle,
                 mol_ts_init,
                 hessian_method="analytic",
@@ -539,7 +525,7 @@ def _run_one_dft_replay(
                 seed_target_mode=bool(seed_target_mode),
             )
         elif solver == "prfo":
-            prfo, _ = _prfo_optimize_saddle_pluggable(
+            prfo, hess_method_ts = _prfo_optimize_saddle_pluggable(
                 oracle,
                 mol_ts_init,
                 hessian_method="analytic",
@@ -572,6 +558,7 @@ def _run_one_dft_replay(
                 "budget_exhausted": True,
                 "optts_converged": False,
                 "ts_is_index1": False,
+                "curvature_unconfirmed": False,
                 "is_one_R": False,
                 "connects_p": False,
                 "failure_reason": "budget_exhausted",
@@ -591,17 +578,36 @@ def _run_one_dft_replay(
     fin_g_meh = float(prfo.grad_rms_eh_bohr) * 1000.0
     fin_gmax_meh = float(prfo.grad_max_eh_bohr) * 1000.0
 
+    masses_au = atomic_masses_au(z)
+    d_int_ts = int(
+        project_tr_rot_basis(
+            np.asarray(prfo.coords_ang, dtype=np.float64) * BOHR_PER_ANGSTROM,
+            masses_au,
+        ).shape[1]
+    )
+    if prfo.converged and len(prfo.freqs_cm1) > 0:
+        ts_curv_unconfirmed = bool(
+            getattr(prfo, "curvature_unconfirmed", False)
+            or (not is_full_space_curvature(prfo.freqs_cm1, d_int_ts, hess_method_ts))
+        )
+    else:
+        ts_curv_unconfirmed = bool(getattr(prfo, "curvature_unconfirmed", False))
+
+    ts_is_idx1_strict = bool(prfo.is_index1_saddle and not ts_curv_unconfirmed)
+    is_diatomic_full = bool(len(prfo.freqs_cm1) == 1 and d_int_ts == 1 and not ts_curv_unconfirmed)
+    nu2_ok = bool(is_diatomic_full or (np.isfinite(prfo.nu2_cm1) and prfo.nu2_cm1 > STRICT_TS_NU2_MIN_CM1))
+
     ts_ok = bool(
         prfo.converged
-        and prfo.is_index1_saddle
+        and ts_is_idx1_strict
+        and (not ts_curv_unconfirmed)
         and np.isfinite(prfo.grad_rms_eh_bohr)
         and prfo.grad_rms_eh_bohr <= STRICT_TS_GRAD_RMS_EH_BOHR
         and np.isfinite(prfo.grad_max_eh_bohr)
         and prfo.grad_max_eh_bohr <= STRICT_TS_GRAD_MAX_EH_BOHR
         and np.isfinite(prfo.nu1_cm1)
         and prfo.nu1_cm1 < STRICT_TS_NU1_MAX_CM1
-        and np.isfinite(prfo.nu2_cm1)
-        and prfo.nu2_cm1 > STRICT_TS_NU2_MIN_CM1
+        and nu2_ok
         and prfo.evecs_mw.ndim == 2
         and prfo.evecs_mw.shape[1] > 0
     )
@@ -610,10 +616,19 @@ def _run_one_dft_replay(
             reason = "scf_fail"
         elif not prfo.converged:
             reason = "optts_non_converged"
+        elif not (
+            np.isfinite(prfo.grad_rms_eh_bohr)
+            and prfo.grad_rms_eh_bohr <= STRICT_TS_GRAD_RMS_EH_BOHR
+            and np.isfinite(prfo.grad_max_eh_bohr)
+            and prfo.grad_max_eh_bohr <= STRICT_TS_GRAD_MAX_EH_BOHR
+        ):
+            reason = "ts_grad_above_tol"
         elif not (np.isfinite(prfo.nu1_cm1) and prfo.nu1_cm1 < STRICT_TS_NU1_MAX_CM1):
             reason = "ts_nu1_above_tol"
-        elif not (np.isfinite(prfo.nu2_cm1) and prfo.nu2_cm1 > STRICT_TS_NU2_MIN_CM1):
+        elif not nu2_ok:
             reason = "ts_nu2_not_positive"
+        elif ts_curv_unconfirmed:
+            reason = "curvature_unconfirmed"
         else:
             reason = "non_index1"
         return _finish(
@@ -622,7 +637,8 @@ def _run_one_dft_replay(
                 "rerouted_certified": False,
                 "budget_exhausted": False,
                 "optts_converged": bool(prfo.converged),
-                "ts_is_index1": bool(prfo.is_index1_saddle),
+                "ts_is_index1": bool(ts_is_idx1_strict),
+                "curvature_unconfirmed": bool(ts_curv_unconfirmed),
                 "is_one_R": False,
                 "connects_p": False,
                 "failure_reason": reason,
@@ -637,7 +653,6 @@ def _run_one_dft_replay(
             }
         )
 
-    masses_au = atomic_masses_au(z)
     v1_cart = mw_mode_to_cart(
         prfo.evecs_mw[:, 0].reshape(n, 3),
         np.asarray(prfo.coords_ang, dtype=np.float64),
@@ -715,24 +730,40 @@ def _run_one_dft_replay(
     p_grad_conv = bool(np.isfinite(g_p_meh) and g_p_meh <= STRICT_ENDPOINT_GRAD_RMS_MEH)
     r_is_min = False
     p_is_min = False
+    r_curv_unconfirmed = False
+    p_curv_unconfirmed = False
     r_nu1: float | None = None
     p_nu1: float | None = None
 
     if conn_label == "one_R" and r_grad_conv and p_grad_conv and (connects_p or certify_rerouted_endpoints):
         try:
-            _, _, _, fr, ok_r, _, _, _ = compute_hessian_mw_for_oracle(
+            _, _, _, fr, ok_r, _, hm_r, _ = compute_hessian_mw_for_oracle(
                 oracle, mol_r_f, hessian_method="analytic", grid_response=bool(grid_response)
             )
             if ok_r and len(fr) > 0:
+                d_int_r = int(
+                    project_tr_rot_basis(
+                        np.asarray(mol_r_f.coords_ang, dtype=np.float64) * BOHR_PER_ANGSTROM,
+                        masses_au,
+                    ).shape[1]
+                )
+                r_curv_unconfirmed = not is_full_space_curvature(fr, d_int_r, hm_r)
                 r_nu1 = float(fr[0])
-                r_is_min = bool(np.isfinite(r_nu1) and r_nu1 > STRICT_MIN_IMAG_TOL_CM1)
+                r_is_min = bool((not r_curv_unconfirmed) and np.isfinite(r_nu1) and r_nu1 > STRICT_MIN_IMAG_TOL_CM1)
             if r_is_min:
-                _, _, _, fp, ok_p, _, _, _ = compute_hessian_mw_for_oracle(
+                _, _, _, fp, ok_p, _, hm_p, _ = compute_hessian_mw_for_oracle(
                     oracle, mol_p_f, hessian_method="analytic", grid_response=bool(grid_response)
                 )
                 if ok_p and len(fp) > 0:
+                    d_int_p = int(
+                        project_tr_rot_basis(
+                            np.asarray(mol_p_f.coords_ang, dtype=np.float64) * BOHR_PER_ANGSTROM,
+                            masses_au,
+                        ).shape[1]
+                    )
+                    p_curv_unconfirmed = not is_full_space_curvature(fp, d_int_p, hm_p)
                     p_nu1 = float(fp[0])
-                    p_is_min = bool(np.isfinite(p_nu1) and p_nu1 > STRICT_MIN_IMAG_TOL_CM1)
+                    p_is_min = bool((not p_curv_unconfirmed) and np.isfinite(p_nu1) and p_nu1 > STRICT_MIN_IMAG_TOL_CM1)
         except OracleBudgetExceededError:
             return _finish(
                 {
@@ -741,6 +772,7 @@ def _run_one_dft_replay(
                     "budget_exhausted": True,
                     "optts_converged": True,
                     "ts_is_index1": True,
+                    "curvature_unconfirmed": bool(ts_curv_unconfirmed or r_curv_unconfirmed or p_curv_unconfirmed),
                     "is_one_R": True,
                     "connects_p": connects_p,
                     "failure_reason": "budget_exhausted",
@@ -755,10 +787,12 @@ def _run_one_dft_replay(
                 }
             )
 
+    any_curv_unconfirmed = bool(ts_curv_unconfirmed or r_curv_unconfirmed or p_curv_unconfirmed)
     bar_fwd = float((prfo.energy_eh - e_r_f) * HARTREE_TO_KCAL_MOL)
     bar_rev = float((prfo.energy_eh - e_p_f) * HARTREE_TO_KCAL_MOL)
     passed = bool(
-        conn_label == "one_R"
+        (not any_curv_unconfirmed)
+        and conn_label == "one_R"
         and connects_p
         and r_grad_conv
         and p_grad_conv
@@ -771,6 +805,7 @@ def _run_one_dft_replay(
     )
     rerouted_cert = bool(
         certify_rerouted_endpoints
+        and (not any_curv_unconfirmed)
         and conn_label == "one_R"
         and (not connects_p)
         and r_grad_conv
@@ -794,10 +829,16 @@ def _run_one_dft_replay(
             reason = "endpoint_r_grad_unconverged"
         elif not p_grad_conv:
             reason = "endpoint_p_grad_unconverged"
+        elif r_curv_unconfirmed and (r_nu1 is not None and np.isfinite(r_nu1) and r_nu1 > STRICT_MIN_IMAG_TOL_CM1):
+            reason = "curvature_unconfirmed"
         elif not r_is_min:
             reason = "endpoint_r_not_minimum"
+        elif p_curv_unconfirmed and (p_nu1 is not None and np.isfinite(p_nu1) and p_nu1 > STRICT_MIN_IMAG_TOL_CM1):
+            reason = "curvature_unconfirmed"
         elif not p_is_min:
             reason = "endpoint_p_not_minimum"
+        elif any_curv_unconfirmed:
+            reason = "curvature_unconfirmed"
         else:
             reason = "non_positive_barrier"
 
@@ -808,6 +849,7 @@ def _run_one_dft_replay(
             "budget_exhausted": False,
             "optts_converged": True,
             "ts_is_index1": True,
+            "curvature_unconfirmed": any_curv_unconfirmed,
             "is_one_R": bool(conn_label == "one_R"),
             "connects_p": bool(connects_p),
             "failure_reason": reason,
@@ -830,7 +872,13 @@ def _run_one_dft_replay(
 
 
 def _cached_v3_row(
-    v: dict[str, Any], cand: dict[str, Any], *, group: str, bin_label: str, density_fit: bool
+    v: dict[str, Any],
+    cand: dict[str, Any],
+    *,
+    group: str,
+    bin_label: str,
+    density_fit: bool,
+    endpoint_optimizer: str = "lbfgs",
 ) -> dict[str, Any]:
     gfn2_g = cand.get("gfn2_grad_rms_eh_bohr")
     gfn2_g_meh = float(gfn2_g) * 1000.0 if (gfn2_g is not None and math.isfinite(float(gfn2_g))) else None
@@ -845,7 +893,7 @@ def _cached_v3_row(
         "group": group,
         "bin": bin_label,
         "solver": "prfo",
-        "endpoint_optimizer": "lbfgs",
+        "endpoint_optimizer": str(endpoint_optimizer).lower().strip(),
         "density_fit": bool(density_fit),
         "reused_cached_verdict": True,
         "gfn2_grad_rms_meh": gfn2_g_meh,
@@ -915,6 +963,158 @@ def _aggregate_solver_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _make_replay_resume_fingerprint(args: argparse.Namespace) -> dict[str, Any]:
+    """Build strict protocol fingerprint for ``--resume`` validation in ``dft_replay``."""
+    return {
+        "density_fit": bool(args.density_fit),
+        "endpoint_optimizer": str(args.endpoint_optimizer).lower().strip(),
+        "max_prfo_steps": int(args.max_prfo_steps),
+        "connectivity_steps": int(args.connectivity_steps),
+        "xc": str(args.xc).lower().strip(),
+        "basis": str(args.basis).lower().strip(),
+        "grid_level": int(args.grid_level),
+        "grid_response": bool(args.grid_response),
+        "seed_target_mode": bool(args.seed_target_mode),
+        "final_hessian_on_fail": bool(args.final_hessian_on_fail),
+        "certify_rerouted_endpoints": bool(args.certify_rerouted_endpoints),
+    }
+
+
+def _truncate_and_fsync(path: Path, size: int) -> None:
+    with path.open("r+b") as fh:
+        fh.truncate(int(size))
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _load_replay_resume_progress(
+    progress_jsonl: Path,
+    resume_fp: dict[str, Any],
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Fail-closed crash-safe loader for ``dft_replay`` resume JSONL verifying full protocol fingerprint."""
+    completed: dict[tuple[str, str], dict[str, Any]] = {}
+    if not progress_jsonl.is_file():
+        return completed
+    raw_bytes = progress_jsonl.read_bytes()
+    if not raw_bytes.strip():
+        if raw_bytes:
+            _truncate_and_fsync(progress_jsonl, 0)
+        return completed
+
+    raw_lines = raw_bytes.splitlines(keepends=True)
+    valid_end = 0
+    last_had_newline = True
+    for line_no, raw_line in enumerate(raw_lines, start=1):
+        if not raw_line.strip():
+            valid_end += len(raw_line)
+            last_had_newline = raw_line.endswith(b"\n")
+            continue
+        try:
+            row = json.loads(raw_line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            if line_no == len(raw_lines):
+                print(
+                    f"[WARN] Truncating partial trailing line {line_no} in {progress_jsonl} "
+                    f"(to {valid_end} bytes): {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                _truncate_and_fsync(progress_jsonl, valid_end)
+                break
+            raise ValueError(f"Corrupt JSONL line {line_no} in {progress_jsonl}: {exc}") from exc
+        valid_end += len(raw_line)
+        last_had_newline = raw_line.endswith(b"\n")
+        if not isinstance(row, dict) or "solver" not in row or "candidate_uuid" not in row:
+            continue
+        is_cached_prfo = bool(row.get("solver") == "prfo" and row.get("reused_cached_verdict"))
+        if is_cached_prfo:
+            if bool(row.get("density_fit", False)) != bool(resume_fp["density_fit"]):
+                raise ValueError(
+                    f"Resume progress {progress_jsonl}:{line_no} density_fit mismatch on cached prfo row "
+                    f"(found {row.get('density_fit')!r} != expected {resume_fp['density_fit']!r}). "
+                    "Pass without --resume or use a fresh --out-dir."
+                )
+            cached_ep = str(row.get("endpoint_optimizer") or "lbfgs").lower().strip()
+            if cached_ep != str(resume_fp["endpoint_optimizer"]):
+                raise ValueError(
+                    f"Resume progress {progress_jsonl}:{line_no} endpoint_optimizer mismatch on cached prfo row "
+                    f"(found {cached_ep!r} != expected {resume_fp['endpoint_optimizer']!r}). "
+                    "Pass without --resume or use a fresh --out-dir."
+                )
+        else:
+            row_fp = row.get("resume_fingerprint")
+            if not isinstance(row_fp, dict):
+                raise ValueError(
+                    f"Resume progress {progress_jsonl}:{line_no} is missing 'resume_fingerprint'; "
+                    "refusing to mix unverified DFT replay rows on --resume."
+                )
+            if row_fp != resume_fp:
+                diff = {
+                    k: {"expected": resume_fp.get(k), "found": row_fp.get(k)}
+                    for k in sorted(set(resume_fp) | set(row_fp))
+                    if resume_fp.get(k) != row_fp.get(k)
+                }
+                raise ValueError(
+                    f"Resume progress {progress_jsonl}:{line_no} fingerprint mismatch "
+                    f"(refusing to mix incompatible DFT replay rows): {diff}. "
+                    "Pass without --resume or use a fresh --out-dir."
+                )
+        if not bool(row.get("budget_exhausted", False)):
+            completed[(str(row["solver"]), str(row["candidate_uuid"]))] = row
+
+    if valid_end > 0 and not last_had_newline:
+        with progress_jsonl.open("ab") as fh:
+            fh.write(b"\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+    return completed
+
+
+def _validate_cached_v3_protocol(
+    archived_fp: dict[str, Any],
+    args: argparse.Namespace,
+    *,
+    ep_opt_mode: str,
+) -> str:
+    """Fail-closed check ensuring cached v3 ``prfo`` verdicts match requested DFT protocol."""
+    archived_df = bool(archived_fp.get("density_fit", False))
+    if bool(args.density_fit) != archived_df:
+        raise ValueError(
+            f"Refusing to mix --density-fit={bool(args.density_fit)} with archived v3 verdicts "
+            f"(density_fit={archived_df}). Pass --no-reuse-cached-prfo to re-run prfo cleanly "
+            "or match density_fit=False."
+        )
+    archived_ep = str(archived_fp.get("endpoint_optimizer") or "lbfgs").lower().strip()
+    if ep_opt_mode != archived_ep:
+        raise ValueError(
+            f"Refusing to mix --endpoint-optimizer={ep_opt_mode!r} with archived v3 prfo verdicts "
+            f"(endpoint_optimizer={archived_ep!r}). Pass --no-reuse-cached-prfo to re-run prfo cleanly."
+        )
+    mismatches: dict[str, dict[str, Any]] = {}
+    req_method = f"{args.xc}/{args.basis}".lower().strip()
+    if archived_fp.get("method"):
+        arch_m = str(archived_fp["method"]).lower().strip()
+        if arch_m != req_method:
+            mismatches["method"] = {"expected": req_method, "archived": arch_m}
+    if archived_fp.get("basis"):
+        arch_b = str(archived_fp["basis"]).lower().strip()
+        if arch_b != str(args.basis).lower().strip():
+            mismatches["basis"] = {"expected": str(args.basis).lower().strip(), "archived": arch_b}
+    if archived_fp.get("grid_level") is not None and int(archived_fp["grid_level"]) != int(args.grid_level):
+        mismatches["grid_level"] = {"expected": int(args.grid_level), "archived": int(archived_fp["grid_level"])}
+    if archived_fp.get("grid_response") is not None and bool(archived_fp["grid_response"]) != bool(args.grid_response):
+        mismatches["grid_response"] = {
+            "expected": bool(args.grid_response),
+            "archived": bool(archived_fp["grid_response"]),
+        }
+    if mismatches:
+        raise ValueError(
+            f"Refusing to reuse archived v3 prfo verdicts with mismatched DFT protocol: {mismatches}. "
+            "Pass --no-reuse-cached-prfo to re-run prfo cleanly."
+        )
+    return archived_ep
+
+
 def run_dft_replay(args: argparse.Namespace) -> int:
     solvers = [s.strip() for s in str(args.solvers).split(",") if s.strip()]
     for s in solvers:
@@ -923,17 +1123,20 @@ def run_dft_replay(args: argparse.Namespace) -> int:
     if not solvers:
         raise ValueError("--solvers must specify at least one solver")
 
+    ep_opt_mode = str(args.endpoint_optimizer).lower().strip()
+    if ep_opt_mode not in ("lbfgs", "geometric_tric"):
+        raise ValueError(
+            f"Unknown --endpoint-optimizer {args.endpoint_optimizer!r}; expected 'lbfgs' or 'geometric_tric'."
+        )
+
     queue_by_uuid, q_sha = load_anon_queue(args.queue_json)
     v_meta, verdicts_by_uuid, v_sha = load_anon_verdicts(args.verdicts_json)
     archived_fp = v_meta.get("resume_fingerprint", {})
     archived_df = bool(archived_fp.get("density_fit", False))
     archived_max_prfo_steps = archived_fp.get("max_prfo_steps")
-    if bool(args.density_fit) != archived_df and bool(args.reuse_cached_prfo) and ("prfo" in solvers):
-        raise ValueError(
-            f"Refusing to mix --density-fit={bool(args.density_fit)} with archived v3 verdicts "
-            f"(density_fit={archived_df}). Pass --no-reuse-cached-prfo to re-run prfo cleanly "
-            "or match density_fit=False."
-        )
+    archived_ep = str(archived_fp.get("endpoint_optimizer") or "lbfgs").lower().strip()
+    if bool(args.reuse_cached_prfo) and ("prfo" in solvers):
+        archived_ep = _validate_cached_v3_protocol(archived_fp, args, ep_opt_mode=ep_opt_mode)
 
     selected = select_replay_candidates(
         verdicts_by_uuid,
@@ -944,15 +1147,11 @@ def run_dft_replay(args: argparse.Namespace) -> int:
     )
     out_dir = Path(args.out_dir)
     df_tag = "df" if bool(args.density_fit) else "nodf"
-    ep_opt_mode = str(args.endpoint_optimizer).lower().strip()
-    if ep_opt_mode not in ("lbfgs", "geometric_tric"):
-        raise ValueError(
-            f"Unknown --endpoint-optimizer {args.endpoint_optimizer!r}; expected 'lbfgs' or 'geometric_tric'."
-        )
     ep_suffix = "" if ep_opt_mode == "lbfgs" else f"_{ep_opt_mode}"
     cache_dir: Path | None = None
     if not bool(args.no_cache):
         cache_dir = Path(args.cache_dir) if args.cache_dir is not None else (out_dir / f"cache_gpu4pyscf_{df_tag}")
+    resume_fp = _make_replay_resume_fingerprint(args)
 
     plan = {
         "schema": "rxnrlvr-v4-0-dft-replay/v1",
@@ -979,6 +1178,7 @@ def run_dft_replay(args: argparse.Namespace) -> int:
         "grid_response": bool(args.grid_response),
         "density_fit": bool(args.density_fit),
         "archived_density_fit": archived_df,
+        "resume_fingerprint": resume_fp,
         "cache_dir": str(cache_dir) if cache_dir else None,
         "out_dir": str(out_dir),
         "max_calls": int(args.max_calls),
@@ -989,21 +1189,12 @@ def run_dft_replay(args: argparse.Namespace) -> int:
 
     out_dir.mkdir(parents=True, exist_ok=True)
     progress_jsonl = out_dir / f"dft_replay_progress_{df_tag}{ep_suffix}.jsonl"
-    completed: dict[tuple[str, str], dict[str, Any]] = {}
     if bool(args.resume) and progress_jsonl.is_file():
-        for line in progress_jsonl.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            if bool(row.get("density_fit", False)) != bool(args.density_fit):
-                continue
-            row_ep_opt = str(row.get("endpoint_optimizer", "lbfgs")).lower().strip()
-            if row_ep_opt != ep_opt_mode and not (row.get("solver") == "prfo" and row.get("reused_cached_verdict")):
-                continue
-            if not bool(row.get("budget_exhausted", False)):
-                completed[(str(row["solver"]), str(row["candidate_uuid"]))] = row
-    elif progress_jsonl.is_file() and not bool(args.resume):
-        progress_jsonl.unlink()
+        completed = _load_replay_resume_progress(progress_jsonl, resume_fp)
+    else:
+        completed = {}
+        if progress_jsonl.is_file() and not bool(args.resume):
+            progress_jsonl.unlink()
 
     need_oracle = any(
         (s != "prfo" or not bool(args.reuse_cached_prfo))
@@ -1047,6 +1238,7 @@ def run_dft_replay(args: argparse.Namespace) -> int:
                         group=item["group"],
                         bin_label=item["bin"],
                         density_fit=bool(args.density_fit),
+                        endpoint_optimizer=archived_ep,
                     )
                     with progress_jsonl.open("a", encoding="utf-8") as fh:
                         fh.write(json.dumps(json_sanitize(row), allow_nan=False) + "\n")
@@ -1067,6 +1259,7 @@ def run_dft_replay(args: argparse.Namespace) -> int:
                         density_fit=bool(args.density_fit),
                         endpoint_optimizer=ep_opt_mode,
                     )
+                    row["resume_fingerprint"] = resume_fp
                     with progress_jsonl.open("a", encoding="utf-8") as fh:
                         fh.write(json.dumps(json_sanitize(row), allow_nan=False) + "\n")
                     print(
@@ -1110,8 +1303,7 @@ def run_dft_replay(args: argparse.Namespace) -> int:
         "rows": all_rows,
     }
     out_json = out_dir / f"v4_0_dft_replay_summary_{df_tag}{ep_suffix}.json"
-    digest = atomic_write_json(out_json, summary)
-    write_sha256_sidecar(out_json, digest)
+    digest = atomic_write_json(out_json, summary, write_sha256=True)
     print(f"\n=== [V4-0 DFT REPLAY DONE] -> {out_json} (sha256={digest[:12]}) ===", flush=True)
     for s in solvers:
         st = by_solver_nc[s]
@@ -1246,15 +1438,112 @@ def compute_channel_merge_split(
     }
 
 
+class ReactantOnlyMultiMockOracle(QuantumOracle):
+    """Lightweight E(3)-invariant analytical double-well mock oracle built strictly from reactant R."""
+
+    name = "v4_0_mock"
+    capabilities = OracleCapabilities(
+        name="v4_0_mock",
+        supported_elements=PERIODIC_TABLE_ELEMENTS,
+        supports_open_shell=True,
+        supports_charged=True,
+        supports_electronic_features=False,
+        variational_forces=True,
+        fd_verified_max_err_eh_bohr=1.0e-7,
+        is_non_circular_auditor=False,
+        engine_track="mock",
+    )
+
+    def __init__(self, reference_reactants: list[tuple[np.ndarray, np.ndarray]] | None = None) -> None:
+        self._wells: dict[tuple[int, tuple[int, ...]], HarmonicSaddleMockOracle] = {}
+        self.total_calls: int = 0
+        for z, r_coords in reference_reactants or []:
+            self._register_reactant(z, r_coords)
+
+    def _register_reactant(self, z: np.ndarray, r_coords: np.ndarray) -> HarmonicSaddleMockOracle:
+        z_arr = np.asarray(z, dtype=np.int32)
+        key = (int(len(z_arr)), tuple(int(v) for v in z_arr.tolist()))
+        if key in self._wells:
+            return self._wells[key]
+        r_c = np.asarray(r_coords, dtype=np.float64).copy()
+        r_c -= r_c.mean(axis=0, keepdims=True)
+        adj = covalent_adjacency(z_arr, r_c)
+        n = len(z_arr)
+        p_c = r_c.copy()
+        bond_pair: tuple[int, int] | None = None
+        for i in range(n):
+            for j in range(i + 1, n):
+                if adj[i, j]:
+                    bond_pair = (i, j)
+                    break
+            if bond_pair is not None:
+                break
+        if bond_pair is not None:
+            i, j = bond_pair
+            vec = r_c[j] - r_c[i]
+            nrm = float(np.linalg.norm(vec))
+            u = vec / nrm if nrm > 1.0e-6 else np.array([1.0, 0.0, 0.0])
+            p_c[j] += 1.45 * u
+        elif n >= 2:
+            p_c[1, 0] += 1.45
+        p_c -= p_c.mean(axis=0, keepdims=True)
+        ts_c = 0.5 * (r_c + p_c)
+        ts_c -= ts_c.mean(axis=0, keepdims=True)
+        well = HarmonicSaddleMockOracle(r_c, ts_c, p_c)
+        self._wells[key] = well
+        return well
+
+    def evaluate_batch(
+        self,
+        molecules: list[MoleculeInput],
+        *,
+        want_forces: bool = True,
+        want_electronic: bool = False,
+    ) -> OracleBatchResult:
+        _ = want_electronic
+        n_m = len(molecules)
+        self.total_calls += n_m
+        energies = np.zeros(n_m, dtype=np.float64)
+        converged = np.zeros(n_m, dtype=bool)
+        s2_exp = np.zeros(n_m, dtype=np.float64)
+        forces: list[np.ndarray] | None = [] if want_forces else None
+        for idx, mol in enumerate(molecules):
+            key = (mol.n_atoms, tuple(int(v) for v in mol.atomic_numbers.tolist()))
+            well = self._wells.get(key) or self._register_reactant(mol.atomic_numbers, mol.coords_ang)
+            sub = well.evaluate_batch([mol], want_forces=want_forces)
+            energies[idx] = float(sub.energies_eh[0])
+            converged[idx] = bool(sub.converged[0])
+            s2_exp[idx] = float(mol.exact_s2)
+            if forces is not None:
+                if sub.forces_eh_bohr is not None:
+                    forces.append(np.asarray(sub.forces_eh_bohr[0], dtype=np.float64))
+                else:
+                    forces.append(np.zeros((mol.n_atoms, 3), dtype=np.float64))
+        return OracleBatchResult(
+            energies_eh=energies,
+            forces_eh_bohr=forces,
+            converged=converged,
+            s2_expectation=s2_exp,
+            calls_consumed=n_m,
+        )
+
+
 _SWEEP_ORACLE: QuantumOracle | None = None
 
 
-def _init_sweep_worker(oracle_name: str) -> None:
+def _init_sweep_worker(
+    oracle_name: str,
+    reference_reactants: list[tuple[np.ndarray, np.ndarray]] | None = None,
+) -> None:
     global _SWEEP_ORACLE
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["OPENBLAS_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
-    _SWEEP_ORACLE = build_oracle(oracle_name)
+    os.environ["NUMEXPR_NUM_THREADS"] = "1"
+    if str(oracle_name).strip().lower() == "mock":
+        _SWEEP_ORACLE = ReactantOnlyMultiMockOracle(reference_reactants=reference_reactants)
+    else:
+        _SWEEP_ORACLE = build_oracle(oracle_name)
 
 
 def _eval_one_proposal_task(payload: tuple[Any, ...]) -> dict[str, Any]:
@@ -1362,7 +1651,7 @@ def _aggregate_sweep_rows(rows: list[dict[str, Any]], reactant_ids: list[str]) -
 def _build_xtb_proposals(args: argparse.Namespace) -> tuple[list[dict[str, Any]], list[str], str]:
     from rxnrlvr.data import load_records_npz
 
-    records = load_records_npz(Path(args.dev_npz))
+    records = load_records_npz(Path(args.dev_npz), require_single_ended=True)
     rec_by_id = {str(r.reaction_id): r for r in records}
     reactant_ids = [str(r.reaction_id) for r in records]
     proposals: list[dict[str, Any]] = []
@@ -1465,15 +1754,31 @@ def run_xtb_gad_sweep(args: argparse.Namespace) -> int:
     cfg_results: dict[str, dict[str, Any]] = {}
     cfg_rows: dict[str, list[dict[str, Any]]] = {}
 
-    n_workers = max(1, int(args.n_workers))
+    seen_rids: set[str] = set()
+    ref_reactants: list[tuple[np.ndarray, np.ndarray]] = []
+    for p in proposals:
+        rid = str(p["rec"].reaction_id)
+        if rid not in seen_rids:
+            seen_rids.add(rid)
+            ref_reactants.append(
+                (
+                    np.asarray(p["rec"].atomic_numbers, dtype=np.int32),
+                    np.asarray(p["rec"].r_coords_ang, dtype=np.float64),
+                )
+            )
+
+    n_workers = 1 if str(args.oracle).strip().lower() == "mock" else max(1, int(args.n_workers))
     executor: ProcessPoolExecutor | None = None
     if n_workers > 1:
         ctx = mp.get_context("spawn")
         executor = ProcessPoolExecutor(
-            max_workers=n_workers, mp_context=ctx, initializer=_init_sweep_worker, initargs=(str(args.oracle),)
+            max_workers=n_workers,
+            mp_context=ctx,
+            initializer=_init_sweep_worker,
+            initargs=(str(args.oracle), ref_reactants),
         )
     else:
-        _init_sweep_worker(str(args.oracle))
+        _init_sweep_worker(str(args.oracle), ref_reactants)
 
     try:
         for gad_s, irc_s, lb_s in configs:
@@ -1566,8 +1871,7 @@ def run_xtb_gad_sweep(args: argparse.Namespace) -> int:
         "per_config_rows": cfg_rows,
     }
     out_json = out_dir / "v4_0_xtb_gad_sweep_summary.json"
-    digest = atomic_write_json(out_json, summary)
-    write_sha256_sidecar(out_json, digest)
+    digest = atomic_write_json(out_json, summary, write_sha256=True)
     print(f"\n=== [V4-0 XTB SWEEP DONE] -> {out_json} (sha256={digest[:12]}) ===", flush=True)
     return 0
 

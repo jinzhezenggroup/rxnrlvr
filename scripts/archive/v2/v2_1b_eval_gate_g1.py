@@ -177,7 +177,7 @@ def main() -> None:
     ap.add_argument(
         "--out-json",
         type=Path,
-        default=Path(__file__).resolve().parents[1] / "docs" / "evidence" / "v2_1b_gate_g1_20261214.json",
+        default=Path(__file__).resolve().parents[3] / "docs" / "evidence" / "v2_1b_gate_g1_20261214.json",
     )
     args = ap.parse_args()
 
@@ -244,7 +244,7 @@ def main() -> None:
     cold_start_k32_one_r = cold_start["metrics_by_k"]["K=32"]["sample_verified_one_R_rate"]
     cold_start_reactant_one_r = cold_start["metrics_by_k"]["K=32"]["reactant_any_one_R_rate"]
 
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[3]
     report = {
         "schema": "rxnrlvr-evidence/v1",
         "issue": "#214 (V2-1B SFT & Gate G1)",

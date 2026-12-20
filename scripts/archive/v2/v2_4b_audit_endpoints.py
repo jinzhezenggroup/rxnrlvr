@@ -474,7 +474,7 @@ def main() -> None:
         "schema": "rxnrlvr-evidence/v1",
         "issue": "#8 (V2-4 Flagship B relaxed-endpoint & 5-seed P-RFO audit)",
         "host": socket.gethostname(),
-        "repo_commit": _git_sha(Path(__file__).resolve().parents[1]),
+        "repo_commit": _git_sha(Path(__file__).resolve().parents[3]),
         "system": sys_name,
         "r_species_key": r_key,
         "r_display": r_disp,

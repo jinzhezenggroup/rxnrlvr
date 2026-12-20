@@ -1000,9 +1000,16 @@ def test_pyscf_oracle_analytic_hessian_accounting_cache_and_budget(
 # ---------------------------------------------------------------------------
 
 
+def _env_with_src(repo_root: Path) -> dict[str, str]:
+    env = dict(os.environ)
+    src_path = str(repo_root / "src")
+    env["PYTHONPATH"] = f"{src_path}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_path
+    return env
+
+
 def test_torch_free_qc_imports_in_subprocess() -> None:
     repo_root = Path(__file__).resolve().parents[1]
-    env = {**os.environ, "PYTHONPATH": str(repo_root / "src")}
+    env = _env_with_src(repo_root)
     code = (
         "import sys; sys.modules['torch'] = None; "
         "import rxnrlvr.oracles, rxnrlvr.generativeqc_oracle, rxnrlvr.crn.certify; "
@@ -1013,10 +1020,11 @@ def test_torch_free_qc_imports_in_subprocess() -> None:
     assert "TORCH_FREE_OK" in proc.stdout
 
 
+@pytest.mark.archive
 def test_pilot_script_dry_run_cap_and_compare(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[1]
-    script = repo_root / "scripts" / "v3_0_dft_pilot.py"
-    env = {**os.environ, "PYTHONPATH": str(repo_root / "src")}
+    script = repo_root / "scripts" / "archive" / "v3" / "v3_0_dft_pilot.py"
+    env = _env_with_src(repo_root)
 
     # Refuses > 430 calls without explicit override
     bad = subprocess.run(
@@ -1170,10 +1178,13 @@ def test_review_regressions_none_energy_complement_shift_and_defaults(tmp_path: 
     n_at_700 = int(np.sum(np.isclose(int_freqs, 700.0, atol=1e-6)))
     assert n_at_700 == 4
 
+
+@pytest.mark.archive
+def test_archived_pilot_script_defaults_and_libcudart(tmp_path: Path) -> None:
     # 5. Track B default hessian_method is 'lanczos' on CUDA, 'auto' with --gqc-second-order-device cpu
     repo_root = Path(__file__).resolve().parents[1]
-    script = repo_root / "scripts" / "v3_0_dft_pilot.py"
-    env = {**os.environ, "PYTHONPATH": str(repo_root / "src")}
+    script = repo_root / "scripts" / "archive" / "v3" / "v3_0_dft_pilot.py"
+    env = _env_with_src(repo_root)
     d_cuda = json.loads(
         subprocess.check_output(
             [sys.executable, str(script), "--track", "generativeqc", "--dry-run"],
@@ -1354,117 +1365,6 @@ def test_gqc_second_order_budgets_and_uks_first_fail_fast(
     ora_env = GenerativeQCOracle(calculator_factory=lambda **kw: _BudgetSpyCalc(native_cpu=False))
     assert ora_env.grid_budget_bytes == 12 * 1024**3
 
-    # UKS-first FD probe ordering & fail-fast abort spending 1 call total on NotImplementedError
-    repo_root = Path(__file__).resolve().parents[1]
-    script_path = repo_root / "scripts" / "v3_0_dft_pilot.py"
-    spec = importlib.util.spec_from_file_location("v3_0_dft_pilot_mod", script_path)
-    assert spec is not None and spec.loader is not None
-    pilot_mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(pilot_mod)
-
-    probes = pilot_mod._fd_probe_molecules()
-    assert [lbl for lbl, _ in probes] == ["OH_doublet", "CH3_doublet", "H2O_singlet", "OH_anion"]
-
-    class _UksUnsupportedCalc:
-        def __init__(self, **kw: Any) -> None:
-            self.method = kw["method"]
-            self._caps = _FakeCaps(method=self.method, supports_batch=False)
-
-        @property
-        def capabilities(self) -> _FakeCaps:
-            return self._caps
-
-        def singlepoint(self, atoms, *, charge=0, multiplicity=1, properties=None):
-            if multiplicity > 1 and properties and "forces" in properties:
-                raise NotImplementedError(
-                    "automatic CUDA forces require a packaged native stationary profile"
-                )
-            return _FakeGQCRes(energy=-76.0, forces=np.zeros((len(atoms), 3)))
-
-        def clear_cache(self) -> None:
-            pass
-
-    ns = types.SimpleNamespace(
-        track="generativeqc",
-        fd_delta_bohr=1e-3,
-        fd_max_components=None,
-        check_second_order_fd=False,
-        hess_delta_bohr=2e-3,
-        compare_grid_response=False,
-        grid_response=False,
-        run_lanczos_check=False,
-        lanczos_m=14,
-    )
-    ora_fd = GenerativeQCOracle(
-        method="wb97x",
-        use_prepare_batch=False,
-        calculator_factory=lambda **kw: _UksUnsupportedCalc(**kw),
-    )
-    fd_out = pilot_mod._stage_fd(ora_fd, ns)
-    assert fd_out["pass"] is False
-    assert fd_out["capability_aborted"] is True
-    assert len(fd_out["probes"]) == 1 and fd_out["probes"][0]["label"] == "OH_doublet"
-    assert ora_fd.total_calls == 1  # aborted immediately after 1 ref call (NOT 13 or 70!)
-
-    ora_h = GenerativeQCOracle(
-        method="wb97x",
-        use_prepare_batch=False,
-        calculator_factory=lambda **kw: _UksUnsupportedCalc(**kw),
-    )
-    h_out = pilot_mod._stage_hessian(ora_h, ns)
-    assert h_out["capability_aborted"] is True
-    assert len(h_out["comparisons"]) == 1 and h_out["comparisons"][0]["label"] == "OH_doublet_eq"
-    assert ora_h.total_calls == 1  # aborted immediately after 1 ref call (NOT 12!)
-
-    # --prior-track-calls-spent enforcement
-    env = {**os.environ, "PYTHONPATH": str(repo_root / "src")}
-    bad = subprocess.run(
-        [
-            sys.executable,
-            str(script_path),
-            "--track",
-            "generativeqc",
-            "--prior-track-calls-spent",
-            "66",
-            "--max-calls",
-            "365",
-            "--dry-run",
-        ],
-        env=env,
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-    )
-    assert bad.returncode != 0
-    ok = subprocess.run(
-        [
-            sys.executable,
-            str(script_path),
-            "--track",
-            "generativeqc",
-            "--prior-track-calls-spent",
-            "66",
-            "--max-calls",
-            "364",
-            "--dry-run",
-        ],
-        env=env,
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    dry_data = json.loads(ok.stdout)
-    assert dry_data["fd_probes"][0] == "OH_doublet"
-    assert dry_data["dry_run"] is True and type(dry_data["dry_run"]) is bool
-    assert pilot_mod._json_sanitize(True) is True
-    assert pilot_mod._json_sanitize(np.bool_(False)) is False
-    assert type(pilot_mod._json_sanitize(np.int64(1))) is int
-    rt = json.loads(
-        json.dumps(pilot_mod._json_sanitize({"pass": True, "budget_exhausted": np.bool_(False), "n": np.int64(2)}))
-    )
-    assert rt["pass"] is True and rt["budget_exhausted"] is False and type(rt["n"]) is int
-
     # PySCFDftOracle defaults hessian_grid_response=True (required on GPU4PySCF 1.8.1 wb97x)
     assert PySCFDftOracle().hessian_grid_response is True
     assert PySCFDftOracle(hessian_grid_response=False).hessian_grid_response is False
@@ -1525,6 +1425,120 @@ def test_gqc_second_order_budgets_and_uks_first_fail_fast(
     )
     assert o_n.compute_hessian_cart(mol_oh).converged is True
     assert seen_caps[-1] == {"pairs": 500_000_000, "eri": 10**10, "map": 10**13, "block": None}
+
+
+@pytest.mark.archive
+def test_archived_pilot_script_uks_first_fail_fast_and_prior_calls(tmp_path: Path) -> None:
+    # UKS-first FD probe ordering & fail-fast abort spending 1 call total on NotImplementedError
+    repo_root = Path(__file__).resolve().parents[1]
+    script_path = repo_root / "scripts" / "archive" / "v3" / "v3_0_dft_pilot.py"
+    spec = importlib.util.spec_from_file_location("v3_0_dft_pilot_mod", script_path)
+    assert spec is not None and spec.loader is not None
+    pilot_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pilot_mod)
+
+    probes = pilot_mod._fd_probe_molecules()
+    assert [lbl for lbl, _ in probes] == ["OH_doublet", "CH3_doublet", "H2O_singlet", "OH_anion"]
+
+    class _UksUnsupportedCalc:
+        def __init__(self, **kw: Any) -> None:
+            self.method = kw["method"]
+            self._caps = _FakeCaps(method=self.method, supports_batch=False)
+
+        @property
+        def capabilities(self) -> _FakeCaps:
+            return self._caps
+
+        def singlepoint(self, atoms, *, charge=0, multiplicity=1, properties=None):
+            if multiplicity > 1 and properties and "forces" in properties:
+                raise NotImplementedError(
+                    "automatic CUDA forces require a packaged native stationary profile"
+                )
+            return _FakeGQCRes(energy=-76.0, forces=np.zeros((len(atoms), 3)))
+
+        def clear_cache(self) -> None:
+            pass
+
+    ns = types.SimpleNamespace(
+        track="generativeqc",
+        fd_delta_bohr=1e-3,
+        fd_max_components=None,
+        check_second_order_fd=False,
+        hess_delta_bohr=2e-3,
+        compare_grid_response=False,
+        grid_response=False,
+        run_lanczos_check=False,
+        lanczos_m=14,
+    )
+    ora_fd = GenerativeQCOracle(
+        method="wb97x",
+        use_prepare_batch=False,
+        calculator_factory=lambda **kw: _UksUnsupportedCalc(**kw),
+    )
+    fd_out = pilot_mod._stage_fd(ora_fd, ns)
+    assert fd_out["pass"] is False
+    assert fd_out["capability_aborted"] is True
+    assert len(fd_out["probes"]) == 1 and fd_out["probes"][0]["label"] == "OH_doublet"
+    assert ora_fd.total_calls == 1  # aborted immediately after 1 ref call (NOT 13 or 70!)
+
+    ora_h = GenerativeQCOracle(
+        method="wb97x",
+        use_prepare_batch=False,
+        calculator_factory=lambda **kw: _UksUnsupportedCalc(**kw),
+    )
+    h_out = pilot_mod._stage_hessian(ora_h, ns)
+    assert h_out["capability_aborted"] is True
+    assert len(h_out["comparisons"]) == 1 and h_out["comparisons"][0]["label"] == "OH_doublet_eq"
+    assert ora_h.total_calls == 1  # aborted immediately after 1 ref call (NOT 12!)
+
+    # --prior-track-calls-spent enforcement
+    env = _env_with_src(repo_root)
+    bad = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--track",
+            "generativeqc",
+            "--prior-track-calls-spent",
+            "66",
+            "--max-calls",
+            "365",
+            "--dry-run",
+        ],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert bad.returncode != 0
+    ok = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--track",
+            "generativeqc",
+            "--prior-track-calls-spent",
+            "66",
+            "--max-calls",
+            "364",
+            "--dry-run",
+        ],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    dry_data = json.loads(ok.stdout)
+    assert dry_data["fd_probes"][0] == "OH_doublet"
+    assert dry_data["dry_run"] is True and type(dry_data["dry_run"]) is bool
+    assert pilot_mod._json_sanitize(True) is True
+    assert pilot_mod._json_sanitize(np.bool_(False)) is False
+    assert type(pilot_mod._json_sanitize(np.int64(1))) is int
+    rt = json.loads(
+        json.dumps(pilot_mod._json_sanitize({"pass": True, "budget_exhausted": np.bool_(False), "n": np.int64(2)}))
+    )
+    assert rt["pass"] is True and rt["budget_exhausted"] is False and type(rt["n"]) is int
 
 
 def test_connectivity_ridge_escape_and_provenance_refresh(monkeypatch: pytest.MonkeyPatch) -> None:

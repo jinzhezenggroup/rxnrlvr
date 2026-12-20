@@ -166,7 +166,7 @@ def main() -> None:
     )
     ckpt_sha = _sha256(ckpt_path)
 
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[3]
     meta = {
         "schema": "rxnrlvr-evidence/v1",
         "issue": "#216 (V2-3A arm training)",

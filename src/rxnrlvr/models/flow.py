@@ -23,31 +23,16 @@ from torch import Tensor
 
 from rxnrlvr.data import ReactionRecord
 from rxnrlvr.geometry import (
-    AMU_TO_ELECTRON_MASS,
-    ATOMIC_MASS_AMU,
+    MODE_CANONICAL_METRIC,
+    atomic_masses_au_torch,
+    cart_mode_to_mw_torch,
     covalent_adjacency,
     harmonic_laplacian_factor,
+    mode_alignment_loss_torch,
+    mw_mode_to_cart_torch,
+    project_mode_tr_torch,
     shortest_path_distances,
 )
-
-try:
-    from rxnrlvr.geometry import (
-        MODE_CANONICAL_METRIC,
-        atomic_masses_au_torch as _geom_atomic_masses_au_torch,
-        cart_mode_to_mw_torch as _geom_cart_mode_to_mw_torch,
-        mode_alignment_loss_torch as _geom_mode_alignment_loss_torch,
-        mw_mode_to_cart_torch as _geom_mw_mode_to_cart_torch,
-        project_mode_tr_torch as _geom_project_mode_tr_torch,
-    )
-    _HAS_GEOM_MODE_HELPERS = True
-except ImportError:  # Pre-merge isolated workspace fallback until swarm-eng-geometry lands.
-    MODE_CANONICAL_METRIC = "mass_weighted"
-    _geom_atomic_masses_au_torch = None  # type: ignore[assignment]
-    _geom_cart_mode_to_mw_torch = None  # type: ignore[assignment]
-    _geom_mode_alignment_loss_torch = None  # type: ignore[assignment]
-    _geom_mw_mode_to_cart_torch = None  # type: ignore[assignment]
-    _geom_project_mode_tr_torch = None  # type: ignore[assignment]
-    _HAS_GEOM_MODE_HELPERS = False
 
 UPDATE_VEC_EPS: float = 1.0e-6
 MAX_SPD_DIST: int = 8
@@ -217,6 +202,30 @@ class FlowBatch:
             sample_weight=self.sample_weight.index_select(0, indices) if self.sample_weight is not None else None,
         )
 
+    def zero_spin_cond(self) -> FlowBatch:
+        """Return a copy with model-input ``charge``, ``uhf``, ``s_r`` (col 1), and ``q_glob`` (col 3) zeroed.
+
+        Used strictly for model-conditioning ablation against closed-shell checkpoints;
+        quantum oracles and exported candidates MUST continue receiving exact ``charge`` and ``uhf``.
+        """
+        r_elec = self.r_elec.clone()
+        if r_elec.shape[-1] >= 4:
+            r_elec[..., 1] = 0.0
+            r_elec[..., 3] = 0.0
+        p_elec = self.p_elec
+        if p_elec is not None:
+            p_elec = p_elec.clone()
+            if p_elec.shape[-1] >= 4:
+                p_elec[..., 1] = 0.0
+                p_elec[..., 3] = 0.0
+        return replace(
+            self,
+            charge=torch.zeros_like(self.charge),
+            uhf=torch.zeros_like(self.uhf),
+            r_elec=r_elec,
+            p_elec=p_elec,
+        )
+
 
 @dataclass
 class SDERollout:
@@ -249,19 +258,26 @@ def active_pairs(mask: Tensor) -> Tensor:
 
 
 def center_masked(coords: Tensor, mask: Tensor) -> Tensor:
-    """Subtract masked centroid per molecule and zero out padded atoms."""
-    m = mask.unsqueeze(-1).to(coords.dtype)
-    denom = m.sum(dim=1, keepdim=True).clamp_min(1.0)
-    mean = (coords * m).sum(dim=1, keepdim=True) / denom
-    return (coords - mean) * m
+    """Subtract masked centroid per molecule and zero out padded atoms (NaN-safe)."""
+    m_bool = mask.to(dtype=torch.bool).unsqueeze(-1)
+    zeros = torch.zeros_like(coords)
+    clean = torch.where(m_bool, coords, zeros)
+    denom = m_bool.to(coords.dtype).sum(dim=1, keepdim=True).clamp_min(1.0)
+    mean = clean.sum(dim=1, keepdim=True) / denom
+    return torch.where(m_bool, clean - mean, zeros)
 
 
 def project_conserved_be(v: Tensor, mask: Tensor) -> Tensor:
-    """Orthogonal projection onto ``{V = V^T, sum_{i,j in active} V_ij = 0}``."""
-    m = active_pairs(mask).to(v.dtype)
-    v_sym = 0.5 * (v + v.transpose(1, 2)) * m
-    count = m.sum(dim=(1, 2), keepdim=True).clamp_min(1.0)
-    return (v_sym - v_sym.sum(dim=(1, 2), keepdim=True) / count) * m
+    """Orthogonal projection onto ``{V = V^T, sum_{i,j in active} V_ij = 0}`` (float64 zero-sum, NaN-safe)."""
+    m_bool = active_pairs(mask)
+    v64 = v.to(torch.float64)
+    zeros64 = torch.zeros_like(v64)
+    v_clean = torch.where(m_bool, v64, zeros64)
+    v_sym = torch.where(m_bool, 0.5 * (v_clean + v_clean.transpose(1, 2)), zeros64)
+    count = m_bool.to(torch.float64).sum(dim=(1, 2), keepdim=True).clamp_min(1.0)
+    mean = v_sym.sum(dim=(1, 2), keepdim=True) / count
+    out = torch.where(m_bool, v_sym - mean, zeros64)
+    return out.to(v.dtype)
 
 
 def sample_zero_com_noise(
@@ -314,19 +330,8 @@ def atomic_masses_au_tensor(
     mask: Tensor | None = None,
     dtype: torch.dtype = torch.float64,
 ) -> Tensor:
-    """Return atomic masses in electron masses (atomic units) matching ``geometry.atomic_masses_au_torch``."""
-    if _HAS_GEOM_MODE_HELPERS and _geom_atomic_masses_au_torch is not None:
-        return _geom_atomic_masses_au_torch(atomic_numbers, mask=mask, dtype=dtype)
-    z_clamped = atomic_numbers.clamp_min(0)
-    max_z = max(int(z_clamped.max().item()) if z_clamped.numel() > 0 else 0, 100)
-    table = [1.0] * (max_z + 1)
-    for z in range(1, max_z + 1):
-        table[z] = ATOMIC_MASS_AMU.get(z, float(z) * 2.0) * AMU_TO_ELECTRON_MASS
-    lut = torch.tensor(table, dtype=dtype, device=atomic_numbers.device)
-    out = lut[z_clamped]
-    if mask is not None:
-        out = torch.where(mask, out, torch.ones_like(out))
-    return out
+    """Return atomic masses in electron masses (atomic units) via ``geometry.atomic_masses_au_torch``."""
+    return atomic_masses_au_torch(atomic_numbers, mask=mask, dtype=dtype)
 
 
 def project_tangent_tr(
@@ -338,80 +343,37 @@ def project_tangent_tr(
     space: str = CANONICAL_MODE_SPACE,
     normalize: bool = False,
 ) -> Tensor:
-    """O(3)-equivariant batched projection removing rigid translations and rotations.
-
-    Delegates to ``geometry.project_mode_tr_torch`` when available, with an identical float64
-    detached-frame ``I^+`` fallback so degenerate inertia tensors never produce NaN gradients.
-    """
+    """O(3)-equivariant batched projection removing rigid translations and rotations."""
     if space not in VALID_MODE_SPACES:
         raise ValueError(f"Unsupported mode space: {space!r} (expected one of {sorted(VALID_MODE_SPACES)})")
-    if _HAS_GEOM_MODE_HELPERS and _geom_project_mode_tr_torch is not None:
-        if space == "mass_weighted":
-            return _geom_project_mode_tr_torch(
-                v, coords, masses=masses, mask=mask, normalize=normalize, detach_frame=True, eps=1.0e-12
-            )
-        if space == "cartesian":
-            return _geom_project_mode_tr_torch(
-                v, coords, masses=None, mask=mask, normalize=normalize, detach_frame=True, eps=1.0e-12
-            )
-        # cartesian_mw: Eckart-projected Cartesian M^(-1/2) u_mw
-        if masses is not None and _geom_cart_mode_to_mw_torch is not None and _geom_mw_mode_to_cart_torch is not None:
-            v_mw = _geom_cart_mode_to_mw_torch(
-                v, coords, masses, mask=mask, normalize=False, detach_frame=True, eps=1.0e-12
-            )
-            return _geom_mw_mode_to_cart_torch(
-                v_mw, coords, masses, mask=mask, project_cart_tr=False, normalize=normalize, detach_frame=True, eps=1.0e-12
-            )
-    m_bool = mask.unsqueeze(-1)
-    m_f = mask.to(torch.float64)
-    m_atom = m_f.unsqueeze(-1)
-    v64 = torch.where(m_bool, v.to(torch.float64), torch.zeros_like(v, dtype=torch.float64))
-    x64 = torch.where(m_bool, coords.detach().to(torch.float64), torch.zeros_like(coords, dtype=torch.float64))
-
-    if space in ("mass_weighted", "cartesian_mw") and masses is not None:
-        w = masses.detach().to(torch.float64).clamp_min(1.0e-12) * m_f
-    else:
-        w = m_f
-    sqrt_w = torch.sqrt(w).unsqueeze(-1)
-    if space == "cartesian_mw":
-        v64 = v64 * sqrt_w
-
-    w_sum = w.sum(dim=1, keepdim=True).unsqueeze(-1).clamp_min(1.0e-12)
-    com = (w.unsqueeze(-1) * x64).sum(dim=1, keepdim=True) / w_sum
-    r = (x64 - com) * m_atom
-
-    c_tr = (sqrt_w * v64).sum(dim=1, keepdim=True) / w_sum
-    v64 = (v64 - sqrt_w * c_tr) * m_atom
-
-    ang_mom = torch.linalg.cross(r, sqrt_w * v64, dim=-1).sum(dim=1)
-    r_sq = (r * r).sum(dim=-1)
-    eye3 = torch.eye(3, dtype=torch.float64, device=v.device).unsqueeze(0)
-    inertia = (w * r_sq).sum(dim=1).view(-1, 1, 1) * eye3 - torch.einsum("bm,bmi,bmj->bij", w, r, r)
-    inertia = 0.5 * (inertia + inertia.transpose(1, 2))
-    evals, evecs = torch.linalg.eigh(inertia)
-    evals = evals.detach()
-    evecs = evecs.detach()
-    lam_max = evals[:, -1:].clamp_min(1.0)
-    tol = 1.0e-8 * lam_max
-    inv_evals = torch.where(evals > tol, 1.0 / evals.clamp_min(tol), torch.zeros_like(evals))
-    inv_inertia = torch.einsum("bik,bk,bjk->bij", evecs, inv_evals, evecs)
-    omega = torch.einsum("bij,bj->bi", inv_inertia, ang_mom)
-    rot_disp = torch.linalg.cross(omega.unsqueeze(1).expand_as(r), r, dim=-1)
-    v64 = (v64 - sqrt_w * rot_disp) * m_atom
-
-    if space == "cartesian_mw":
-        inv_sqrt_w = torch.where(m_atom > 0.5, 1.0 / sqrt_w.clamp_min(1.0e-12), torch.zeros_like(sqrt_w))
-        v64 = v64 * inv_sqrt_w
-    out = (v64 * m_atom).to(v.dtype)
-    return normalize_tangent(out, mask) if normalize else out
+    if space == "mass_weighted":
+        return project_mode_tr_torch(
+            v, coords, masses=masses, mask=mask, normalize=normalize, detach_frame=True, eps=1.0e-12
+        )
+    if space == "cartesian":
+        return project_mode_tr_torch(
+            v, coords, masses=None, mask=mask, normalize=normalize, detach_frame=True, eps=1.0e-12
+        )
+    # cartesian_mw: Eckart-projected Cartesian M^(-1/2) u_mw (or unweighted Cartesian if masses is None)
+    if masses is not None:
+        v_mw = cart_mode_to_mw_torch(
+            v, coords, masses, mask=mask, normalize=False, detach_frame=True, eps=1.0e-12
+        )
+        return mw_mode_to_cart_torch(
+            v_mw, coords, masses, mask=mask, project_cart_tr=False, normalize=normalize, detach_frame=True, eps=1.0e-12
+        )
+    return project_mode_tr_torch(
+        v, coords, masses=None, mask=mask, normalize=normalize, detach_frame=True, eps=1.0e-12
+    )
 
 
 def normalize_tangent(v: Tensor, mask: Tensor, *, eps: float = 1.0e-12) -> Tensor:
-    """Normalize a masked ``(B, M, 3)`` tangent vector to unit Euclidean norm."""
-    m = mask.unsqueeze(-1).to(v.dtype)
-    vm = v * m
+    """Normalize a masked ``(B, M, 3)`` tangent vector to unit Euclidean norm (NaN-safe)."""
+    m_bool = mask.to(dtype=torch.bool).unsqueeze(-1)
+    zeros = torch.zeros_like(v)
+    vm = torch.where(m_bool, v, zeros)
     norm = torch.sqrt((vm * vm).sum(dim=(1, 2), keepdim=True).clamp_min(0.0) + eps)
-    return vm / norm
+    return torch.where(m_bool, vm / norm, zeros)
 
 
 def convert_mode_space_torch(
@@ -428,23 +390,31 @@ def convert_mode_space_torch(
     if src_space not in VALID_MODE_SPACES or dst_space not in VALID_MODE_SPACES:
         raise ValueError(f"Unsupported mode conversion: {src_space!r} -> {dst_space!r}")
     masses = atomic_masses_au_tensor(atomic_numbers, mask=mask, dtype=torch.float64)
-    if _HAS_GEOM_MODE_HELPERS and coords is not None and _geom_mw_mode_to_cart_torch is not None and _geom_cart_mode_to_mw_torch is not None:
+    if coords is not None:
         if src_space == "mass_weighted" and dst_space == "cartesian":
-            return _geom_mw_mode_to_cart_torch(
+            return mw_mode_to_cart_torch(
                 vec, coords, masses, mask=mask, project_cart_tr=tr_project, normalize=True, detach_frame=True, eps=1.0e-12
             ).to(vec.dtype)
         if src_space == "mass_weighted" and dst_space == "cartesian_mw":
-            return _geom_mw_mode_to_cart_torch(
+            return mw_mode_to_cart_torch(
                 vec, coords, masses, mask=mask, project_cart_tr=False, normalize=True, detach_frame=True, eps=1.0e-12
             ).to(vec.dtype)
         if src_space in ("cartesian", "cartesian_mw") and dst_space == "mass_weighted":
-            return _geom_cart_mode_to_mw_torch(
+            return cart_mode_to_mw_torch(
                 vec, coords, masses, mask=mask, normalize=True, detach_frame=True, eps=1.0e-12
             ).to(vec.dtype)
-    m_atom = mask.unsqueeze(-1).to(torch.float64)
+        if src_space == "cartesian" and dst_space == "cartesian_mw":
+            return project_tangent_tr(
+                vec, coords, mask, masses=masses, space="cartesian_mw", normalize=True
+            ).to(vec.dtype)
+        if src_space == "cartesian_mw" and dst_space == "cartesian":
+            return project_tangent_tr(
+                vec, coords, mask, masses=None, space="cartesian", normalize=True
+            ).to(vec.dtype)
+    m_bool = mask.to(dtype=torch.bool).unsqueeze(-1)
     sqrt_m = torch.sqrt(masses).unsqueeze(-1)
-    inv_sqrt_m = torch.where(m_atom > 0.5, 1.0 / sqrt_m.clamp_min(1.0e-12), torch.zeros_like(sqrt_m))
-    v = vec.to(torch.float64) * m_atom
+    inv_sqrt_m = torch.where(m_bool, 1.0 / sqrt_m.clamp_min(1.0e-12), torch.zeros_like(sqrt_m))
+    v = torch.where(m_bool, vec.to(torch.float64), torch.zeros_like(vec, dtype=torch.float64))
 
     if src_space == "mass_weighted" and dst_space in ("cartesian", "cartesian_mw"):
         v = v * inv_sqrt_m
@@ -474,17 +444,9 @@ def sign_invariant_mode_loss(
         mm = mode_mask.view(*mode_mask.shape, 1, 1)
         up_safe = torch.where(mm, up_safe, torch.zeros_like(up_safe))
         ut_safe = torch.where(mm, ut_safe, torch.zeros_like(ut_safe))
-    if _HAS_GEOM_MODE_HELPERS and _geom_mode_alignment_loss_torch is not None:
-        per_item = _geom_mode_alignment_loss_torch(
-            up_safe, ut_safe, mask=mask, valid_mask=mode_mask, normalize=True, reduction="none", eps=eps
-        )
-    else:
-        up = normalize_tangent(up_safe, mask, eps=eps)
-        ut = normalize_tangent(ut_safe, mask, eps=eps)
-        cos = (up * ut).sum(dim=(1, 2)).clamp(-1.0, 1.0)
-        per_item = 1.0 - cos * cos
-        if mode_mask is not None:
-            per_item = torch.where(mode_mask, per_item, torch.zeros_like(per_item))
+    per_item = mode_alignment_loss_torch(
+        up_safe, ut_safe, mask=mask, valid_mask=mode_mask, normalize=True, reduction="none", eps=eps
+    )
     if reduction == "none":
         return per_item
     weights = torch.ones_like(per_item)
@@ -1486,6 +1448,8 @@ class ConservedSaddleFlow(nn.Module):
             raise ValueError(f"Unsupported mode: {cfg.mode!r}")
         if cfg.mode == "double_ended" and not cfg.condition_on_x_r:
             raise ValueError("double_ended mode requires condition_on_x_r=True")
+        if cfg.mode == "double_ended" and cfg.factorized_event:
+            raise ValueError("factorized_event=True is only supported for mode='single_ended'")
         if cfg.mode_space not in VALID_MODE_SPACES:
             raise ValueError(f"Unsupported mode_space: {cfg.mode_space!r}")
 
@@ -1616,21 +1580,23 @@ class ConservedSaddleFlow(nn.Module):
             if (
                 batch.p_pos is not None
                 or batch.ts_pos is not None
+                or batch.mid_pos is not None
                 or batch.b_p is not None
                 or batch.p_elec is not None
                 or batch.mode_vec is not None
+                or batch.mode_mask is not None
             ):
                 raise ValueError(
-                    "Single-ended inference/RLVR firewall violation: product/TS/mode target fields must be None."
+                    "Single-ended inference/RLVR firewall violation: product/TS/mid/mode target fields must be None."
                 )
             if (not self.config.factorized_event) and batch.cond_delta_b is not None:
                 raise ValueError(
                     "Non-factorized single-ended firewall violation: cond_delta_b is only allowed when factorized_event=True."
                 )
         else:
-            if batch.ts_pos is not None or batch.mode_vec is not None:
+            if batch.ts_pos is not None or batch.mode_vec is not None or batch.mode_mask is not None:
                 raise ValueError(
-                    "Double-ended inference/RLVR firewall violation: ts_pos/mode_vec must be None."
+                    "Double-ended inference/RLVR firewall violation: ts_pos/mode_vec/mode_mask must be None."
                 )
 
     def _encode_backbone(
@@ -1815,6 +1781,8 @@ class ConservedSaddleFlow(nn.Module):
         if self.mode_head is None:
             raise RuntimeError("predict_mode requires ConservedSaddleConfig(predict_mode=True).")
         self._assert_inference_firewall(batch)
+        if (not self.config.factorized_event) and cond_delta_b is not None:
+            raise ValueError("cond_delta_b requires factorized_event=True.")
         x_in = center_masked(batch.r_pos if x_coords is None else x_coords, batch.mask)
         b_in = (batch.b_r if b_cur is None else b_cur) * active_pairs(batch.mask).to(x_in.dtype)
         t_vec = torch.full((batch.batch_size,), float(t_val), device=x_in.device, dtype=x_in.dtype)
@@ -2014,11 +1982,16 @@ class ConservedSaddleFlow(nn.Module):
         t = torch.rand(b_sz, device=device, dtype=dtype, generator=generator)
         x0, b0 = self.draw_prior(batch, deterministic=False, generator=generator)
         x1 = center_masked(batch.ts_pos, mask)
-        b1 = batch.b_p if batch.b_p is not None else batch.b_r
 
         eff_cond_db = cond_delta_b if cond_delta_b is not None else batch.cond_delta_b
         if cfg.factorized_event and eff_cond_db is None and batch.b_p is not None:
             eff_cond_db = (batch.b_p - batch.b_r) * m_pair
+        if batch.b_p is not None:
+            b1 = batch.b_p
+        elif cfg.factorized_event and eff_cond_db is not None:
+            b1 = (batch.b_r + eff_cond_db.to(dtype)) * m_pair
+        else:
+            b1 = batch.b_r
 
         tt = t.view(b_sz, 1, 1)
         x_t = center_masked((1.0 - tt) * x0 + tt * x1, mask)
@@ -2029,9 +2002,12 @@ class ConservedSaddleFlow(nn.Module):
                 mask,
             )
         if cfg.predict_event and cfg.smoothing_sigma_b > 0.0:
-            b_t = (
-                b_t + cfg.smoothing_sigma_b * sample_conserved_be_noise(mask, dtype, generator=generator)
-            ) * m_pair
+            be_noise_fn = (
+                sample_isotropic_conserved_be_noise
+                if cfg.sde_noise_scale_b > 0.0
+                else sample_conserved_be_noise
+            )
+            b_t = (b_t + cfg.smoothing_sigma_b * be_noise_fn(mask, dtype, generator=generator)) * m_pair
 
         eff_mode_w = cfg.mode_loss_weight if mode_loss_weight is None else float(mode_loss_weight)
         want_mode = bool(cfg.predict_mode and eff_mode_w > 0.0 and batch.mode_vec is not None)
@@ -2152,6 +2128,8 @@ class ConservedSaddleFlow(nn.Module):
         optional ``[v-]`` mode supervision is applied strictly positively to ``is_positive_mask``.
         """
         self._assert_inference_firewall(batch)
+        if (not self.config.factorized_event) and cond_delta_b is not None:
+            raise ValueError("cond_delta_b requires factorized_event=True.")
         b_f = float(beta)
         if b_f <= 0.0:
             raise ValueError(f"diffusion_nft_loss requires beta > 0, got {beta}")
@@ -2241,8 +2219,13 @@ class ConservedSaddleFlow(nn.Module):
                         mask,
                     )
                 if cfg.predict_event and cfg.smoothing_sigma_b > 0.0:
+                    be_noise_fn = (
+                        sample_isotropic_conserved_be_noise
+                        if cfg.sde_noise_scale_b > 0.0
+                        else sample_conserved_be_noise
+                    )
                     b_t_gen = (
-                        b_t_gen + cfg.smoothing_sigma_b * sample_conserved_be_noise(mask, dtype, generator=generator)
+                        b_t_gen + cfg.smoothing_sigma_b * be_noise_fn(mask, dtype, generator=generator)
                     ) * m_pair
             x_t_used = x_t_gen
             b_t_used = b_t_gen
@@ -2475,25 +2458,6 @@ class ConservedSaddleFlow(nn.Module):
 
         return mean_x, std_x, mean_b, std_b, u_hat
 
-    def _sde_step_params(
-        self,
-        x_k: Tensor,
-        b_k: Tensor,
-        t_scalar: float,
-        step_idx: int,
-        n_steps: int,
-        batch: FlowBatch,
-        *,
-        noise_scale: float,
-        is_last: bool,
-    ) -> tuple[Tensor, Tensor, float]:
-        """Exact clean-target marginal-preserving reverse-SDE Gaussian step mean & std."""
-        mean_x, std_x, mean_b, _std_b, _u = self._sde_step_params_joint(
-            x_k, b_k, t_scalar, step_idx, n_steps, batch,
-            noise_scale=noise_scale, noise_scale_b=0.0, is_last=is_last,
-        )
-        return mean_x, mean_b, std_x
-
     @staticmethod
     def _zero_com_gaussian_log_prob(
         x_next: Tensor,
@@ -2631,6 +2595,10 @@ class ConservedSaddleFlow(nn.Module):
             raise ValueError("cond_delta_b requires factorized_event=True.")
         eff_ns_b = traj.noise_scale_b if noise_scale_b is None else float(noise_scale_b)
         n_steps = int(traj.ts.shape[0])
+        if step_idx < 0 or step_idx >= (n_steps - 1):
+            raise ValueError(
+                f"step_idx={step_idx} out of range for stochastic SDE steps [0, {max(n_steps - 2, -1)}]"
+            )
         t_scalar = float(traj.ts[step_idx].item())
         mean_x, std_x, mean_b, std_b, _u = self._sde_step_params_joint(
             traj.xs[step_idx],
@@ -2683,8 +2651,17 @@ class ConservedSaddleFlow(nn.Module):
     ) -> tuple[Tensor, Tensor, list[float]]:
         """Re-evaluate all stochastic SDE step log-probs and means with gradients enabled."""
         self._assert_inference_firewall(batch)
+        if (not self.config.factorized_event) and cond_delta_b is not None:
+            raise ValueError("cond_delta_b requires factorized_event=True.")
         eff_ns_b = traj.noise_scale_b if noise_scale_b is None else float(noise_scale_b)
-        if (noise_scale <= 0.0) and (eff_ns_b <= 0.0):
+        eff_cond_db = cond_delta_b if cond_delta_b is not None else batch.cond_delta_b
+        b_stoch = (
+            eff_ns_b > 0.0
+            and self.config.predict_event
+            and self.config.sigma_b > 0.0
+            and not (self.config.factorized_event and eff_cond_db is not None)
+        )
+        if (noise_scale <= 0.0) and (not b_stoch):
             return (
                 torch.zeros((0, batch.batch_size), device=batch.r_pos.device, dtype=batch.r_pos.dtype),
                 torch.zeros((0, batch.batch_size, batch.max_atoms, 3), device=batch.r_pos.device, dtype=batch.r_pos.dtype),

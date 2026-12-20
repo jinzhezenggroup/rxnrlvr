@@ -19,7 +19,7 @@ def bond_change_set(b_r: np.ndarray, b_p: np.ndarray) -> frozenset[tuple[int, in
 
 
 def be_to_rdkit_mol(z: np.ndarray, b_int: np.ndarray, *, sanitize: bool = True):
-    """Convert an integer symmetric BE matrix to an RDKit Mol with explicit formal charges."""
+    """Convert an integer symmetric BE matrix to an RDKit Mol with explicit formal charges & radicals."""
     from rdkit import Chem, RDLogger
 
     RDLogger.DisableLog("rdApp.*")
@@ -32,6 +32,7 @@ def be_to_rdkit_mol(z: np.ndarray, b_int: np.ndarray, *, sanitize: bool = True):
         atom = Chem.Atom(zi)
         ve = VALENCE_ELECTRONS.get(zi, 4)
         atom.SetFormalCharge(int(ve - int(b[i].sum())))
+        atom.SetNumRadicalElectrons(int(b[i, i]) % 2)
         atom.SetNoImplicit(True)
         mol.AddAtom(atom)
     for i in range(n):
@@ -53,22 +54,30 @@ def decode_be_conserved(
     z: np.ndarray,
     b_pred: np.ndarray,
     *,
-    charge: float = 0.0,
-    uhf: int = 0,
+    charge: float,
+    uhf: int,
 ) -> tuple[np.ndarray | None, np.ndarray]:
     """Decode continuous symmetric BE prediction to an integer electron-conserving BE matrix.
 
     Returns ``(decoded_valid_or_None, fallback_int)``.
     """
+    if isinstance(charge, (bool, np.bool_)) or not math.isfinite(float(charge)):
+        raise ValueError(f"decode_be_conserved requires finite charge, got {charge!r}")
+    if isinstance(uhf, (bool, np.bool_)) or int(uhf) < 0:
+        raise ValueError(f"decode_be_conserved requires non-negative integer uhf, got {uhf!r}")
+    uhf_i = int(uhf)
+
     z_arr = np.asarray(z, dtype=np.int32)
     n = len(z_arr)
     b_cont = np.asarray(b_pred[:n, :n], dtype=np.float64)
+    if b_cont.shape != (n, n) or not bool(np.all(np.isfinite(b_cont))):
+        return None, np.zeros((n, n), dtype=np.int64)
     b_cont = 0.5 * (b_cont + b_cont.T)
 
     off = np.clip(np.rint(b_cont), 0, 3).astype(np.int64)
     np.fill_diagonal(off, 0)
     diag_cont = np.diag(b_cont)
-    if uhf == 0:
+    if uhf_i == 0:
         diag = np.clip(2 * np.rint(diag_cont / 2.0), 0, 8).astype(np.int64)
         step = 2
     else:
@@ -78,7 +87,7 @@ def decode_be_conserved(
     fallback = off.copy()
     np.fill_diagonal(fallback, diag)
 
-    target_e = sum(VALENCE_ELECTRONS.get(int(zi), 4) for zi in z_arr) - int(round(charge))
+    target_e = sum(VALENCE_ELECTRONS.get(int(zi), 4) for zi in z_arr) - int(round(float(charge)))
     off_sum = int(off.sum())
     need_diag = target_e - off_sum
     if need_diag < 0:
@@ -94,7 +103,12 @@ def decode_be_conserved(
         diff = need_diag - int(diag_adj.sum())
         if diff > 0:
             # Prefer atoms whose continuous diagonal exceeds current integer diagonal
-            cands = [i for i in range(n) if diag_adj[i] + step <= 8 and not (int(z_arr[i]) == 1 and int(off[i].sum()) + diag_adj[i] + step > 2)]
+            cands = [
+                i
+                for i in range(n)
+                if diag_adj[i] + step <= 8
+                and not (int(z_arr[i]) == 1 and 2 * int(off[i].sum()) + int(diag_adj[i]) + step > 2)
+            ]
             if not cands:
                 break
             best_i = max(cands, key=lambda i: diag_cont[i] - float(diag_adj[i]))
@@ -107,6 +121,41 @@ def decode_be_conserved(
             diag_adj[best_i] -= step
 
     if int(diag_adj.sum()) != need_diag:
+        return None, fallback
+
+    # Open-shell spin-multiplicity enforcement: total odd diagonal entries (unpaired radical
+    # electrons) must match parity with uhf and not exceed uhf (prevents e.g. triradical quartet
+    # being decoded for a uhf=1 doublet).
+    if uhf_i > 0:
+        pair_guard = 0
+        while int(np.sum(diag_adj % 2)) > uhf_i and pair_guard < n:
+            pair_guard += 1
+            odd_idxs = [i for i in range(n) if int(diag_adj[i]) % 2 == 1]
+            inc_cands = [
+                i
+                for i in odd_idxs
+                if int(diag_adj[i]) + 1 <= 8
+                and not (int(z_arr[i]) == 1 and 2 * int(off[i].sum()) + int(diag_adj[i]) + 1 > 2)
+            ]
+            dec_cands = [i for i in odd_idxs if int(diag_adj[i]) - 1 >= 0]
+            best_pair: tuple[float, int, int] | None = None
+            for i_up in inc_cands:
+                for i_dn in dec_cands:
+                    if i_up == i_dn:
+                        continue
+                    gain = (diag_cont[i_up] - float(diag_adj[i_up])) - (
+                        diag_cont[i_dn] - float(diag_adj[i_dn])
+                    )
+                    if best_pair is None or gain > best_pair[0]:
+                        best_pair = (gain, i_up, i_dn)
+            if best_pair is None:
+                break
+            _, i_up, i_dn = best_pair
+            diag_adj[i_up] += 1
+            diag_adj[i_dn] -= 1
+
+    n_odd = int(np.sum(diag_adj % 2))
+    if n_odd > uhf_i or (n_odd % 2) != (uhf_i % 2):
         return None, fallback
 
     cand = off.copy()
@@ -220,6 +269,8 @@ def parent_grouped_bootstrap(
 ) -> dict[str, Any]:
     """10,000-resample percentile 95% CI over parent groups."""
     parents = sorted(parent_means)
+    if not parents:
+        return {"mean": 0.0, "ci95": [0.0, 0.0], "n_parents": 0}
     vals = np.array([parent_means[p] for p in parents], dtype=np.float64)
     rng = np.random.default_rng(seed)
     idx = rng.integers(0, len(vals), size=(n_boot, len(vals)))
@@ -241,6 +292,14 @@ def paired_parent_bootstrap(
     if set(a_parent) != set(b_parent):
         raise ValueError("Paired bootstrap requires identical parent sets")
     parents = sorted(a_parent)
+    if not parents:
+        return {
+            "mean_a": 0.0,
+            "mean_b": 0.0,
+            "delta": 0.0,
+            "ci95": [0.0, 0.0],
+            "n_parents": 0,
+        }
     va = np.array([a_parent[p] for p in parents], dtype=np.float64)
     vb = np.array([b_parent[p] for p in parents], dtype=np.float64)
     rng = np.random.default_rng(seed)
@@ -290,3 +349,20 @@ def paired_wilcoxon_pvalue(a_vals: list[float], b_vals: list[float]) -> dict[str
         "median_delta": float(np.median(diff)),
         "p_value": float(res.pvalue),
     }
+
+
+__all__ = [
+    "CATALOG_DELTAS",
+    "be_to_rdkit_mol",
+    "bond_change_set",
+    "decode_be_conserved",
+    "evaluate_catalog_query",
+    "exact_mcnemar_pvalue",
+    "is_valid_product_be",
+    "paired_parent_bootstrap",
+    "paired_wilcoxon_pvalue",
+    "parent_group_means",
+    "parent_grouped_bootstrap",
+    "reactant_automorphisms",
+    "wilson_ci",
+]

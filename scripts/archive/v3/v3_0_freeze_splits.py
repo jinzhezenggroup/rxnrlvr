@@ -59,7 +59,7 @@ from rxnrlvr.data import (
     split_radical_worlds,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_MAX_OUTPUT_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB cap per Issue #10
 DEFAULT_EF_CALL_CAP = 7_443  # 7,446 Issue #10 cap minus 3 tblite scouting calls (board #15/#18)
 

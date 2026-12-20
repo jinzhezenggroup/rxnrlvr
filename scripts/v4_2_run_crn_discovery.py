@@ -22,12 +22,10 @@ for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUME
     os.environ[_var] = "1"
 
 import argparse
-import hashlib
 import json
 import math
 import re
 import socket
-import subprocess
 import sys
 import time
 from dataclasses import asdict
@@ -37,20 +35,67 @@ from typing import Any
 
 import numpy as np
 
-from rxnrlvr.crn.explorer import (
+from rxnrlvr.crn import (
     CRNConfig,
     CRNResult,
     OpenCRNExplorer,
     compute_eyring_branching,
     export_intermediates_records,
 )
-from rxnrlvr.data import load_records_npz, molecular_formula, read_refdata_xyz, save_records_npz
+from rxnrlvr.data import (
+    load_records_npz,
+    molecular_formula,
+    read_refdata_xyz,
+    save_records_npz,
+    validate_manifest_split_role,
+)
 from rxnrlvr.geometry import SYMBOL_TO_Z
+from rxnrlvr.io_utils import (
+    assert_not_mapping_key_path,
+    atomic_write_json as _io_atomic_write_json,
+    default_data_dir,
+    safe_git_sha,
+    sanitize_json_obj,
+    sha256_file,
+)
 from rxnrlvr.oracles import build_oracle
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_OUT_DIR = Path("/data/lhshen/rxnrlvr/v4/crn")
-FORBIDDEN_KEY_TOKENS: tuple[str, ...] = ("mapping_key", "arm_mapping")
+DEFAULT_OUT_DIR = default_data_dir() / "v4" / "crn"
+
+ALLOWED_ONLINE_ORACLES: frozenset[str] = frozenset({"tblite_gfn2_xtb", "mock"})
+FORBIDDEN_ORACLES: frozenset[str] = frozenset(
+    {
+        "pyscf",
+        "gpu4pyscf",
+        "pyscf_dft",
+        "hybrid_dft",
+        "track_a",
+        "generativeqc",
+        "gqc",
+        "track_b",
+        "gqc_rxn_3c",
+        "aimnet2",
+        "aimnet2_wb97m_d3",
+        "aimnet2_wb97m",
+        "aimnet2_rxn",
+        "hybrid_aimnet2_tblite",
+        "routed_aimnet2_tblite",
+    }
+)
+
+
+def validate_online_oracle_name(name: str) -> str:
+    """Strictly allow only online discovery oracles (``tblite_gfn2_xtb`` or ``mock``); reject DFT/auditors."""
+    key = str(name).strip().lower()
+    if key in FORBIDDEN_ORACLES or "dft" in key or "pyscf" in key or "generativeqc" in key or "gqc" in key:
+        raise ValueError(
+            f"V4.2 CRN discovery strictly forbids DFT / black-box auditor oracle {name!r} "
+            "(0 DFT calls allowed during discovery; use scripts/v4_2_certify_crn_dft.py for DFT certification)."
+        )
+    if key not in ALLOWED_ONLINE_ORACLES:
+        raise ValueError(f"Unsupported discovery oracle {name!r}. Allowed: {sorted(ALLOWED_ONLINE_ORACLES)}.")
+    return key
 
 
 def _utc_now_iso() -> str:
@@ -58,24 +103,11 @@ def _utc_now_iso() -> str:
 
 
 def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    return sha256_file(path)
 
 
 def _git_sha(root: Path) -> str:
-    try:
-        out = subprocess.check_output(
-            ["git", "-C", str(root), "rev-parse", "HEAD"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=5,
-        ).strip()
-        return out or "unknown"
-    except Exception:
-        return "unknown"
+    return safe_git_sha(root)
 
 
 def _slug(text: str, default: str = "item") -> str:
@@ -84,56 +116,21 @@ def _slug(text: str, default: str = "item") -> str:
 
 
 def _assert_not_blind_key(path: Path) -> None:
-    names = [path.name.lower()]
+    assert_not_mapping_key_path(Path(path.name), context="v4_2_run_crn_discovery")
     try:
-        rn = path.resolve().name.lower()
-        if rn not in names:
-            names.append(rn)
+        rn = path.resolve().name
+        if rn != path.name:
+            assert_not_mapping_key_path(Path(rn), context="v4_2_run_crn_discovery")
     except OSError:
         pass
-    for nm in names:
-        for tok in FORBIDDEN_KEY_TOKENS:
-            if tok in nm:
-                raise ValueError(f"Refusing to open forbidden blind-key file: {path}")
 
 
 def _json_sanitize(obj: Any) -> Any:
-    if isinstance(obj, dict):
-        return {str(k): _json_sanitize(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_json_sanitize(v) for v in obj]
-    if isinstance(obj, np.ndarray):
-        return _json_sanitize(obj.tolist())
-    if isinstance(obj, (np.bool_, bool)):
-        return bool(obj)
-    if isinstance(obj, (np.floating, float)):
-        fv = float(obj)
-        return fv if math.isfinite(fv) else None
-    if isinstance(obj, (np.integer, int)):
-        return int(obj)
-    if isinstance(obj, Path):
-        return str(obj)
-    return obj
+    return sanitize_json_obj(obj)
 
 
 def _atomic_write_json(path: Path, payload: Any) -> str:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    raw = (json.dumps(_json_sanitize(payload), indent=2, allow_nan=False) + "\n").encode("utf-8")
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    with tmp.open("wb") as fh:
-        fh.write(raw)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
-    digest = hashlib.sha256(raw).hexdigest()
-    sidecar = Path(f"{path}.sha256")
-    tmp_sc = sidecar.with_name(f".{sidecar.name}.tmp.{os.getpid()}")
-    with tmp_sc.open("wb") as fh:
-        fh.write(f"{digest}  {path.name}\n".encode("utf-8"))
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp_sc, sidecar)
-    return digest
+    return _io_atomic_write_json(path, payload, write_sha256=True)
 
 
 def _parse_float_list(spec: str) -> tuple[float, ...]:
@@ -484,6 +481,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--export-intermediates", action="store_true")
     ap.add_argument("--intermediates-include-root", action="store_true")
     ap.add_argument("--temperatures-k", type=str, default="298.15,600.0,1000.0")
+    ap.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Optional frozen split manifest JSON validated fail-closed via validate_manifest_split_role.",
+    )
+    ap.add_argument(
+        "--manifest-expected-role",
+        type=str,
+        default=None,
+        help="Optional expected manifest split role for --npz when --manifest is passed (e.g., blind_test, dev, rl_pool).",
+    )
+    ap.add_argument("--dry-run", action="store_true", help="Validate inputs/guards/manifest and print run plan without oracle calls.")
     return ap
 
 
@@ -495,8 +505,42 @@ def main(argv: list[str] | None = None) -> int:
     if args.ckpt is not None and not args.ckpt.is_file():
         raise FileNotFoundError(f"Checkpoint not found: {args.ckpt}")
 
+    oracle_name = validate_online_oracle_name(args.oracle_name)
     temps = _parse_float_list(args.temperatures_k)
+
+    manifest_validation: dict[str, Any] | None = None
+    if args.manifest is not None:
+        file_map = {args.npz.name: args.npz} if args.npz is not None else None
+        manifest_validation = validate_manifest_split_role(
+            args.manifest,
+            expected_role=args.manifest_expected_role,
+            file_sha256_map=file_map,
+        )
+
     targets = _load_target_reactants(args)
+    if args.dry_run:
+        plan = {
+            "schema": "rxnrlvr-v4-2-crn-dry-run/v1",
+            "status": "dry_run_ok",
+            "dry_run": True,
+            "mode": str(args.mode),
+            "label": str(args.label),
+            "oracle_name": oracle_name,
+            "dft_calls_used": 0,
+            "ckpt": str(args.ckpt) if args.ckpt is not None else None,
+            "ckpt_sha256": _sha256_file(args.ckpt) if args.ckpt is not None else None,
+            "zero_spin_cond": bool(args.zero_spin_cond),
+            "n_targets": len(targets),
+            "reactant_ids": [str(t["reaction_id"]) for t in targets],
+            "temperatures_k": list(temps),
+            "max_oracle_calls": int(args.max_oracle_calls),
+            "out_dir": str(args.out_dir),
+            "manifest_validation": manifest_validation,
+            "repo_commit": _git_sha(REPO_ROOT),
+        }
+        print(json.dumps(_json_sanitize(plan), indent=2, allow_nan=False))
+        return 0
+
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     model: Any = None
@@ -519,7 +563,9 @@ def main(argv: list[str] | None = None) -> int:
         ckpt_sha = _sha256_file(args.ckpt)
         model, _meta = load_checkpoint(args.ckpt, device=dev, use_ema=not bool(args.no_ema))
 
-    oracle = build_oracle(args.oracle_name)
+    oracle = build_oracle(oracle_name)
+    if bool(getattr(getattr(oracle, "capabilities", None), "is_non_circular_auditor", False)):
+        raise ValueError(f"Refusing non-circular DFT auditor oracle {oracle_name!r} during CRN discovery.")
     safe_label = _slug(args.label, default="crn")
     t_all = time.monotonic()
 

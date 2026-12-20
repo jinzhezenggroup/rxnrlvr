@@ -49,12 +49,9 @@ for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUME
 import argparse
 import csv
 import datetime as _dt
-import hashlib
-import importlib.util
 import json
 import re
 import socket
-import subprocess
 import sys
 import tarfile
 import tempfile
@@ -77,6 +74,7 @@ from rxnrlvr.data import (
     load_bh9_refdata_reactants_single_ended,
     load_records_npz,
     load_t1x_m0_records,
+    parse_qchem_reactant_log,
     precompute_reactant_electronic_features,
     reactant_molecularity,
     save_records_npz,
@@ -90,10 +88,17 @@ from rxnrlvr.geometry import (
     min_interatomic_distance,
     valence_electrons,
 )
+from rxnrlvr.io_utils import (
+    assert_not_mapping_key_path,
+    atomic_write_json,
+    default_data_dir,
+    safe_git_sha,
+    sha256_file,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-CANONICAL_FROZEN_V3_DIR = Path("/data/lhshen/rxnrlvr/frozen_v3")
-DEFAULT_FROZEN_V4_DIR = Path("/data/lhshen/rxnrlvr/frozen_v4")
+CANONICAL_FROZEN_V3_DIR = default_data_dir() / "frozen_v3"
+DEFAULT_FROZEN_V4_DIR = default_data_dir() / "frozen_v4"
 V3_UPGRADE_FILENAMES: tuple[str, ...] = (
     "dev_hypothesis_radicals.npz",
     "v3_radical_rl_pool.npz",
@@ -102,41 +107,24 @@ V3_UPGRADE_FILENAMES: tuple[str, ...] = (
 )
 _RDB7_ID_RE = re.compile(r"^rdb7_rad_(\d{6})$")
 _PRODUCT_LOG_RE = re.compile(r"^p\d{6}(?:_\d+)?\.log$")
-_BLIND_KEY_RE = re.compile(r"(mapping_key|blind.*key)", re.IGNORECASE)
 
 
 def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        while True:
-            chunk = fh.read(1024 * 1024)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
+    return sha256_file(path)
 
 
 def _safe_git_sha(repo_root: Path) -> str:
+    return safe_git_sha(repo_root)
+
+
+def _assert_basename_not_mapping_key(path: Path, *, context: str = "") -> None:
+    assert_not_mapping_key_path(Path(path.name), context=context)
     try:
-        out = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"],
-            cwd=repo_root,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        ).strip()
-        return out if out else "unknown"
-    except Exception:
-        return "unknown"
-
-
-def _load_rdb7_converter_module() -> Any:
-    script_path = Path(__file__).resolve().parent / "v3_0_convert_rdb7_rad.py"
-    spec = importlib.util.spec_from_file_location("rxnrlvr_v3_0_convert_rdb7_rad", script_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Could not load converter module from {script_path}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+        rname = path.resolve().name
+        if rname != path.name:
+            assert_not_mapping_key_path(Path(rname), context=context)
+    except OSError:
+        pass
 
 
 def _inchi_formula(inchi: str) -> str:
@@ -153,12 +141,9 @@ def _assert_safe_output_paths(v3_dir: Path, out_dir: Path, out_manifest: Path) -
     v3_d = v3_dir.resolve()
     if out_d == v3_d or out_d == CANONICAL_FROZEN_V3_DIR.resolve():
         raise ValueError(f"Refusing to write v4 outputs into frozen_v3 directory: {out_dir}")
-    if _BLIND_KEY_RE.search(out_manifest.name):
-        raise ValueError(f"Refusing to write to blind-key-like path: {out_manifest}")
+    _assert_basename_not_mapping_key(out_manifest, context="out_manifest")
     if out_manifest.name.startswith("v3_"):
         raise ValueError(f"Refusing to overwrite v3 manifest filename: {out_manifest}")
-    if out_manifest.resolve().parent == (REPO_ROOT / "manifests").resolve() and out_manifest.name.startswith("v3_"):
-        raise ValueError(f"Refusing to overwrite frozen v3 manifest: {out_manifest}")
 
 
 def _fmt_unique_vals(vals: set[float]) -> list[int | float]:
@@ -558,7 +543,6 @@ def _harvest_rdb7_products(
 
     Never opens ``ts*.log`` or ``r*.log`` members and never writes ``pinchi``/``psmi`` into output records.
     """
-    conv_mod = _load_rdb7_converter_module()
     if not csv_path.exists():
         raise FileNotFoundError(f"RDB7-Rad CSV not found: {csv_path}")
     if not tar_path.exists():
@@ -735,7 +719,7 @@ def _harvest_rdb7_products(
                     n_unimol_opened += 1
                     opened_unimol.add(mname)
                     try:
-                        parsed_unimol[mname] = conv_mod.parse_qchem_reactant_log(
+                        parsed_unimol[mname] = parse_qchem_reactant_log(
                             text, label=mname, allow_other_states=False
                         )
                     except ValueError:
@@ -744,7 +728,7 @@ def _harvest_rdb7_products(
                     n_multifrag_opened += 1
                     opened_multifrag.add(mname)
                     try:
-                        parsed_multifrag[mname] = conv_mod.parse_qchem_reactant_log(
+                        parsed_multifrag[mname] = parse_qchem_reactant_log(
                             text, label=mname, allow_other_states=False
                         )
                     except ValueError:
@@ -1152,28 +1136,37 @@ def _parse_extra_specs(specs: Sequence[str]) -> list[tuple[str, Path]]:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
+    data_dir = default_data_dir()
     ap = argparse.ArgumentParser(
         description="Build Milestone v4 Kekulé-upgraded and expanded R-only radical pools."
     )
     ap.add_argument("--upgrade-v3-splits", action="store_true", help="Mode A: upgrade frozen_v3 splits with Kekulé b_r.")
     ap.add_argument("--build-expanded-pool", action="store_true", help="Mode B: build expanded v4 RL pool + blind test.")
-    ap.add_argument("--v3-dir", type=Path, default=CANONICAL_FROZEN_V3_DIR)
-    ap.add_argument("--out-dir", type=Path, default=DEFAULT_FROZEN_V4_DIR)
+    ap.add_argument("--v3-dir", type=Path, default=data_dir / "frozen_v3")
+    ap.add_argument("--out-dir", type=Path, default=data_dir / "frozen_v4")
     ap.add_argument("--out-manifest", type=Path, default=REPO_ROOT / "manifests" / "v4_radical_splits_v1.json")
-    ap.add_argument("--t1x-dir", type=Path, default=Path("/data/lhshen/rxnrlvr/frozen"))
+    ap.add_argument("--t1x-dir", type=Path, default=data_dir / "frozen")
     ap.add_argument(
         "--t1x-m0-npz",
         type=Path,
-        default=Path(os.environ.get("RXNRLVR_T1X_NPZ", str(Path.home() / "data/t1x/t1x_m0_v1.npz"))),
+        default=Path(os.environ.get("RXNRLVR_T1X_NPZ", str(data_dir / "t1x" / "t1x_m0_v1.npz"))),
     )
     ap.add_argument("--skip-world-a", action="store_true", help="Skip World A T1x (synthetic tests only).")
-    ap.add_argument("--rdb7-csv", type=Path, default=Path("/data/lhshen/rxnrlvr/external/rdb7_rad/wb97xd3_rad.csv"))
-    ap.add_argument("--rdb7-tar", type=Path, default=Path("/data/lhshen/rxnrlvr/external/rdb7_rad/wb97xd3_rad.tar.gz"))
+    ap.add_argument("--rdb7-csv", type=Path, default=data_dir / "external" / "rdb7_rad" / "wb97xd3_rad.csv")
+    ap.add_argument("--rdb7-tar", type=Path, default=data_dir / "external" / "rdb7_rad" / "wb97xd3_rad.tar.gz")
     ap.add_argument("--tar-prefix", type=str, default="wb97xd3_rad")
     ap.add_argument("--skip-rdb7-products", action="store_true")
     ap.add_argument("--include-bh9-open-shell", action="store_true")
-    ap.add_argument("--refdata-root", type=Path, default=Path("/data/lhshen/xtbflow-v2/datasets/refdata"))
-    ap.add_argument("--bh9-frozen-dir", type=Path, default=Path("/data/lhshen/xtbflow-v2/frozen"))
+    ap.add_argument(
+        "--refdata-root",
+        type=Path,
+        default=Path(os.environ.get("RXNRLVR_REFDATA_ROOT", str(data_dir / "external" / "refdata"))),
+    )
+    ap.add_argument(
+        "--bh9-frozen-dir",
+        type=Path,
+        default=Path(os.environ.get("RXNRLVR_BH9_FROZEN_DIR", str(data_dir / "frozen_bh9"))),
+    )
     ap.add_argument("--v2-manifest", type=Path, default=REPO_ROOT / "manifests" / "ood_splits_v1.json")
     ap.add_argument("--no-block-v2-bh9-blind", action="store_true", help="Do not block v2 bh9_blind_test formulas from v4 blind.")
     ap.add_argument("--exclude-bh9-family", action="append", default=[])
@@ -1231,21 +1224,20 @@ def build_v4_radical_pool(args: argparse.Namespace) -> dict[str, Any]:
     v3_before_audit: dict[str, Any] = {}
     v3_source_meta: dict[str, Any] = {}
 
-    if args.upgrade_v3_splits or args.build_expanded_pool:
-        for fname in V3_UPGRADE_FILENAMES:
-            stem = Path(fname).stem
-            p = args.v3_dir / fname
-            if not p.exists():
-                if args.allow_missing_optional_splits or (
-                    (not args.upgrade_v3_splits) and stem not in ("v3_radical_rl_pool", "v3_radical_blind_test", "dev_hypothesis_radicals")
-                ):
-                    v3_loaded[stem] = []
-                    continue
-                raise FileNotFoundError(f"Required frozen_v3 split not found: {p}")
-            recs = load_records_npz(p, require_single_ended=True)
-            v3_loaded[stem] = recs
-            v3_source_meta[stem] = {"path": str(p), "sha256": _sha256_file(p), "n_records": len(recs)}
-            v3_before_audit[stem] = audit_be_encoding(recs)
+    for fname in V3_UPGRADE_FILENAMES:
+        stem = Path(fname).stem
+        p = args.v3_dir / fname
+        if not p.exists():
+            if args.allow_missing_optional_splits or (
+                (not args.upgrade_v3_splits) and stem not in ("v3_radical_rl_pool", "v3_radical_blind_test", "dev_hypothesis_radicals")
+            ):
+                v3_loaded[stem] = []
+                continue
+            raise FileNotFoundError(f"Required frozen_v3 split not found: {p}")
+        recs = load_records_npz(p, require_single_ended=True)
+        v3_loaded[stem] = recs
+        v3_source_meta[stem] = {"path": str(p), "sha256": _sha256_file(p), "n_records": len(recs)}
+        v3_before_audit[stem] = audit_be_encoding(recs)
 
     if args.upgrade_v3_splits:
         for stem, recs in v3_loaded.items():
@@ -1365,8 +1357,7 @@ def build_v4_radical_pool(args: argparse.Namespace) -> dict[str, Any]:
 
         extra_stats: dict[str, int] = {}
         for name, ep in _parse_extra_specs(args.extra_radical_npz):
-            if _BLIND_KEY_RE.search(ep.name):
-                raise ValueError(f"Refusing to open blind-key-like path: {ep}")
+            _assert_basename_not_mapping_key(ep, context="extra_radical_npz")
             erecs = load_records_npz(ep, include_targets=False)
             e_up: list[ReactionRecord] = []
             for r in erecs:
@@ -1685,8 +1676,7 @@ def build_v4_radical_pool(args: argparse.Namespace) -> dict[str, Any]:
         target_manifest = args.out_manifest.with_suffix(".failed.json")
     elif args.dry_run:
         target_manifest = args.out_manifest.with_suffix(".dry_run.json")
-    target_manifest.parent.mkdir(parents=True, exist_ok=True)
-    target_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    atomic_write_json(target_manifest, manifest, write_sha256=False)
     manifest["_written_manifest_path"] = str(target_manifest)
     return manifest
 

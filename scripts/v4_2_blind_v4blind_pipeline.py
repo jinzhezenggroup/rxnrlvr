@@ -52,8 +52,8 @@ import json
 import math
 import re
 import socket
-import subprocess
 import sys
+import uuid
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -66,8 +66,17 @@ if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
 
 import numpy as np
 
-from rxnrlvr.data import load_records_npz
+from rxnrlvr.data import load_records_npz, validate_manifest_split_role
 from rxnrlvr.geometry import kabsch_rmsd
+from rxnrlvr.io_utils import (
+    assert_no_blind_key_fields,
+    assert_not_mapping_key_path as _io_assert_not_mapping_key_path,
+    atomic_write_json as _io_atomic_write_json,
+    safe_git_sha,
+    sanitize_json_obj,
+    sha256_bytes,
+    sha256_file,
+)
 from rxnrlvr.rlvr.metrics import (
     exact_mcnemar_pvalue,
     paired_wilcoxon_pvalue,
@@ -179,6 +188,8 @@ AUDIT_FORBIDDEN_CAND_SUBSTRINGS: tuple[str, ...] = (
     "source_",
     "discovered_by",
     "k_index",
+    "k_idx",
+    "sample_idx",
     "parent_rank",
     "uuid_to_members",
 )
@@ -225,29 +236,12 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
 def file_sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    return sha256_file(path)
 
 
 def _git_sha(repo_root: Path) -> str:
-    try:
-        out = subprocess.check_output(
-            ["git", "-C", str(repo_root), "rev-parse", "--short=12", "HEAD"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=3,
-        ).strip()
-        return out or "unknown"
-    except Exception:
-        return "unknown"
+    return safe_git_sha(repo_root)
 
 
 def _derive_seed(base_seed: int, label: str) -> int:
@@ -257,45 +251,29 @@ def _derive_seed(base_seed: int, label: str) -> int:
 
 def json_sanitize(obj: Any) -> Any:
     """Recursively convert NumPy scalars / NaN / Inf to strict RFC-8259 JSON (bool before int)."""
-    if isinstance(obj, dict):
-        return {str(k): json_sanitize(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [json_sanitize(v) for v in obj]
-    if isinstance(obj, np.ndarray):
-        return json_sanitize(obj.tolist())
-    if isinstance(obj, (np.bool_, bool)):
-        return bool(obj)
-    if isinstance(obj, (np.floating, float)):
-        fv = float(obj)
-        return fv if math.isfinite(fv) else None
-    if isinstance(obj, (np.integer, int)):
-        return int(obj)
-    if isinstance(obj, Path):
-        return str(obj)
-    return obj
+    return sanitize_json_obj(obj)
 
 
-def atomic_write_json(path: Path, payload: Any) -> str:
+def atomic_write_json(path: Path, payload: Any, *, write_sha256: bool = False) -> str:
     """Atomically write strict RFC-8259 JSON (``allow_nan=False``) and return SHA-256 hex."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    raw = (json.dumps(json_sanitize(payload), indent=2, allow_nan=False) + "\n").encode("utf-8")
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    with tmp.open("wb") as fh:
-        fh.write(raw)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
-    return sha256_bytes(raw)
+    return _io_atomic_write_json(path, payload, write_sha256=write_sha256)
 
 
 def write_sha256_sidecar(target_path: Path, digest: str) -> Path:
     sidecar = Path(f"{target_path}.sha256")
-    tmp = sidecar.with_name(f".{sidecar.name}.tmp.{os.getpid()}")
-    with tmp.open("wb") as fh:
-        fh.write(f"{digest}  {target_path.name}\n".encode("utf-8"))
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, sidecar)
+    tmp = sidecar.with_name(f".{sidecar.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:12]}")
+    try:
+        with tmp.open("wb") as fh:
+            fh.write(f"{digest}  {target_path.name}\n".encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, sidecar)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return sidecar
 
 
@@ -347,20 +325,7 @@ def _safe_float_for_sort(val: Any, default: float = float("inf")) -> float:
 
 def assert_path_not_mapping_key(path: Path) -> None:
     """Refuse any path whose name or resolved name contains ``mapping_key`` or ``arm_mapping``."""
-    names_to_check = [path.name.lower(), str(path).lower()]
-    try:
-        resolved = path.resolve()
-        names_to_check.append(resolved.name.lower())
-        names_to_check.append(str(resolved).lower())
-    except OSError:
-        pass
-    for nm in names_to_check:
-        for tok in FORBIDDEN_PATH_TOKENS:
-            if tok in nm:
-                raise ValueError(
-                    f"Blinding violation: refusing forbidden mapping-key path {path!s} "
-                    f"(matched {tok!r})."
-                )
+    _io_assert_not_mapping_key_path(path, context="v4_2_blind_v4blind_pipeline")
 
 
 def assert_opaque_token_clean(token: str, *, source_path: Path) -> None:
@@ -389,6 +354,8 @@ def assert_anon_json_clean(
     allow_membership_keys: bool = False,
 ) -> None:
     """Recursively verify a JSON payload contains ZERO arm/label/mapping keys or arm tokens."""
+    if not allow_membership_keys:
+        assert_no_blind_key_fields(payload, context=context)
     violations: list[str] = []
 
     def _walk(obj: Any, path: str, field_name: str) -> None:
@@ -762,12 +729,29 @@ def build_blind_queue(
     stationary_grad_rms_tol: float = DEFAULT_STATIONARY_GRAD_RMS_TOL,
     stationary_grad_max_tol: float = DEFAULT_STATIONARY_GRAD_MAX_TOL,
     allow_improper_reflection: bool = False,
+    prefix_freeze: bool = True,
+    dedup_scope: str = "auto",
 ) -> dict[str, Any]:
-    """Build strictly blinded, zero-``K=1``-bias DFT audit queue and opaque token membership."""
+    """Build strictly blinded, zero-``K=1``-bias DFT audit queue and opaque token membership.
+
+    Prefix-freeze invariant (PR #15 P0-2):
+    - When ``prefix_freeze=True`` (default), candidates are processed strictly in ascending
+      ``k_idx`` order so a later ``K=4`` proposal NEVER retroactively replaces an earlier
+      ``K=1/2`` cluster representative.
+    - ``dedup_scope="per_token"`` (automatically enabled under ``dedup_scope="auto"`` whenever
+      candidates carry ``k_idx``) freezes each ``(token, reactant_id, cluster)`` representative
+      independently per opaque token so another arm's lower-gradient geometry NEVER replaces
+      an earlier representative.
+    """
     if not (math.isfinite(float(dedup_rmsd_tol)) and float(dedup_rmsd_tol) > 0.0):
         raise ValueError(f"--dedup-rmsd-tol must be finite and > 0, got {dedup_rmsd_tol!r}")
     if not math.isfinite(float(low_barrier_max_kcal)):
         raise ValueError(f"--low-barrier-max-kcal must be finite, got {low_barrier_max_kcal!r}")
+    scope_req = str(dedup_scope).lower().strip()
+    if scope_req not in ("auto", "per_token", "cross_token"):
+        raise ValueError(
+            f"Unknown dedup_scope {dedup_scope!r}; expected 'auto', 'per_token', or 'cross_token'."
+        )
 
     exports = discover_anon_exports(anon_dir, split_name)
     token_files_meta: dict[str, dict[str, Any]] = {}
@@ -799,14 +783,32 @@ def build_blind_queue(
                 )
             )
 
-    # Sort deterministically using strictly token-free physics keys so representative selection
-    # is invariant to token names and input file order.
+    if bool(prefix_freeze):
+        missing_k_tokens = sorted({str(rec["token"]) for rec in all_raw if rec["k_idx"] is None})
+        if missing_k_tokens:
+            raise ValueError(
+                f"prefix_freeze=True requires explicit 'k_idx' (or 'sample_idx') on every candidate "
+                f"to enforce sequential prefix-K freezing, but missing in token(s) {missing_k_tokens[:5]}. "
+                "Export candidates with updated scripts/v4_1_train_and_eval.py or pass --no-prefix-freeze "
+                "only for legacy exports lacking k_idx."
+            )
+    if scope_req == "auto":
+        eff_dedup_scope = "per_token" if bool(prefix_freeze) else "cross_token"
+    else:
+        eff_dedup_scope = scope_req
+
+    # Sort deterministically using strictly token-free physics keys (with prefix K first when
+    # prefix_freeze=True) so earlier-K representatives are frozen sequentially and never
+    # retroactively replaced by later-K proposals, while remaining invariant to token names
+    # and input file ordering.
     indexed: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     for rec in all_raw:
         ts_arr = rec["ts_coords_ang"]
+        k_sort = int(rec["k_idx"]) if (bool(prefix_freeze) and rec["k_idx"] is not None) else 10**9
         sort_key = (
             rec["reactant_id"],
             rec["canonical_channel_key"],
+            k_sort,
             0 if rec["stationary_ok"] else 1,
             _safe_float_for_sort(rec["gfn2_grad_rms_eh_bohr"], float("inf")),
             _safe_float_for_sort(rec["gfn2_barrier_fwd_kcal"], float("inf")),
@@ -817,11 +819,17 @@ def build_blind_queue(
         indexed.append((sort_key, rec))
     indexed.sort(key=lambda pair: pair[0])
 
-    # Greedy deduplication within (reactant_id, canonical_channel_key) by aligned heavy-atom TS RMSD <= tol.
-    buckets: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    # Greedy sequential deduplication:
+    # - per_token: within (token, reactant_id, canonical_channel_key) -> strict per-arm/prefix freeze
+    # - cross_token: within (reactant_id, canonical_channel_key) -> sequential by k_sort then grad
+    buckets: dict[tuple[str, ...], list[dict[str, Any]]] = {}
     clusters: list[dict[str, Any]] = []
     for _sk, rec in indexed:
-        bkey = (rec["reactant_id"], rec["canonical_channel_key"])
+        bkey: tuple[str, ...] = (
+            (rec["token"], rec["reactant_id"], rec["canonical_channel_key"])
+            if eff_dedup_scope == "per_token"
+            else (rec["reactant_id"], rec["canonical_channel_key"])
+        )
         b_list = buckets.setdefault(bkey, [])
         z_arr = np.asarray(rec["atomic_numbers"], dtype=np.int32)
         ts_arr = rec["ts_coords_ang"]
@@ -976,6 +984,9 @@ def build_blind_queue(
         "dedup_rmsd_tol_ang": float(dedup_rmsd_tol),
         "dedup_atom_scope": "heavy_atoms_ge3_else_all",
         "dedup_alignment_group": "O(3)" if allow_improper_reflection else "SO(3)",
+        "dedup_scope_requested": scope_req,
+        "dedup_scope_effective": eff_dedup_scope,
+        "prefix_freeze": bool(prefix_freeze),
         "low_barrier_priority_max_kcal": float(low_barrier_max_kcal),
         "queue_ordering": "tier_le_low_barrier_then_stationary_ok_then_gfn2_barrier_fwd_zero_k1_bias",
         "stationary_grad_rms_tol_eh_bohr": float(stationary_grad_rms_tol),
@@ -994,8 +1005,8 @@ def build_blind_queue(
     assert_anon_json_clean(queue_payload, context=str(queue_path))
     assert_queue_compatible_with_audit(queue_payload)
 
-    queue_sha = atomic_write_json(queue_path, queue_payload)
-    queue_sha_path = write_sha256_sidecar(queue_path, queue_sha)
+    queue_sha = atomic_write_json(queue_path, queue_payload, write_sha256=True)
+    queue_sha_path = Path(f"{queue_path}.sha256")
 
     # Build opaque token -> member list (includes both in-queue and truncated candidates so
     # decode can accurately report unaudited counts; ZERO arm names anywhere!).
@@ -1037,6 +1048,9 @@ def build_blind_queue(
         "queue_file": queue_path.name,
         "queue_sha256": queue_sha,
         "dedup_rmsd_tol_ang": float(dedup_rmsd_tol),
+        "dedup_scope_requested": scope_req,
+        "dedup_scope_effective": eff_dedup_scope,
+        "prefix_freeze": bool(prefix_freeze),
         "low_barrier_max_kcal": float(low_barrier_max_kcal),
         "max_queue": int(max_queue) if (max_queue is not None and int(max_queue) > 0) else None,
         "n_tokens": len(exports),
@@ -1051,8 +1065,8 @@ def build_blind_queue(
     }
     assert_anon_json_clean(membership_payload, context=str(membership_path), allow_membership_keys=True)
 
-    membership_sha = atomic_write_json(membership_path, membership_payload)
-    membership_sha_path = write_sha256_sidecar(membership_path, membership_sha)
+    membership_sha = atomic_write_json(membership_path, membership_payload, write_sha256=True)
+    membership_sha_path = Path(f"{membership_path}.sha256")
 
     return {
         "queue_path": str(queue_path),
@@ -1068,6 +1082,8 @@ def build_blind_queue(
         "n_queue_candidates": len(queue_candidates),
         "n_low_barrier_in_queue": n_low_in_queue,
         "n_reactants_in_queue": len(reactants_in_queue),
+        "dedup_scope_effective": eff_dedup_scope,
+        "prefix_freeze": bool(prefix_freeze),
     }
 
 
@@ -1235,12 +1251,23 @@ def _discover_mapping_keys(
         seen_arm_tags[arm_tag] = kp
 
         zero_spin_cond: bool | None = None
+        train_oracle_calls_used: int | None = None
+        eval_split_oracle_calls: int | None = None
         summary_path = kp.parent / "summary.json"
         if summary_path.is_file():
             try:
                 sdata = json.loads(summary_path.read_text(encoding="utf-8"))
-                if isinstance(sdata, dict) and isinstance(sdata.get("zero_spin_cond"), bool):
-                    zero_spin_cond = bool(sdata["zero_spin_cond"])
+                if isinstance(sdata, dict):
+                    if isinstance(sdata.get("zero_spin_cond"), bool):
+                        zero_spin_cond = bool(sdata["zero_spin_cond"])
+                    tc = sdata.get("train_oracle_calls_used")
+                    if isinstance(tc, (int, float)) and not isinstance(tc, bool) and math.isfinite(float(tc)):
+                        train_oracle_calls_used = int(tc)
+                    ev_sp = sdata.get("eval_splits")
+                    if isinstance(ev_sp, dict) and isinstance(ev_sp.get(split_name), dict):
+                        ec = ev_sp[split_name].get("oracle_calls")
+                        if isinstance(ec, (int, float)) and not isinstance(ec, bool) and math.isfinite(float(ec)):
+                            eval_split_oracle_calls = int(ec)
             except Exception:
                 pass
 
@@ -1254,6 +1281,8 @@ def _discover_mapping_keys(
             "raw_arm": data.get("arm"),
             "seed": data.get("seed"),
             "zero_spin_cond": zero_spin_cond,
+            "train_oracle_calls_used": train_oracle_calls_used,
+            "eval_split_oracle_calls": eval_split_oracle_calls,
             "anon_file": anon_fname or tf_info.get("anon_file"),
             "anon_sha256": anon_sha or exp_anon_sha or None,
             "mapping_key_path": str(kp),
@@ -1373,6 +1402,399 @@ def _compare_arms_at_k(
     }
 
 
+def compute_breakeven_n_star(
+    *,
+    baseline_arm: str,
+    arm_tag: str,
+    primary_k: int,
+    n_parents: int,
+    c_train_ef_calls: int | float | None,
+    ref_test_ef_calls: int | float | None,
+    arm_test_ef_calls: int | float | None,
+    ref_ge1_count: int,
+    arm_ge1_count: int,
+) -> dict[str, Any]:
+    """Compute break-even N* explicitly disambiguating hit-parent vs input-parent units (PR #15 P1-7).
+
+    Never conflates ``n_star_hit_parents`` (units: hit parents with >=1 certified channel)
+    with ``n_star_input_parents`` (units: total input parents queried).
+    """
+    ct = _finite_float_or_none(c_train_ef_calls)
+    r_ef = _finite_float_or_none(ref_test_ef_calls)
+    a_ef = _finite_float_or_none(arm_test_ef_calls)
+
+    ref_ef_per_hit = (r_ef / float(ref_ge1_count)) if (r_ef is not None and ref_ge1_count > 0) else None
+    arm_ef_per_hit = (a_ef / float(arm_ge1_count)) if (a_ef is not None and arm_ge1_count > 0) else None
+    ref_ef_per_input = (r_ef / float(n_parents)) if (r_ef is not None and n_parents > 0) else None
+    arm_ef_per_input = (a_ef / float(n_parents)) if (a_ef is not None and n_parents > 0) else None
+
+    saved_per_hit: float | None = None
+    n_star_hit_parents: float | None = None
+    if (
+        arm_tag != baseline_arm
+        and ct is not None
+        and ct > 0.0
+        and ref_ef_per_hit is not None
+        and arm_ef_per_hit is not None
+    ):
+        saved_per_hit = ref_ef_per_hit - arm_ef_per_hit
+        if saved_per_hit > 0.0:
+            n_star_hit_parents = ct / saved_per_hit
+
+    saved_per_input: float | None = None
+    n_star_input_parents: float | None = None
+    if (
+        arm_tag != baseline_arm
+        and ct is not None
+        and ct > 0.0
+        and ref_ef_per_input is not None
+        and arm_ef_per_input is not None
+    ):
+        saved_per_input = ref_ef_per_input - arm_ef_per_input
+        if saved_per_input > 0.0 and arm_ge1_count >= ref_ge1_count and ref_ge1_count > 0:
+            n_star_input_parents = ct / saved_per_input
+
+    return {
+        "baseline_arm": baseline_arm,
+        "primary_k": int(primary_k),
+        "c_train_ef_calls": ct,
+        "ref_test_ef_calls": r_ef,
+        "arm_test_ef_calls": a_ef,
+        "ref_ge1_count": int(ref_ge1_count),
+        "arm_ge1_count": int(arm_ge1_count),
+        "n_parents": int(n_parents),
+        "ref_ef_per_hit_parent": ref_ef_per_hit,
+        "arm_ef_per_hit_parent": arm_ef_per_hit,
+        "ref_ef_per_input_parent": ref_ef_per_input,
+        "arm_ef_per_input_parent": arm_ef_per_input,
+        "ef_saved_per_hit_parent": saved_per_hit,
+        "ef_saved_per_input_parent": saved_per_input,
+        "n_star_hit_parents": n_star_hit_parents,
+        "n_star_input_parents": n_star_input_parents,
+        "units_note": (
+            "n_star_hit_parents has units of hit parents (ge1); "
+            "n_star_input_parents has units of total input parents queried "
+            "(reported only when arm hit count >= baseline hit count > 0)."
+        ),
+    }
+
+
+def _has_missing_observation(det: dict[str, Any]) -> bool:
+    return bool(
+        int(det.get("n_unaudited", 0)) > 0
+        or int(det.get("n_budget_exhausted", 0)) > 0
+        or int(det.get("n_prefix_contaminated", 0)) > 0
+    )
+
+
+def compute_coverage_and_verdict(
+    *,
+    arm_list: list[str],
+    baseline_arm: str,
+    segad_arm: str,
+    parent_ids: list[str],
+    primary_parent_details: dict[str, dict[str, dict[str, Any]]],
+    arms_primary_blocks: dict[str, dict[str, Any]],
+    paired_primary: dict[str, Any],
+    primary_k: int = 4,
+    delta_eq: float = 0.10,
+    min_joint_coverage_frac: float = 0.80,
+    n_boot: int = 10_000,
+    seed: int = 2026,
+) -> dict[str, Any]:
+    """Compute joint-parent coverage, missingness sensitivity, and fail-closed verdict (PR #15 P0-1).
+
+    Refuses definitive ``PIVOT_INIT`` or ``GO_*`` verdicts whenever coverage is below
+    ``min_joint_coverage_frac`` or flipping even 1 missing parent (or worst-case Manski
+    missingness assignment) reverses the verdict, emitting ``INCONCLUSIVE_UNDERCOVERED``.
+    """
+    n_parents = len(parent_ids)
+    k_label = f"K={int(primary_k)}"
+    trained_arms = [a for a in arm_list if a not in (baseline_arm, segad_arm)]
+    vs_base = paired_primary.get("vs_baseline", {}) if isinstance(paired_primary, dict) else {}
+
+    def _is_go_contrast(delta: float | None, ci95: list[float | None], mcn_p: float | None) -> bool:
+        return bool(
+            delta is not None
+            and delta > 0.0
+            and ci95[0] is not None
+            and ci95[0] > 0.0
+            and mcn_p is not None
+            and mcn_p < 0.05
+        )
+
+    def _select_go_label(winners: list[str]) -> str:
+        if any("nft" in a.lower() for a in winners):
+            return "GO_NFT_GAIN"
+        if any(a.startswith("D") or "distill" in a.lower() for a in winners):
+            return "GO_DISTILL_GAIN"
+        return "GO_RL_GAIN"
+
+    # 1. Raw (unguarded) verdict
+    winning_arms: list[str] = []
+    if baseline_arm in arms_primary_blocks and trained_arms:
+        for arm in trained_arms:
+            comp = vs_base.get(arm)
+            if not comp:
+                continue
+            g1 = comp["ge1"]
+            if _is_go_contrast(g1.get("delta"), g1.get("ci95", [None, None]), g1.get("mcnemar", {}).get("p_value")):
+                winning_arms.append(arm)
+
+    if baseline_arm not in arms_primary_blocks or not trained_arms:
+        raw_verdict = "INCONCLUSIVE"
+    elif winning_arms:
+        raw_verdict = _select_go_label(winning_arms)
+    else:
+        all_ruled_out = True
+        for arm in trained_arms:
+            comp = vs_base.get(arm)
+            if not comp:
+                all_ruled_out = False
+                break
+            hi95 = comp["ge1"]["ci95"][1]
+            if hi95 is None or float(hi95) > float(delta_eq):
+                all_ruled_out = False
+                break
+        raw_verdict = "PIVOT_INIT" if all_ruled_out else "INCONCLUSIVE"
+
+    # 2. Per-contrast joint-parent coverage & missingness sensitivity
+    by_contrast: dict[str, dict[str, Any]] = {}
+    all_missing_set: set[str] = set()
+    any_undercovered = False
+    any_one_flip = False
+    any_manski_flip = False
+
+    ref_details = primary_parent_details.get(baseline_arm, {})
+    ref_pp_map = (
+        {d["reactant_id"]: d for d in arms_primary_blocks[baseline_arm]["per_parent"]}
+        if baseline_arm in arms_primary_blocks
+        else {}
+    )
+    ref_hits_vec = np.asarray([1.0 if bool(ref_pp_map.get(p, {}).get("has_ge_1")) else 0.0 for p in parent_ids], dtype=np.float64)
+
+    for arm in trained_arms:
+        oth_details = primary_parent_details.get(arm, {})
+        oth_pp_map = {d["reactant_id"]: d for d in arms_primary_blocks[arm]["per_parent"]}
+        oth_hits_vec = np.asarray([1.0 if bool(oth_pp_map.get(p, {}).get("has_ge_1")) else 0.0 for p in parent_ids], dtype=np.float64)
+
+        missing_ref: list[str] = []
+        missing_oth: list[str] = []
+        joint_clean = 0
+        joint_any = 0
+        for p in parent_ids:
+            rd = ref_details.get(p, {})
+            od = oth_details.get(p, {})
+            r_miss = _has_missing_observation(rd)
+            o_miss = _has_missing_observation(od)
+            if r_miss:
+                missing_ref.append(p)
+            if o_miss:
+                missing_oth.append(p)
+            r_aud = int(rd.get("n_audited", 0)) > 0
+            o_aud = int(od.get("n_audited", 0)) > 0
+            if r_aud and o_aud:
+                joint_any += 1
+                if (not r_miss) and (not o_miss):
+                    joint_clean += 1
+
+        missing_union = sorted(set(missing_ref) | set(missing_oth))
+        all_missing_set.update(missing_union)
+        n_miss = len(missing_union)
+        complete_cov = ((n_parents - n_miss) / float(n_parents)) if n_parents > 0 else 0.0
+        undercov = bool(
+            (n_parents == 0)
+            or (complete_cov < float(min_joint_coverage_frac) - 1.0e-12)
+            or (n_miss > 0 and joint_clean == 0)
+        )
+        if undercov:
+            any_undercovered = True
+
+        # Exact vectorized paired bootstrap index matrix (bit-identical to _compare_arms_at_k)
+        one_flip_rev = False
+        manski_rev = False
+        n_flips_rev = 0
+        n_flippable = 0
+
+        if n_parents > 0 and (raw_verdict == "PIVOT_INIT" or raw_verdict.startswith("GO_")):
+            boot_seed = _derive_seed(seed, f"{k_label}:{baseline_arm}_vs_{arm}:ge1")
+            rng = np.random.default_rng(int(boot_seed))
+            idx_mat = rng.integers(0, n_parents, size=(int(n_boot), n_parents))
+
+            def _eval_vec(vr: np.ndarray, vo: np.ndarray) -> tuple[float, list[float], float]:
+                diffs = (vo[idx_mat] - vr[idx_mat]).mean(axis=1)
+                delta_v = float((vo - vr).mean())
+                ci95_v = [float(np.percentile(diffs, 2.5)), float(np.percentile(diffs, 97.5))]
+                mcn_p = float(exact_mcnemar_pvalue([bool(x > 0.5) for x in vr], [bool(x > 0.5) for x in vo])["p_value"])
+                return delta_v, ci95_v, mcn_p
+
+            if raw_verdict == "PIVOT_INIT":
+                # Adversarially flip missing non-hit parents of the trained arm to hit (1.0)
+                flippable_idxs = [
+                    i for i, p in enumerate(parent_ids)
+                    if p in missing_oth and oth_hits_vec[i] < 0.5
+                ]
+                n_flippable = len(flippable_idxs)
+                for i_flip in flippable_idxs:
+                    vo_f = oth_hits_vec.copy()
+                    vo_f[i_flip] = 1.0
+                    _, ci95_f, _ = _eval_vec(ref_hits_vec, vo_f)
+                    if ci95_f[1] > float(delta_eq):
+                        n_flips_rev += 1
+                one_flip_rev = n_flips_rev > 0
+                if flippable_idxs:
+                    vo_all = oth_hits_vec.copy()
+                    for i_flip in flippable_idxs:
+                        vo_all[i_flip] = 1.0
+                    _, ci95_all, _ = _eval_vec(ref_hits_vec, vo_all)
+                    manski_rev = bool(ci95_all[1] > float(delta_eq))
+            elif raw_verdict.startswith("GO_") and arm in winning_arms:
+                # Adversarially flip missing non-hit parents of baseline_arm to hit (1.0)
+                flippable_idxs = [
+                    i for i, p in enumerate(parent_ids)
+                    if p in missing_ref and ref_hits_vec[i] < 0.5
+                ]
+                n_flippable = len(flippable_idxs)
+                for i_flip in flippable_idxs:
+                    vr_f = ref_hits_vec.copy()
+                    vr_f[i_flip] = 1.0
+                    d_f, ci95_f, p_f = _eval_vec(vr_f, oth_hits_vec)
+                    if not _is_go_contrast(d_f, ci95_f, p_f):
+                        n_flips_rev += 1
+                one_flip_rev = n_flips_rev > 0
+                if flippable_idxs:
+                    vr_all = ref_hits_vec.copy()
+                    for i_flip in flippable_idxs:
+                        vr_all[i_flip] = 1.0
+                    d_all, ci95_all, p_all = _eval_vec(vr_all, oth_hits_vec)
+                    manski_rev = not _is_go_contrast(d_all, ci95_all, p_all)
+
+        flip_sens = bool(one_flip_rev or manski_rev)
+        by_contrast[arm] = {
+            "baseline_arm": baseline_arm,
+            "other_arm": arm,
+            "n_parents": n_parents,
+            "joint_audited_parents": joint_clean,
+            "joint_audited_any_parents": joint_any,
+            "missing_parents": missing_union,
+            "n_missing_parents": n_miss,
+            "missing_parents_ref": missing_ref,
+            "missing_parents_other": missing_oth,
+            "complete_coverage_frac": round(complete_cov, 6),
+            "undercovered": undercov,
+            "n_flippable_missing_parents": n_flippable,
+            "n_single_parent_flips_reversing_verdict": n_flips_rev,
+            "one_parent_flip_reverses_verdict": one_flip_rev,
+            "manski_worst_case_reverses_verdict": manski_rev,
+            "worst_case_flip_sensitive": flip_sens,
+        }
+
+    # Aggregate verdict-level sensitivity:
+    # - For PIVOT_INIT: ANY trained arm flipping reverses PIVOT_INIT.
+    # - For GO_*: if ALL winning arms lose GO under a 1-parent (or Manski) flip, GO_* reverses.
+    #   When only a subset of winning arms flips, recompute the GO label from surviving robust winners.
+    robust_winners: list[str] = []
+    if raw_verdict == "PIVOT_INIT":
+        any_one_flip = any(c["one_parent_flip_reverses_verdict"] for c in by_contrast.values())
+        any_manski_flip = any(c["manski_worst_case_reverses_verdict"] for c in by_contrast.values())
+    elif raw_verdict.startswith("GO_") and winning_arms:
+        robust_winners = [
+            a
+            for a in winning_arms
+            if a in by_contrast and not by_contrast[a]["worst_case_flip_sensitive"]
+        ]
+        any_one_flip = all(by_contrast[a]["one_parent_flip_reverses_verdict"] for a in winning_arms if a in by_contrast)
+        any_manski_flip = all(by_contrast[a]["manski_worst_case_reverses_verdict"] for a in winning_arms if a in by_contrast)
+
+    worst_case_flip_sensitive = bool(
+        (any_one_flip or any_manski_flip)
+        if not (raw_verdict.startswith("GO_") and winning_arms)
+        else (len(robust_winners) == 0)
+    )
+    missing_parents_sorted = sorted(all_missing_set)
+    n_missing_overall = len(missing_parents_sorted)
+    complete_cov_overall = ((n_parents - n_missing_overall) / float(n_parents)) if n_parents > 0 else 0.0
+
+    if by_contrast:
+        joint_audited_overall = min(c["joint_audited_parents"] for c in by_contrast.values())
+    else:
+        joint_audited_overall = 0
+
+    definitive_raw = bool(raw_verdict == "PIVOT_INIT" or raw_verdict.startswith("GO_"))
+    downgraded = False
+    if definitive_raw and (any_undercovered or worst_case_flip_sensitive):
+        final_verdict = "INCONCLUSIVE_UNDERCOVERED"
+        formal_gate = "INCONCLUSIVE"
+        downgraded = True
+        reasons: list[str] = []
+        if any_undercovered:
+            reasons.append(
+                f"complete_coverage={complete_cov_overall:.3f} < min_joint_coverage_frac={float(min_joint_coverage_frac):.3f} "
+                f"(missing_parents={n_missing_overall}/{n_parents}, joint_audited_parents={joint_audited_overall})"
+            )
+        if any_one_flip:
+            reasons.append("a single missing-parent flip reverses the raw verdict")
+        elif any_manski_flip or (raw_verdict.startswith("GO_") and winning_arms and len(robust_winners) == 0):
+            reasons.append("worst-case Manski missingness bound reverses the raw verdict")
+        summary = (
+            f"Refused definitive {raw_verdict} -> INCONCLUSIVE_UNDERCOVERED: "
+            + "; ".join(reasons)
+            + "."
+        )
+    elif raw_verdict == "INCONCLUSIVE" and any_undercovered:
+        final_verdict = "INCONCLUSIVE_UNDERCOVERED"
+        formal_gate = "INCONCLUSIVE"
+        summary = (
+            f"Inconclusive and undercovered (complete_coverage={complete_cov_overall:.3f}, "
+            f"missing_parents={n_missing_overall}/{n_parents}, joint_audited_parents={joint_audited_overall})."
+        )
+    else:
+        if raw_verdict.startswith("GO_") and robust_winners:
+            final_verdict = _select_go_label(robust_winners)
+            formal_gate = "GO"
+            if final_verdict != raw_verdict:
+                summary = (
+                    f"Definitive {final_verdict} on flip-robust winning arm(s) {robust_winners} "
+                    f"(recomputed from raw {raw_verdict} after excluding flip-sensitive winner(s) "
+                    f"{[a for a in winning_arms if a not in robust_winners]})."
+                )
+            else:
+                summary = f"Definitive {final_verdict} on winning arm(s) {robust_winners} (coverage complete, flip-robust)."
+        elif raw_verdict == "PIVOT_INIT":
+            final_verdict = "PIVOT_INIT"
+            formal_gate = "PIVOT"
+            summary = f"Definitive PIVOT_INIT (all trained arms' 95% CI upper bounds <= +{delta_eq:.3f}, coverage complete & flip-robust)."
+        else:
+            final_verdict = raw_verdict
+            formal_gate = "INCONCLUSIVE"
+            summary = "Confidence intervals do not separate baseline vs trained arms (INCONCLUSIVE)."
+
+    return {
+        "verdict": final_verdict,
+        "raw_verdict": raw_verdict,
+        "formal_gate": formal_gate,
+        "verdict_downgraded_for_coverage": downgraded,
+        "primary_k": int(primary_k),
+        "baseline_arm": baseline_arm,
+        "trained_arms": trained_arms,
+        "winning_arms_raw": winning_arms,
+        "winning_arms_robust": robust_winners,
+        "delta_eq": float(delta_eq),
+        "min_joint_coverage_frac": float(min_joint_coverage_frac),
+        "n_parents": n_parents,
+        "joint_audited_parents": int(joint_audited_overall),
+        "missing_parents": missing_parents_sorted,
+        "n_missing_parents": n_missing_overall,
+        "complete_coverage_frac": round(complete_cov_overall, 6),
+        "undercovered": any_undercovered,
+        "one_parent_flip_reverses_verdict": any_one_flip,
+        "manski_worst_case_reverses_verdict": any_manski_flip,
+        "worst_case_flip_sensitive": worst_case_flip_sensitive,
+        "by_contrast": by_contrast,
+        "summary": summary,
+    }
+
+
 def decode_blind_verdicts(
     *,
     verdicts_json: Path,
@@ -1388,6 +1810,10 @@ def decode_blind_verdicts(
     n_boot: int = 10_000,
     seed: int = 2026,
     primary_k: int = 4,
+    delta_eq: float = 0.10,
+    min_joint_coverage_frac: float = 0.80,
+    manifest_json: Path | None = None,
+    manifest_expected_role: str | None = "blind_test",
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Fail-closed SHA-256 verification, unblinding, per-arm K=1..4 metrics, paired stats, and per-parent breakdown."""
@@ -1485,6 +1911,13 @@ def decode_blind_verdicts(
         )
 
     split_name = str(split_override or membership_data.get("split") or "v4_blind").strip()
+    manifest_validation: dict[str, Any] | None = None
+    if manifest_json is not None:
+        manifest_validation = validate_manifest_split_role(
+            manifest_json,
+            expected_role=manifest_expected_role,
+            file_sha256_map={split_npz.name: split_npz},
+        )
     parent_ids, parent_meta = _load_parent_universe(split_npz)
     parent_set = set(parent_ids)
     n_parents = len(parent_ids)
@@ -1558,9 +1991,26 @@ def decode_blind_verdicts(
                     "stationary_ok": bool(m.get("stationary_ok")),
                     "in_dft_queue": bool(m.get("in_dft_queue", True)),
                     "queue_priority_rank": m.get("queue_priority_rank"),
+                    "is_representative": (
+                        bool(m["is_representative"]) if isinstance(m.get("is_representative"), bool) else None
+                    ),
+                    "rmsd_to_rep_ang": _finite_float_or_none(m.get("rmsd_to_rep_ang")),
                 }
             )
         arm_members[arm_tag] = resolved_list
+
+    # Index authoritative representative provenance per candidate_uuid for post-hoc P0-2 guard
+    cluster_rep_info: dict[str, dict[str, Any]] = {}
+    for arm_tag, mems in arm_members.items():
+        for m in mems:
+            if m.get("is_representative") is True:
+                cuuid = str(m["candidate_uuid"])
+                prev_rep = cluster_rep_info.get(cuuid)
+                if prev_rep is None or int(m["k_1based"]) < int(prev_rep["rep_k_1based"]):
+                    cluster_rep_info[cuuid] = {
+                        "rep_arm": arm_tag,
+                        "rep_k_1based": int(m["k_1based"]),
+                    }
 
     arm_list = _order_v4_arms(set(arm_members.keys()), baseline_arm)
     k_values = [1, 2, 3, 4]
@@ -1574,11 +2024,29 @@ def decode_blind_verdicts(
             return "unaudited", False, False, "unaudited"
         if bool(v.get("budget_exhausted")):
             return "budget_exhausted", False, False, str(v.get("failure_reason") or "budget_exhausted")
+        if bool(v.get("curvature_unconfirmed")):
+            return "failed", False, False, str(v.get("failure_reason") or "curvature_unconfirmed")
         passed_full = v.get("passed_full_certification") is True
         rerouted = (not passed_full) and (v.get("rerouted_certified") is True)
         if passed_full:
             return "passed", True, False, None
         return "failed", False, rerouted, str(v.get("failure_reason") or "failed")
+
+    def _member_prefix_contamination(arm_tag: str, m: dict[str, Any], k_val: int) -> tuple[bool, bool]:
+        """Return ``(retroactive_k_leak, cross_arm_replacement)`` for one member at prefix ``k_val``."""
+        if m.get("is_representative") is not False:
+            return False, False
+        rmsd_val = m.get("rmsd_to_rep_ang")
+        if rmsd_val is None or float(rmsd_val) <= 1.0e-5:
+            return False, False
+        rep_info = cluster_rep_info.get(str(m["candidate_uuid"]))
+        if rep_info is None:
+            return False, False
+        retro_k = int(rep_info["rep_k_1based"]) > int(k_val)
+        cross_arm = str(rep_info["rep_arm"]) != str(arm_tag)
+        return retro_k, cross_arm
+
+    prefix_contamination_events: list[dict[str, Any]] = []
 
     def _eval_arm_k(arm_tag: str, k_val: int) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         mems_k = [m for m in arm_members[arm_tag] if int(m["k_1based"]) <= k_val]
@@ -1587,7 +2055,15 @@ def decode_blind_verdicts(
         strict_chans: dict[str, dict[str, dict[str, Any]]] = {p: {} for p in parent_ids}
         rerouted_chans: dict[str, dict[str, dict[str, Any]]] = {p: {} for p in parent_ids}
         parent_uuid_sets: dict[str, dict[str, set[str]]] = {
-            p: {"audited": set(), "passed": set(), "failed": set(), "rerouted": set(), "budget": set(), "unaudited": set()}
+            p: {
+                "audited": set(),
+                "passed": set(),
+                "failed": set(),
+                "rerouted": set(),
+                "budget": set(),
+                "unaudited": set(),
+                "prefix_contaminated": set(),
+            }
             for p in parent_ids
         }
 
@@ -1601,6 +2077,7 @@ def decode_blind_verdicts(
             "failed_non_rerouted": 0,
             "budget_exhausted": 0,
             "unaudited": 0,
+            "prefix_contaminated": 0,
         }
         raw_fail_reasons: Counter[str] = Counter()
         uniq_uuids_by_id: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -1609,6 +2086,31 @@ def decode_blind_verdicts(
             cuuid = m["candidate_uuid"]
             rid = m["reactant_id"]
             uniq_uuids_by_id[cuuid].append(m)
+            retro_k, cross_arm = _member_prefix_contamination(arm_tag, m, k_val)
+            if retro_k or cross_arm:
+                raw_counts["total"] += 1
+                raw_counts["unaudited"] += 1
+                raw_counts["prefix_contaminated"] += 1
+                raw_fail_reasons["prefix_contaminated_unaudited"] += 1
+                parent_uuid_sets[rid]["unaudited"].add(cuuid)
+                parent_uuid_sets[rid]["prefix_contaminated"].add(cuuid)
+                rep_info = cluster_rep_info.get(cuuid, {})
+                prefix_contamination_events.append(
+                    {
+                        "arm": arm_tag,
+                        "k_eval": int(k_val),
+                        "member_k": int(m["k_1based"]),
+                        "reactant_id": rid,
+                        "candidate_uuid": cuuid,
+                        "rmsd_to_rep_ang": m.get("rmsd_to_rep_ang"),
+                        "rep_arm": rep_info.get("rep_arm"),
+                        "rep_k_1based": rep_info.get("rep_k_1based"),
+                        "retroactive_k_leak": retro_k,
+                        "cross_arm_replacement": cross_arm,
+                    }
+                )
+                continue
+
             v = verdict_by_uuid.get(cuuid)
             bucket, passed_full, rerouted, freason = _classify_verdict(v)
 
@@ -1687,9 +2189,17 @@ def decode_blind_verdicts(
             "failed_non_rerouted": 0,
             "budget_exhausted": 0,
             "unaudited": 0,
+            "prefix_contaminated": 0,
         }
         uniq_fail_reasons: Counter[str] = Counter()
         for cuuid in sorted(uniq_uuids_by_id):
+            m_list = uniq_uuids_by_id[cuuid]
+            all_contam = all(any(_member_prefix_contamination(arm_tag, mm, k_val)) for mm in m_list)
+            if all_contam:
+                uniq_counts["unaudited"] += 1
+                uniq_counts["prefix_contaminated"] += 1
+                uniq_fail_reasons["prefix_contaminated_unaudited"] += 1
+                continue
             v = verdict_by_uuid.get(cuuid)
             bucket, passed_full, rerouted, freason = _classify_verdict(v)
             if bucket == "unaudited":
@@ -1824,6 +2334,7 @@ def decode_blind_verdicts(
                 "n_rerouted_certified": len(parent_uuid_sets[rid]["rerouted"]),
                 "n_budget_exhausted": len(parent_uuid_sets[rid]["budget"]),
                 "n_unaudited": len(parent_uuid_sets[rid]["unaudited"]),
+                "n_prefix_contaminated": len(parent_uuid_sets[rid]["prefix_contaminated"]),
             }
 
         n_ge1 = sum(1 for v in ge1_map.values() if v > 0.0)
@@ -1937,6 +2448,28 @@ def decode_blind_verdicts(
             "metrics_by_k": by_k,
         }
 
+    # Attach explicit hit-parent vs input-parent break-even N* per arm (PR #15 P1-7)
+    primary_kl = f"K={eff_primary_k}"
+    base_info = arm_to_info.get(baseline_arm, {})
+    base_ge1_primary = (
+        int(arms_out[baseline_arm]["metrics_by_k"][primary_kl]["ge1_count"])
+        if baseline_arm in arms_out
+        else 0
+    )
+    for arm_tag in arm_list:
+        info = arm_to_info[arm_tag]
+        arms_out[arm_tag]["breakeven_n_star"] = compute_breakeven_n_star(
+            baseline_arm=baseline_arm,
+            arm_tag=arm_tag,
+            primary_k=eff_primary_k,
+            n_parents=n_parents,
+            c_train_ef_calls=info.get("train_oracle_calls_used"),
+            ref_test_ef_calls=base_info.get("eval_split_oracle_calls"),
+            arm_test_ef_calls=info.get("eval_split_oracle_calls"),
+            ref_ge1_count=base_ge1_primary,
+            arm_ge1_count=int(arms_out[arm_tag]["metrics_by_k"][primary_kl]["ge1_count"]),
+        )
+
     # Paired comparisons for every arm vs --baseline-arm AND vs Classical_SE_GAD at each K
     paired_by_k: dict[str, dict[str, Any]] = {}
     for kv in k_values:
@@ -2045,6 +2578,31 @@ def decode_blind_verdicts(
             }
         )
 
+    # P0-1: Missingness-sensitivity & joint-parent coverage verdict guard
+    arms_primary_blocks = {a: arms_out[a]["metrics_by_k"][primary_kl] for a in arm_list}
+    coverage_and_verdict = compute_coverage_and_verdict(
+        arm_list=arm_list,
+        baseline_arm=baseline_arm,
+        segad_arm=segad_arm,
+        parent_ids=parent_ids,
+        primary_parent_details=primary_parent_details,
+        arms_primary_blocks=arms_primary_blocks,
+        paired_primary=paired_by_k.get(primary_kl, {}),
+        primary_k=eff_primary_k,
+        delta_eq=float(delta_eq),
+        min_joint_coverage_frac=float(min_joint_coverage_frac),
+        n_boot=int(n_boot),
+        seed=int(seed),
+    )
+
+    prefix_contamination_audit = {
+        "n_events": len(prefix_contamination_events),
+        "n_retroactive_k_leaks": sum(1 for e in prefix_contamination_events if e["retroactive_k_leak"]),
+        "n_cross_arm_rep_replacements": sum(1 for e in prefix_contamination_events if e["cross_arm_replacement"]),
+        "contaminated": len(prefix_contamination_events) > 0,
+        "events": prefix_contamination_events[:100],
+    }
+
     root = repo_root or _REPO_ROOT
     report: dict[str, Any] = {
         "schema": DECODE_REPORT_SCHEMA,
@@ -2079,12 +2637,16 @@ def decode_blind_verdicts(
             "split_npz_sha256": file_sha256(split_npz),
             "n_parents": n_parents,
             "reactant_ids": parent_ids,
+            "manifest_validation": manifest_validation,
         },
+        "manifest_validation": manifest_validation,
         "arm_order": arm_list,
         "token_to_arm": {tok: info["arm_tag"] for tok, info in sorted(token_to_arm_info.items())},
         "unused_mapping_keys": unused_keys,
         "arms": arms_out,
         "paired_comparisons": paired_by_k,
+        "coverage_and_verdict": coverage_and_verdict,
+        "prefix_contamination_audit": prefix_contamination_audit,
         "per_parent_breakdown": per_parent_breakdown,
         "verdicts_summary": {
             "n_verdicts": len(verdict_by_uuid),
@@ -2098,8 +2660,7 @@ def decode_blind_verdicts(
         "decoded_utc": utc_now_iso(),
     }
 
-    out_sha = atomic_write_json(out_json, report)
-    write_sha256_sidecar(out_json, out_sha)
+    atomic_write_json(out_json, report, write_sha256=True)
     return report
 
 
@@ -2130,6 +2691,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--stationary-grad-rms-tol", type=float, default=DEFAULT_STATIONARY_GRAD_RMS_TOL)
     p_build.add_argument("--stationary-grad-max-tol", type=float, default=DEFAULT_STATIONARY_GRAD_MAX_TOL)
     p_build.add_argument("--allow-improper-reflection", action="store_true")
+    p_build.add_argument(
+        "--dedup-scope",
+        choices=("auto", "per_token", "cross_token"),
+        default="auto",
+        help="Cluster dedup scope: 'per_token' isolates arms, 'auto' uses per_token whenever k_idx is present.",
+    )
+    p_build.add_argument("--prefix-freeze", dest="prefix_freeze", action="store_true", default=True)
+    p_build.add_argument("--no-prefix-freeze", dest="prefix_freeze", action="store_false")
 
     p_dec = sub.add_parser(
         "decode",
@@ -2153,6 +2722,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_dec.add_argument("--n-boot", type=int, default=10_000)
     p_dec.add_argument("--seed", type=int, default=2026)
     p_dec.add_argument("--primary-k", type=int, default=4)
+    p_dec.add_argument("--delta-eq", type=float, default=0.10)
+    p_dec.add_argument("--min-joint-coverage-frac", type=float, default=0.80)
+    p_dec.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Optional frozen split manifest JSON validated fail-closed against --split-npz via validate_manifest_split_role.",
+    )
+    p_dec.add_argument(
+        "--manifest-expected-role",
+        type=str,
+        default="blind_test",
+        help="Expected manifest split role for --split-npz when --manifest is passed (default: blind_test).",
+    )
 
     return ap
 
@@ -2212,6 +2795,8 @@ def run_cli(argv: list[str] | None = None) -> int:
             stationary_grad_rms_tol=float(args.stationary_grad_rms_tol),
             stationary_grad_max_tol=float(args.stationary_grad_max_tol),
             allow_improper_reflection=bool(args.allow_improper_reflection),
+            prefix_freeze=bool(args.prefix_freeze),
+            dedup_scope=str(args.dedup_scope),
         )
         print(
             f"=== [V4-2 BUILD-QUEUE] split={args.split} tokens={res['n_tokens']} "
@@ -2240,6 +2825,10 @@ def run_cli(argv: list[str] | None = None) -> int:
             n_boot=int(args.n_boot),
             seed=int(args.seed),
             primary_k=int(args.primary_k),
+            delta_eq=float(args.delta_eq),
+            min_joint_coverage_frac=float(args.min_joint_coverage_frac),
+            manifest_json=args.manifest,
+            manifest_expected_role=args.manifest_expected_role,
         )
         _print_decode_summary(report)
         print(f"  out_json:   {args.out_json}", flush=True)
